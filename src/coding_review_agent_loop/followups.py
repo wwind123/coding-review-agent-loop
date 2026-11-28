@@ -398,25 +398,40 @@ def _group_filing_reason(items: Sequence[object]) -> str:
 def _format_not_filed_lines(
     groups: Sequence[GroupedApprovedFollowup | PlanGroupedApprovedFollowup],
 ) -> list[str]:
-    """The 'Not filed (summary only)' section of an issue-mode summary (#2208)."""
+    """The 'Not filed (summary only)' section of an issue-mode summary (#2208).
+
+    Reconciliation may group distinct notes (for example two notes naming
+    the same code identifier), so every distinct original note of a group is
+    listed with its own reviewers and reason; an operator must be able to
+    file any of them by hand.
+    """
     if not groups:
         return []
     lines = ["", "Not filed (summary only):", ""]
     for group in groups:
-        reviewers = ", ".join(sanitize_historical_text(reviewer) for reviewer in group.reviewers)
-        reason_items = group.sources if isinstance(group, PlanGroupedApprovedFollowup) else group.items
-        lines.append(
-            f"- {_safe_followup_main_text(group.text)} ({reviewers}) "
-            f"— not filed: {_group_filing_reason(reason_items)}"
-        )
         if isinstance(group, PlanGroupedApprovedFollowup):
-            for source in group.sources:
-                for note in source.notes:
-                    lines.append(f"  - Update from {sanitize_historical_text(note)}")
+            pairs = [(source.text, source) for source in group.sources]
         else:
-            for item in group.items:
-                for note in _safe_followup_update_notes(item.text):
-                    lines.append(f"  - {note}")
+            pairs = [(item.text, item) for item in group.items]
+        distinct: dict[str, list[object]] = {}
+        for text, note in pairs:
+            distinct.setdefault(_followup_main_text(text), []).append(note)
+        for main_text, notes in distinct.items():
+            reviewers = ", ".join(
+                sanitize_historical_text(reviewer)
+                for reviewer in dict.fromkeys(note.reviewer for note in notes)  # type: ignore[attr-defined]
+            )
+            lines.append(
+                f"- {sanitize_historical_text(main_text)} ({reviewers}) "
+                f"— not filed: {_group_filing_reason(notes)}"
+            )
+            for note in notes:
+                if isinstance(note, PlanApprovedFollowupSource):
+                    for update in note.notes:
+                        lines.append(f"  - Update from {sanitize_historical_text(update)}")
+                else:
+                    for update in _safe_followup_update_notes(note.text):  # type: ignore[attr-defined]
+                        lines.append(f"  - {update}")
     lines.extend(
         [
             "",

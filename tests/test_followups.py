@@ -2552,3 +2552,51 @@ def test_downgraded_carried_item_has_no_filing_claims_and_is_summarized_2208(tmp
     assert _publish_notes(runner, config, [note]) is True
     assert runner.issues == []
     assert "A hypothetical blocker." in _not_filed_section(runner.comments[-1])
+
+
+_SHARED_ID_NOTES = (
+    "Add timing telemetry for `followups.py` tracker searches.",
+    "Document configuration examples for `followups.py` operators.",
+)
+
+
+@pytest.mark.parametrize("entry", ("pr", "plan"))
+def test_not_filed_summary_lists_every_distinct_grouped_note_2208(tmp_path, entry):
+    """Distinct notes sharing a code identifier are grouped, yet each is listed."""
+    first, second = _SHARED_ID_NOTES
+    assert len(reconcile_approved_followups(
+        [_note(first, ()), _note(second, ("impact",), reviewer="Codex")]
+    ).groups) == 1
+    runner = FakeRunner()
+    config = make_config(tmp_path, approved_followups="issue", semantic_followup_dedupe=False)
+    if entry == "pr":
+        assert _publish_notes(
+            runner, config, [_note(first, ()), _note(second, ("impact",), reviewer="Codex")]
+        ) is True
+        reviewers = ("Claude", "Codex")
+    else:
+        assert _publish_plan_notes(
+            runner, config, [_plan_note("item-1", first, ()), _plan_note("item-2", second, ("impact",))]
+        ) is True
+        reviewers = ("codex", "codex")
+    assert runner.issues == []
+    section = _not_filed_section(runner.comments[-1])
+    assert f"- {first} ({reviewers[0]}) — not filed: no reachable trigger or impact" in section
+    assert f"- {second} ({reviewers[1]}) — not filed: no reachable trigger\n" in section
+
+
+@pytest.mark.parametrize("entry", ("pr", "plan"))
+def test_identical_not_filed_notes_are_listed_once_with_every_reviewer_2208(tmp_path, entry):
+    runner = FakeRunner()
+    config = make_config(tmp_path, approved_followups="issue", semantic_followup_dedupe=False)
+    if entry == "pr":
+        notes = [_note(_NOT_FILED_TEXT, ()), _note(_NOT_FILED_TEXT, (), reviewer="Codex")]
+        assert _publish_notes(runner, config, notes) is True
+        line = f"- {_NOT_FILED_TEXT} (Claude, Codex) — not filed"
+    else:
+        sources = [_plan_note("item-1", _NOT_FILED_TEXT, ()), _plan_note("item-2", _NOT_FILED_TEXT, ())]
+        assert _publish_plan_notes(runner, config, sources) is True
+        line = f"- {_NOT_FILED_TEXT} (codex) — not filed"
+    section = _not_filed_section(runner.comments[-1])
+    assert section.count(_NOT_FILED_TEXT) == 1
+    assert line in section
