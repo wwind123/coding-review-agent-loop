@@ -2037,6 +2037,7 @@ def test_issue_loop_plan_first_plan_only_does_not_publish_approved_future_follow
     assert "mode=summarize" in summary
 
 
+@pytest.mark.usefixtures("fileable_followups")
 def test_issue_loop_plan_first_files_approved_future_followups_before_implementation(tmp_path):
     runner = FakeRunner(
         claude_outputs=[
@@ -2093,6 +2094,7 @@ def test_issue_loop_plan_first_files_approved_future_followups_before_implementa
     assert issue_create_index < second_claude_index
 
 
+@pytest.mark.usefixtures("fileable_followups")
 def test_issue_loop_plan_first_does_not_allocate_new_items_for_repeated_carried_future_followups(tmp_path):
     future_text = "Factor the shared follow-up guidance into a reusable helper."
     runner = FakeRunner(
@@ -2360,6 +2362,7 @@ def test_issue_loop_plan_first_ignore_mode_keeps_pr_prior_ledger_clean(tmp_path)
     assert "prior_plan_item_dispositions" in pr_review_prompt
 
 
+@pytest.mark.usefixtures("fileable_followups")
 def test_issue_loop_plan_first_deduplicates_plan_followup_issues_across_reviewers(tmp_path):
     runner = FakeRunner(
         gemini_outputs=[
@@ -2576,6 +2579,7 @@ def _plan_revision_prompts_1389(runner):
     ]
 
 
+@pytest.mark.usefixtures("fileable_followups")
 def test_blocking_plan_review_future_followup_is_filed_at_plan_approval(tmp_path):
     future_text = "Add cross-process locking for the plan cache."
     runner = _blocking_plan_future_runner_1389(

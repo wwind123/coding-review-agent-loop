@@ -25,7 +25,12 @@ from .github import (
 from .issue_body_limits import BoundedSection, fit_github_body
 from .logging import log
 from .github_retry import GitHubAmbiguousWriteError, GitHubTransientExhaustedError
-from .protocol import ApprovedFollowup, UnresolvedReviewItem
+from .protocol import (
+    FILING_CLAIM_IMPACT,
+    FILING_CLAIM_TRIGGER,
+    ApprovedFollowup,
+    UnresolvedReviewItem,
+)
 from .comment_rendering import render_canonical_plan_steps
 from .pr_round_ingestion import record_body
 from .round_state import find_approved_plan_comment
@@ -122,6 +127,8 @@ class PlanApprovedFollowupSource:
     source_round: int | None
     text: str
     notes: tuple[str, ...] = ()
+    # Filing claims of the carried item (#2208); () is never fileable.
+    filing_fields: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -334,7 +341,10 @@ def _approved_followup_from_unresolved_item(item: UnresolvedReviewItem) -> Appro
         update_line = f"Update from {note}"
         if update_line not in text:
             text = f"{text.rstrip()}\n\n{update_line}"
-    return ApprovedFollowup(reviewer=item.reviewer, text=text, fix_scope=item.fix_scope)
+    return ApprovedFollowup(
+        reviewer=item.reviewer, text=text, fix_scope=item.fix_scope,
+        filing_fields=item.filing_fields,
+    )
 
 
 def _plan_followup_source_from_unresolved_item(item: UnresolvedReviewItem) -> PlanApprovedFollowupSource:
@@ -344,6 +354,7 @@ def _plan_followup_source_from_unresolved_item(item: UnresolvedReviewItem) -> Pl
         source_round=item.source_round,
         text=item.text,
         notes=tuple(item.notes),
+        filing_fields=item.filing_fields,
     )
 
 
@@ -353,7 +364,67 @@ def _approved_followup_from_plan_source(source: PlanApprovedFollowupSource) -> A
         update_line = f"Update from {note}"
         if update_line not in text:
             text = f"{text.rstrip()}\n\n{update_line}"
-    return ApprovedFollowup(reviewer=source.reviewer, text=text)
+    return ApprovedFollowup(
+        reviewer=source.reviewer, text=text, filing_fields=source.filing_fields
+    )
+
+
+FILING_REASON_NO_TRIGGER = "no reachable trigger"
+FILING_REASON_NO_IMPACT = "no impact"
+FILING_REASON_NO_TRIGGER_OR_IMPACT = "no reachable trigger or impact"
+
+
+def followup_filing_reason(note: ApprovedFollowup | PlanApprovedFollowupSource) -> str | None:
+    """Why issue-mode publication does not file this note, or None to file it (#2208).
+
+    Decided by code from the typed filing claims the raising reviewer
+    supplied; the note text is never consulted.
+    """
+    fields = set(getattr(note, "filing_fields", ()) or ())
+    has_trigger = FILING_CLAIM_TRIGGER in fields
+    has_impact = FILING_CLAIM_IMPACT in fields
+    if has_trigger and has_impact:
+        return None
+    if not has_trigger and not has_impact:
+        return FILING_REASON_NO_TRIGGER_OR_IMPACT
+    return FILING_REASON_NO_TRIGGER if not has_trigger else FILING_REASON_NO_IMPACT
+
+
+def _group_filing_reason(items: Sequence[object]) -> str:
+    reasons = [reason for item in items if (reason := followup_filing_reason(item))]  # type: ignore[arg-type]
+    return "; ".join(dict.fromkeys(reasons)) or FILING_REASON_NO_TRIGGER_OR_IMPACT
+
+
+def _format_not_filed_lines(
+    groups: Sequence[GroupedApprovedFollowup | PlanGroupedApprovedFollowup],
+) -> list[str]:
+    """The 'Not filed (summary only)' section of an issue-mode summary (#2208)."""
+    if not groups:
+        return []
+    lines = ["", "Not filed (summary only):", ""]
+    for group in groups:
+        reviewers = ", ".join(sanitize_historical_text(reviewer) for reviewer in group.reviewers)
+        reason_items = group.sources if isinstance(group, PlanGroupedApprovedFollowup) else group.items
+        lines.append(
+            f"- {_safe_followup_main_text(group.text)} ({reviewers}) "
+            f"— not filed: {_group_filing_reason(reason_items)}"
+        )
+        if isinstance(group, PlanGroupedApprovedFollowup):
+            for source in group.sources:
+                for note in source.notes:
+                    lines.append(f"  - Update from {sanitize_historical_text(note)}")
+        else:
+            for item in group.items:
+                for note in _safe_followup_update_notes(item.text):
+                    lines.append(f"  - {note}")
+    lines.extend(
+        [
+            "",
+            "A follow-up is filed only when its reviewer gave both a reachable `trigger` and an "
+            "`impact`. An operator may file any of the notes above by hand.",
+        ]
+    )
+    return lines
 
 
 def reconcile_approved_followups(
@@ -1439,45 +1510,13 @@ def _publish_approved_followups(
         )
         return False
 
-    semantic_matcher = None
-    semantic_provider_matcher: SemanticDedupeMatcher | None = None
-    if (
-        mode == "issue"
-        and config.semantic_followup_dedupe
-        and not config.dry_run
-    ):
-        matcher = SemanticDedupeMatcher(
-            runner=runner,
-            config=config,
-            usage_context=usage_context,
-            transport=semantic_transport,
-        )
-        # Surface a clone configuration defect before any tracker search,
-        # issue creation, or audit comment (#884).
-        matcher.preflight()
-        semantic_provider_matcher = matcher
-        semantic_matcher = _semantic_batch_matcher(matcher, source_context=source_context)
-    reconciliation = reconcile_approved_followups(
-        followups,
-        issue_limit=(
-            MAX_APPROVED_FOLLOWUP_ISSUES
-            if mode == "summarize"
-            else len(followups) or MAX_APPROVED_FOLLOWUP_ISSUES
-        ),
-        semantic_matcher=semantic_matcher,
-    )
-    groups = reconciliation.selected_groups if mode == "summarize" else reconciliation.groups
-    if not groups:
-        return False
-    log(
-        config,
-        f"Approved-review future follow-up reconciliation for PR #{pr_number}: "
-        f"{len(reconciliation.selected_groups)} selected, "
-        f"{reconciliation.deduplicated_count} deduplicated, "
-        f"{reconciliation.skipped_by_cap} skipped by cap",
-    )
-
     if mode == "summarize":
+        reconciliation = reconcile_approved_followups(
+            followups, issue_limit=MAX_APPROVED_FOLLOWUP_ISSUES,
+        )
+        if not reconciliation.selected_groups:
+            return False
+        _log_followup_reconciliation(config, pr_number, reconciliation)
         body = _format_approved_followup_summary(pr_number, reconciliation)
         body = _append_approved_followups_marker(
             body,
@@ -1493,11 +1532,47 @@ def _publish_approved_followups(
         )
         return True
 
-    if mode == "issue":
+    # Issue mode files per note (#2208): only a note whose reviewer supplied
+    # both filing claims reaches the matcher, tracker search or issue
+    # creation.  The rest are reconciled deterministically and summarized.
+    fileable = [followup for followup in followups if followup_filing_reason(followup) is None]
+    not_filed = [followup for followup in followups if followup_filing_reason(followup) is not None]
+    semantic_matcher = None
+    semantic_provider_matcher: SemanticDedupeMatcher | None = None
+    if fileable and config.semantic_followup_dedupe and not config.dry_run:
+        matcher = SemanticDedupeMatcher(
+            runner=runner,
+            config=config,
+            usage_context=usage_context,
+            transport=semantic_transport,
+        )
+        # Surface a clone configuration defect before any tracker search,
+        # issue creation, or audit comment (#884).
+        matcher.preflight()
+        semantic_provider_matcher = matcher
+        semantic_matcher = _semantic_batch_matcher(matcher, source_context=source_context)
+    reconciliation = reconcile_approved_followups(
+        fileable,
+        issue_limit=len(fileable) or MAX_APPROVED_FOLLOWUP_ISSUES,
+        semantic_matcher=semantic_matcher,
+    )
+    not_filed_groups = reconcile_approved_followups(
+        not_filed, issue_limit=len(not_filed) or MAX_APPROVED_FOLLOWUP_ISSUES,
+    ).groups
+    if not reconciliation.groups and not not_filed_groups:
+        return False
+    _log_followup_reconciliation(config, pr_number, reconciliation)
+    if not_filed_groups:
+        log(
+            config,
+            f"Approved-review future follow-ups for PR #{pr_number}: "
+            f"{len(not_filed_groups)} not filed (missing a reachable trigger or impact)",
+        )
+    if reconciliation.groups:
         publication_body, issue_urls, _publications = _publish_issue_followup_groups(
             runner,
             config=config,
-            groups=groups,
+            groups=reconciliation.groups,
             source_context=source_context,
             heading=f"Created approved-review future follow-up issues for PR #{pr_number}:",
             deduplicated_count=reconciliation.deduplicated_count,
@@ -1507,22 +1582,61 @@ def _publish_approved_followups(
         )
         if not issue_urls:
             # Preserve the historical fail-safe when GitHub did not return a
-            # usable identity for any newly-created or reused tracker.
+            # usable identity for any newly-created or reused tracker, so a
+            # resume retries the real filing.
             return False
-        body = _append_approved_followups_marker(
-            publication_body,
-            pr_number=pr_number,
-            head_sha=head_sha,
-            mode=mode,
+    else:
+        publication_body = "\n".join(
+            [
+                f"Approved-review future follow-ups for PR #{pr_number}:",
+                "",
+                "No follow-up was filed as an issue.",
+                "",
+                "-- coding-review-agent-loop",
+            ]
         )
-        post_pr_comment(
-            runner,
-            config=config,
-            pr_number=pr_number,
-            body=TrustedBody.canonical(body, expected_tokens=("AGENT_APPROVED_FOLLOWUPS",)),
-        )
-        return True
-    return False
+    body = _insert_before_signature(publication_body, _format_not_filed_lines(not_filed_groups))
+    body = _append_approved_followups_marker(
+        body,
+        pr_number=pr_number,
+        head_sha=head_sha,
+        mode=mode,
+    )
+    post_pr_comment(
+        runner,
+        config=config,
+        pr_number=pr_number,
+        body=TrustedBody.canonical(body, expected_tokens=("AGENT_APPROVED_FOLLOWUPS",)),
+    )
+    return True
+
+
+_FOLLOWUP_SIGNATURE = "-- coding-review-agent-loop"
+
+
+def _insert_before_signature(body: str, section: Sequence[str]) -> str:
+    """Insert ``section`` lines before the trailing signature of ``body``."""
+    if not section:
+        return body
+    lines = body.split("\n")
+    if lines and lines[-1] == _FOLLOWUP_SIGNATURE:
+        head = lines[:-1]
+        while head and not head[-1]:
+            head.pop()
+        return "\n".join([*head, *section, "", _FOLLOWUP_SIGNATURE])
+    return "\n".join([*lines, *section])
+
+
+def _log_followup_reconciliation(
+    config: AgentLoopConfig, pr_number: int, reconciliation: ApprovedFollowupReconciliation
+) -> None:
+    log(
+        config,
+        f"Approved-review future follow-up reconciliation for PR #{pr_number}: "
+        f"{len(reconciliation.selected_groups)} selected, "
+        f"{reconciliation.deduplicated_count} deduplicated, "
+        f"{reconciliation.skipped_by_cap} skipped by cap",
+    )
 
 
 def _format_same_pr_followups(followups: Sequence[ApprovedFollowup]) -> str:
@@ -1642,6 +1756,7 @@ def _format_plan_approval_summary_with_followups(
     plan_char_budget: int | None = None,
     implementation_notes: object | None = None,
     delivered_as_notes: int = 0,
+    not_filed: PlanApprovedFollowupReconciliation | None = None,
 ) -> str:
     approved_plan = _bounded_approved_plan_text(approved_plan, budget=plan_char_budget)
     lines = [
@@ -1653,7 +1768,10 @@ def _format_plan_approval_summary_with_followups(
         "",
         sanitize_historical_text(approved_plan),
     ]
-    if reconciliation is not None and reconciliation.selected_groups:
+    has_filed = reconciliation is not None and bool(reconciliation.selected_groups)
+    # Not-filed notes (#2208) exist only when filing is enabled.
+    not_filed_groups = not_filed.groups if filing_enabled and not_filed is not None else ()
+    if has_filed or not_filed_groups:
         if filing_enabled:
             unique_issue_urls = list(dict.fromkeys(issue_urls))
             if unique_issue_urls:
@@ -1666,7 +1784,9 @@ def _format_plan_approval_summary_with_followups(
                 detail_lines = [line for line in detail_lines if line != "-- coding-review-agent-loop"]
                 if detail_lines:
                     lines.extend(["", "Publication details:", *detail_lines])
+            lines.extend(_format_not_filed_lines(not_filed_groups))
         else:
+            assert reconciliation is not None
             lines.extend(
                 [
                     "",
@@ -1800,17 +1920,26 @@ def _publish_plan_approved_followups(
             f"Planning future follow-ups for issue #{issue_number}: "
             f"{len(delivered_sources)} already delivered as implementation notes; not filed",
         )
+    not_filed_sources: list[PlanApprovedFollowupSource] = []
+    if filing_enabled:
+        # Per-note filing gate (#2208), after the #2192 split: only sources
+        # with both filing claims reach the matcher, tracker or issue creation.
+        not_filed_sources = [source for source in sources if followup_filing_reason(source) is not None]
+        sources = [source for source in sources if followup_filing_reason(source) is None]
     semantic_matcher = None
     semantic_provider_matcher: SemanticDedupeMatcher | None = None
-    if filing_enabled and config.semantic_followup_dedupe and not config.dry_run:
+    if filing_enabled and config.semantic_followup_dedupe and not config.dry_run and (
+        sources or not not_filed_sources
+    ):
         semantic_provider_matcher = SemanticDedupeMatcher(
             runner=runner,
             config=config,
             usage_context=usage_context,
             transport=semantic_transport,
         )
-        # Mirror the ``if sources`` reconciliation guard: a plan without future
-        # follow-ups never builds the clone and still posts its announcement.
+        # Mirror the ``if sources`` reconciliation guard: a plan without
+        # fileable future follow-ups never builds the clone and still posts
+        # its announcement.
         if sources:
             semantic_provider_matcher.preflight()
         semantic_matcher = _semantic_batch_matcher(
@@ -1830,6 +1959,18 @@ def _publish_plan_approved_followups(
         if sources
         else None
     )
+    not_filed_reconciliation = (
+        reconcile_plan_approved_followups(not_filed_sources, issue_limit=len(not_filed_sources))
+        if not_filed_sources
+        else None
+    )
+    if not_filed_reconciliation is not None:
+        log(
+            config,
+            f"Planning future follow-ups for issue #{issue_number}: "
+            f"{len(not_filed_reconciliation.groups)} not filed "
+            "(missing a reachable trigger or impact)",
+        )
     issue_urls: list[str] = []
     publication_details: str | None = None
     if reconciliation is not None and reconciliation.selected_groups:
@@ -1890,6 +2031,7 @@ def _publish_plan_approved_followups(
                 plan_char_budget=plan_char_budget,
                 implementation_notes=implementation_notes,
                 delivered_as_notes=len(delivered_sources),
+                not_filed=not_filed_reconciliation,
             ),
             issue_number=issue_number,
             plan_hash=plan_hash,

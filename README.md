@@ -965,6 +965,9 @@ human requirements, regressions in behaviour the change touches, or security
 and data-loss risk the change introduces. Other hardening goes in future
 follow-ups, which blocking reviews may now carry too; they are published at
 approval under `--approved-followups` and never become coder or planner work.
+In `issue` and `fix-and-issue` modes a future follow-up is filed only when its
+reviewer gave both a reachable `trigger` and an `impact`; the rest are listed
+in the summary as not filed.
 Add an `## Out of scope` or `## Non-goals` section to the issue body (or a
 signed human comment) to declare areas the planner and every reviewer must
 treat as binding scope. See

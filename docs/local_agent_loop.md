@@ -9954,6 +9954,36 @@ be fixed before merge.
 - `fix-and-summarize`: send same-PR follow-ups to the coder for another review round, then summarize future follow-ups after final approval.
 - `fix-and-issue`: send same-PR follow-ups to the coder for another review round, then create issues for future follow-ups after final approval and comment with the created issue links.
 
+In `issue` and `fix-and-issue` modes the orchestrator decides filing per note
+(#2208). A future follow-up is filed only when the reviewer who raised it gave
+both filing claims on its structured entry:
+
+```json
+{
+  "text": "Bound the retry loop in the uploader.",
+  "trigger": "An upload that returns HTTP 503 on every attempt.",
+  "impact": "The run retries forever and never posts its summary."
+}
+```
+
+`trigger` is an input or sequence that reaches the case in the current code,
+and `impact` is what goes wrong. A claim counts when it is a non-empty string
+of at most 2000 characters. A note missing either claim, a legacy prose note,
+and a carried item downgraded to `future` through a prior-item disposition are
+not filed. They never reach the semantic matcher, the tracker search or issue
+creation, and the PR or plan-approval summary lists them under
+`Not filed (summary only)` with the reason (`no reachable trigger`,
+`no impact`, or `no reachable trigger or impact`), so an operator can file any
+of them by hand. The summary is posted even when no note was fileable. A
+current-round note that repeats a carried `future` item is still folded into
+that carried item, so it is summarized rather than filed even when it carries
+both claims. Claim values that the finding parser would reject (for example an
+empty string or a number) are dropped with a parse degradation instead of
+rejecting the review. The claims are recorded on the ledger item and survive
+resume; records written before #2208 decode as not fileable. `summarize`,
+`fix-and-summarize` and `ignore` are unchanged: claim keys stay folded into the
+note text as before.
+
 Issue-filing modes use a conservative two-stage reconciliation. Deterministic
 normalization, headings, identifiers, paths, and topic overlap run first. The
 publisher then searches open follow-up trackers in the configured repository

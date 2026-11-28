@@ -8834,3 +8834,162 @@ def test_2156_a_hold_keeps_every_other_strict_check():
         _parse_patch_2156(_hold_2156(extra_key=True))
     with pytest.raises(AgentLoopError):
         _parse_patch_2156(_hold_2156(summary=""))
+
+
+# --- #2208: future follow-up filing claims (`trigger` and `impact`) ----------
+
+from coding_review_agent_loop.protocol import (  # noqa: E402
+    _flatten_plan_review_finding,
+    _parse_pr_finding_entry,
+    parse_structured_plan_review,
+)
+from agent_loop_helpers import structured_plan_review, structured_pr_review  # noqa: E402
+
+_FILING_TEXT = "A later concern."
+_FILING_TRIGGER = "An upload that returns HTTP 503 on every attempt."
+_FILING_IMPACT = "The run retries forever."
+_FILING_REJECTED_VALUES = ("", 5, {"nested": "x"}, "x" * 2001)
+
+
+def _pr_future(entry):
+    parsed = parse_structured_pr_review(
+        structured_pr_review(future_followups=[entry]), reviewer="OpenAI Codex",
+        architecture_status_mode="legacy",
+    )
+    assert parsed is not None
+    (future,) = parsed.followups.future
+    return future, parsed
+
+
+def _plan_future(entry):
+    parsed = parse_structured_plan_review(
+        structured_plan_review(future_followups=[entry]), reviewer="OpenAI Codex",
+        architecture_status_mode="legacy",
+    )
+    assert parsed is not None
+    (future,) = parsed.items.future
+    return future, parsed
+
+
+def _filing_rules(records):
+    return sorted((record.element_path.rsplit(".", 1)[-1], record.rule) for record in records)
+
+
+def test_pr_future_followup_records_both_filing_claims_with_unchanged_text_2208():
+    future, parsed = _pr_future(
+        {"text": _FILING_TEXT, "trigger": _FILING_TRIGGER, "impact": _FILING_IMPACT}
+    )
+    assert future.filing_fields == ("impact", "trigger")
+    # Byte-identical to the pre-change fold of unknown keys.
+    assert future.text == f"{_FILING_TEXT} trigger: {_FILING_TRIGGER} impact: {_FILING_IMPACT}"
+    assert parsed.sub_item_degradations == ()
+
+
+def test_pr_blocking_item_trigger_is_unchanged_and_never_a_filing_claim_2208():
+    parsed = parse_structured_pr_review(
+        structured_pr_review(
+            state="blocking",
+            blocking_items=[{"text": "Fix it.", "trigger": _FILING_TRIGGER, "impact": _FILING_IMPACT}],
+        ),
+        reviewer="OpenAI Codex", architecture_status_mode="legacy",
+    )
+    (item,) = parsed.blocking_items
+    assert item.text == f"Fix it. trigger: {_FILING_TRIGGER} impact: {_FILING_IMPACT}"
+    assert item.filing_fields == ()
+    assert parsed.sub_item_degradations == ()
+
+
+def test_plan_future_followup_records_filing_claims_and_keeps_labelled_impact_2208():
+    entry = {"text": _FILING_TEXT, "trigger": _FILING_TRIGGER, "impact": _FILING_IMPACT}
+    future, _parsed = _plan_future(entry)
+    assert future.filing_fields == ("impact", "trigger")
+    assert future.text == _flatten_plan_review_finding(entry, item_context="x")
+    assert future.text == f"{_FILING_TEXT} Impact: {_FILING_IMPACT} trigger: {_FILING_TRIGGER}"
+
+
+@pytest.mark.parametrize("key", ["trigger", "impact"])
+@pytest.mark.parametrize("value", _FILING_REJECTED_VALUES, ids=["blank", "number", "object", "overlong"])
+def test_pr_future_followup_drops_a_rejected_filing_claim_2208(key, value):
+    """Matrix row `malformed-field-degrades` (PR parse)."""
+    other = "impact" if key == "trigger" else "trigger"
+    entry = {"text": _FILING_TEXT, key: value, other: "Present."}
+    future, parsed = _pr_future(entry)
+    assert future.filing_fields == (other,)
+    assert future.text == f"{_FILING_TEXT} {other}: Present."
+    assert _filing_rules(parsed.sub_item_degradations) == sorted(
+        [(key, "filing-claim-unparseable"), (key, "filing-claim-ineligible")]
+    )
+    assert all(r.outcome in {"claim-dropped", "claim-not-counted"} for r in parsed.sub_item_degradations)
+
+
+_PLAN_REJECTED_CASES = [
+    *(("trigger", value) for value in _FILING_REJECTED_VALUES),
+    # A long plan `impact` is accepted by today's parser (see the kept-text test).
+    *(("impact", value) for value in _FILING_REJECTED_VALUES[:3]),
+    ("impact", ["first part", "second part"]),
+]
+
+
+@pytest.mark.parametrize(("key", "value"), _PLAN_REJECTED_CASES)
+def test_plan_future_followup_drops_a_rejected_filing_claim_2208(key, value):
+    """Matrix row `malformed-field-degrades` (plan parse)."""
+    other = "impact" if key == "trigger" else "trigger"
+    entry = {"text": _FILING_TEXT, key: value, other: "Present."}
+    with pytest.raises(AgentLoopError):
+        _flatten_plan_review_finding(entry, item_context="x")
+    future, parsed = _plan_future(entry)
+    assert future.filing_fields == (other,)
+    assert future.text == _flatten_plan_review_finding(
+        {"text": _FILING_TEXT, other: "Present."}, item_context="x"
+    )
+    assert _filing_rules(parsed.filing_claim_degradations) == sorted(
+        [(key, "filing-claim-unparseable"), (key, "filing-claim-ineligible")]
+    )
+
+
+@pytest.mark.parametrize(
+    ("flow", "key", "value"),
+    [
+        ("pr", "trigger", ["first part", "second part"]),
+        ("pr", "impact", ["first part", "second part"]),
+        ("plan", "trigger", ["first part", "second part"]),
+        # Today's plan parser unwraps a one-element `impact` list (#2109).
+        ("plan", "impact", ["first part"]),
+    ],
+)
+def test_accepted_but_ineligible_string_list_claim_keeps_legacy_text_2208(flow, key, value):
+    """Matrix row `accepted-ineligible-claim-kept`: string-list claims."""
+    other = "impact" if key == "trigger" else "trigger"
+    entry = {"text": _FILING_TEXT, key: value, other: "Present."}
+    if flow == "pr":
+        future, parsed = _pr_future(entry)
+        records = parsed.sub_item_degradations
+        expected = _parse_pr_finding_entry(
+            entry, item_context="x", allow_sub_items=False, allow_evidence_row_ids=False
+        )[0]
+    else:
+        future, parsed = _plan_future(entry)
+        records = parsed.filing_claim_degradations
+        expected = _flatten_plan_review_finding(entry, item_context="x")
+    assert future.text == expected
+    assert "first part" in future.text
+    assert future.filing_fields == (other,)
+    assert _filing_rules(records) == [(key, "filing-claim-ineligible")]
+
+
+def test_accepted_but_ineligible_long_plan_impact_keeps_legacy_text_2208():
+    """Matrix row `accepted-ineligible-claim-kept`: a plan impact over 2000 characters."""
+    entry = {"text": _FILING_TEXT, "trigger": _FILING_TRIGGER, "impact": "y" * 2500}
+    future, parsed = _plan_future(entry)
+    assert future.text == _flatten_plan_review_finding(entry, item_context="x")
+    assert "y" * 2500 in future.text
+    assert future.filing_fields == ("trigger",)
+    assert _filing_rules(parsed.filing_claim_degradations) == [("impact", "filing-claim-ineligible")]
+
+
+def test_entry_still_invalid_without_its_claims_raises_the_original_error_2208():
+    entry = {"text": _FILING_TEXT, "trigger": "", "bogus": 5}
+    with pytest.raises(AgentLoopError, match=r"unknown field\(s\): bogus, trigger"):
+        _pr_future(entry)
+    with pytest.raises(AgentLoopError, match="bogus, trigger"):
+        _plan_future(entry)

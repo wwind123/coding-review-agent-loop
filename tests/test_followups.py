@@ -28,6 +28,10 @@ from coding_review_agent_loop.semantic_dedupe import (
 )
 from coding_review_agent_loop.usage import RunUsageContext
 
+# Both filing claims (#2208): the publication-mechanics tests below file their
+# notes, so each note carries a reachable trigger and an impact.
+FILEABLE = ("impact", "trigger")
+
 
 def _source(*, parent: int) -> FollowupSourceContext:
     return FollowupSourceContext(
@@ -105,7 +109,7 @@ def test_pr_review_reuses_semantically_equivalent_planning_tracker(
         pr_number=488,
         head_sha="head-488",
         pr_comments=[],
-        followups=[ApprovedFollowup(reviewer="Claude", text=proposed)],
+        followups=[ApprovedFollowup(filing_fields=FILEABLE, reviewer="Claude", text=proposed)],
         source_context=_source(parent=parent),
         semantic_transport=transport,
     )
@@ -159,7 +163,7 @@ def test_quota_reset_escapes_without_creation_or_publication(tmp_path):
             pr_number=488,
             head_sha="head-488",
             pr_comments=[],
-            followups=[ApprovedFollowup(reviewer="Claude", text="Capture salvage missed by an empty HEAD diff.")],
+            followups=[ApprovedFollowup(filing_fields=FILEABLE, reviewer="Claude", text="Capture salvage missed by an empty HEAD diff.")],
             source_context=_source(parent=473),
             semantic_transport=transport,
         )
@@ -182,7 +186,7 @@ def test_replay_skips_search_and_model(tmp_path):
         pr_number=488,
         head_sha="head-488",
         pr_comments=comments,
-        followups=[ApprovedFollowup(reviewer="Claude", text="later")],
+        followups=[ApprovedFollowup(filing_fields=FILEABLE, reviewer="Claude", text="later")],
         source_context=_source(parent=473),
         semantic_transport=transport,
     ) is False
@@ -207,11 +211,11 @@ def test_semantic_batch_matcher_merges_high_confidence_group_identity(tmp_path):
     matcher = SemanticDedupeMatcher(runner=runner, config=config, transport=transport)
     reconciliation = reconcile_approved_followups(
         [
-            ApprovedFollowup(
+            ApprovedFollowup(filing_fields=FILEABLE,
                 reviewer="Claude",
                 text="Preserve recovery artifacts for files that never enter the index.",
             ),
-            ApprovedFollowup(
+            ApprovedFollowup(filing_fields=FILEABLE,
                 reviewer="Gemini",
                 text="Capture worktree-only files in the salvage artifact when the repository diff is empty.",
             ),
@@ -255,7 +259,7 @@ def test_medium_confidence_files_with_possible_duplicate_note(tmp_path):
         head_sha="head-488",
         pr_comments=[],
         followups=[
-            ApprovedFollowup(
+            ApprovedFollowup(filing_fields=FILEABLE,
                 reviewer="Claude",
                 text="Capture recovery data for files that exist only in the worktree.",
             )
@@ -271,7 +275,7 @@ def test_medium_confidence_files_with_possible_duplicate_note(tmp_path):
 
 
 def test_pr_followup_body_renders_lookup_context():
-    followup = ApprovedFollowup(reviewer="Claude", text="Track the deferred recovery work.")
+    followup = ApprovedFollowup(filing_fields=FILEABLE, reviewer="Claude", text="Track the deferred recovery work.")
     reconciliation = reconcile_approved_followups([followup])
 
     body = _followup_issue_body(
@@ -304,7 +308,7 @@ def test_existing_parent_issue_is_not_reused_as_followup_tracker(tmp_path):
         pr_number=488,
         head_sha="head-488",
         pr_comments=[],
-        followups=[ApprovedFollowup(reviewer="Claude", text="Track deferred recovery work.")],
+        followups=[ApprovedFollowup(filing_fields=FILEABLE, reviewer="Claude", text="Track deferred recovery work.")],
         source_context=_source(parent=473),
     ) is True
     assert len(runner.issues) == 1
@@ -548,9 +552,9 @@ def test_oversized_plan_followup_issue_body_is_shortened():
     assert len(huge_note) > MAX_GITHUB_BODY_CHARS
     followup = PlanGroupedApprovedFollowup(
         text="Split the transport rewrite into its own stage.",
-        items=(ApprovedFollowup(reviewer="codex", text=huge_note),),
+        items=(ApprovedFollowup(filing_fields=FILEABLE, reviewer="codex", text=huge_note),),
         sources=(
-            PlanApprovedFollowupSource(
+            PlanApprovedFollowupSource(filing_fields=FILEABLE,
                 item_id="item-1", reviewer="codex", source_round=1, text=huge_note
             ),
         ),
@@ -578,7 +582,7 @@ def test_oversized_pr_followup_issue_body_is_shortened():
     huge_note = "\n".join(f"Reviewer note line {index}: " + "detail " * 30 for index in range(3_000))
     followup = GroupedApprovedFollowup(
         text="Bound the remaining tool-created bodies.",
-        items=(ApprovedFollowup(reviewer="codex", text=huge_note),),
+        items=(ApprovedFollowup(filing_fields=FILEABLE, reviewer="codex", text=huge_note),),
     )
 
     body = _followup_issue_body(99, followup)
@@ -610,9 +614,9 @@ def test_oversized_plan_followup_update_notes_alone_are_shortened():
     assert sum(len(note) for note in notes) > MAX_GITHUB_BODY_CHARS
     followup = PlanGroupedApprovedFollowup(
         text="Bound the remaining plan-derived bodies.",
-        items=(ApprovedFollowup(reviewer="codex", text="Short original note."),),
+        items=(ApprovedFollowup(filing_fields=FILEABLE, reviewer="codex", text="Short original note."),),
         sources=(
-            PlanApprovedFollowupSource(
+            PlanApprovedFollowupSource(filing_fields=FILEABLE,
                 item_id="item-1",
                 reviewer="codex",
                 source_round=1,
@@ -959,7 +963,7 @@ def issue_env(monkeypatch):
 
 def _followup_group(text="Bound the remaining tool-created bodies."):
     return GroupedApprovedFollowup(
-        text=text, items=(ApprovedFollowup(reviewer="codex", text=text),)
+        text=text, items=(ApprovedFollowup(filing_fields=FILEABLE, reviewer="codex", text=text),)
     )
 
 
@@ -973,8 +977,8 @@ def _canonical_followup_body(text="Bound the remaining tool-created bodies."):
 def _plan_group(note="note"):
     return PlanGroupedApprovedFollowup(
         text="Split the transport rewrite into its own stage.",
-        items=(ApprovedFollowup(reviewer="codex", text=note),),
-        sources=(PlanApprovedFollowupSource(item_id="item-1", reviewer="codex", source_round=1, text=note),),
+        items=(ApprovedFollowup(filing_fields=FILEABLE, reviewer="codex", text=note),),
+        sources=(PlanApprovedFollowupSource(filing_fields=FILEABLE, item_id="item-1", reviewer="codex", source_round=1, text=note),),
     )
 
 
@@ -982,7 +986,7 @@ def test_followup_identity_record_leads_pr_and_plan_bodies_and_survives_bounding
     huge = "\n".join(f"Reviewer note line {i}: " + "detail " * 30 for i in range(3_000))
     pr_body = _followup_issue_body(
         488,
-        GroupedApprovedFollowup(text="Bound bodies.", items=(ApprovedFollowup(reviewer="codex", text=huge),)),
+        GroupedApprovedFollowup(text="Bound bodies.", items=(ApprovedFollowup(filing_fields=FILEABLE, reviewer="codex", text=huge),)),
         source_context=_source(parent=1),
     )
     plan_body = _plan_followup_issue_body(
@@ -996,7 +1000,7 @@ def test_followup_identity_record_leads_pr_and_plan_bodies_and_survives_bounding
     # The identity is stable for the same source and text, and distinct otherwise.
     again = _followup_issue_body(
         488,
-        GroupedApprovedFollowup(text="Bound bodies.", items=(ApprovedFollowup(reviewer="x", text="other"),)),
+        GroupedApprovedFollowup(text="Bound bodies.", items=(ApprovedFollowup(filing_fields=FILEABLE, reviewer="x", text="other"),)),
         source_context=_source(parent=1),
     )
     assert again.splitlines()[0] == pr_body.splitlines()[0]
@@ -1452,7 +1456,7 @@ def _two_batch_groups():
     return (
         GroupedApprovedFollowup(
             text="Preserve recovery artifacts for files that never enter the index.",
-            items=(ApprovedFollowup(reviewer="Gemini", text="Preserve recovery artifacts."),),
+            items=(ApprovedFollowup(filing_fields=FILEABLE, reviewer="Gemini", text="Preserve recovery artifacts."),),
         ),
     )
 
@@ -1474,7 +1478,7 @@ def test_semantic_batch_matcher_reraises_configuration_error(tmp_path):
     match = _semantic_batch_matcher(_raising_matcher(tmp_path, error), source_context=_source(parent=473))
 
     with pytest.raises(SemanticDedupeConfigurationError) as raised:
-        match(ApprovedFollowup(reviewer="Claude", text="later"), _two_batch_groups())
+        match(ApprovedFollowup(filing_fields=FILEABLE, reviewer="Claude", text="later"), _two_batch_groups())
     assert raised.value is error
 
 
@@ -1489,7 +1493,7 @@ def test_semantic_batch_matcher_keeps_provider_failure_fallback(tmp_path, capsys
         source_context=_source(parent=473),
     )
 
-    assert match(ApprovedFollowup(reviewer="Claude", text="later"), _two_batch_groups()) is None
+    assert match(ApprovedFollowup(filing_fields=FILEABLE, reviewer="Claude", text="later"), _two_batch_groups()) is None
     assert "provider/environment failure" in capsys.readouterr().err
 
 
@@ -1498,12 +1502,12 @@ def test_semantic_batch_matcher_budget_and_quota_unchanged(tmp_path):
     budget = _semantic_batch_matcher(
         _raising_matcher(tmp_path, BudgetExhausted("spent")), source_context=_source(parent=473)
     )
-    assert budget(ApprovedFollowup(reviewer="Claude", text="later"), _two_batch_groups()) is None
+    assert budget(ApprovedFollowup(filing_fields=FILEABLE, reviewer="Claude", text="later"), _two_batch_groups()) is None
     quota = _semantic_batch_matcher(
         _raising_matcher(tmp_path, QuotaResetExceededError("far")), source_context=_source(parent=473)
     )
     with pytest.raises(QuotaResetExceededError):
-        quota(ApprovedFollowup(reviewer="Claude", text="later"), _two_batch_groups())
+        quota(ApprovedFollowup(filing_fields=FILEABLE, reviewer="Claude", text="later"), _two_batch_groups())
 
 
 def _find_existing_with(tmp_path, matcher):
@@ -1512,7 +1516,7 @@ def _find_existing_with(tmp_path, matcher):
     return _find_existing_for_group(
         FakeRunner(),
         config=matcher.config,
-        followup=ApprovedFollowup(reviewer="Claude", text="Capture salvage recovery artifacts"),
+        followup=ApprovedFollowup(filing_fields=FILEABLE, reviewer="Claude", text="Capture salvage recovery artifacts"),
         candidates=(
             FoundIssue(
                 number=484,
@@ -1575,7 +1579,7 @@ def _publish_pr_followups(runner, config, texts=_ENV_FOLLOWUPS):
         pr_number=488,
         head_sha="head-488",
         pr_comments=[],
-        followups=[ApprovedFollowup(reviewer="Claude", text=text) for text in texts],
+        followups=[ApprovedFollowup(filing_fields=FILEABLE, reviewer="Claude", text=text) for text in texts],
         source_context=_source(parent=473),
     )
 
@@ -1585,7 +1589,7 @@ def _publish_plan_followups(runner, config, *, sources=None, texts=_ENV_FOLLOWUP
 
     if sources is None:
         sources = [
-            PlanApprovedFollowupSource(item_id=f"item-{index}", reviewer="codex", source_round=1, text=text)
+            PlanApprovedFollowupSource(filing_fields=FILEABLE, item_id=f"item-{index}", reviewer="codex", source_round=1, text=text)
             for index, text in enumerate(texts, start=1)
         ]
     return _publish_plan_approved_followups(
@@ -1837,11 +1841,11 @@ def test_unresolvable_backend_skips_semantic_matching_with_one_log_line(
         head_sha="head-488",
         pr_comments=[],
         followups=[
-            ApprovedFollowup(
+            ApprovedFollowup(filing_fields=FILEABLE,
                 reviewer="Claude",
                 text="Ensure salvage captures worktree-only files when the HEAD diff is empty.",
             ),
-            ApprovedFollowup(
+            ApprovedFollowup(filing_fields=FILEABLE,
                 reviewer="Codex",
                 text="Make salvage keep files that exist only in the worktree for recovery.",
             ),
@@ -1874,7 +1878,7 @@ def test_unavailable_matcher_never_invokes_transport(tmp_path, monkeypatch, caps
                 source_context=_source(parent=473).render(),
             )
     batch = _semantic_batch_matcher(matcher, source_context=_source(parent=473))
-    assert batch(ApprovedFollowup(reviewer="Claude", text="x"), _two_batch_groups()) is None
+    assert batch(ApprovedFollowup(filing_fields=FILEABLE, reviewer="Claude", text="x"), _two_batch_groups()) is None
     assert matcher.calls == 0
     err = capsys.readouterr().err
     assert err.count(_SKIP_LINE) == 1
@@ -1972,7 +1976,7 @@ def test_notes_are_listed_but_never_filed_as_issues(tmp_path):
         plan_hash="5bc5e322dc57a74d",
         plan_subject="subject-884",
         issue_comments=[],
-        sources=[PlanApprovedFollowupSource(
+        sources=[PlanApprovedFollowupSource(filing_fields=FILEABLE,
             item_id="item-1", reviewer="codex", source_round=1,
             text="Split the transport rewrite into its own stage.",
         )],
@@ -2069,7 +2073,7 @@ _DELIVERED_LINE = (
 def _plan_source(item_id, text):
     from coding_review_agent_loop.followups import PlanApprovedFollowupSource
 
-    return PlanApprovedFollowupSource(item_id=item_id, reviewer="codex", source_round=1, text=text)
+    return PlanApprovedFollowupSource(filing_fields=FILEABLE, item_id=item_id, reviewer="codex", source_round=1, text=text)
 
 
 def _publish_with_notes(runner, tmp_path, *, sources, notes, issue_comments=()):
@@ -2174,3 +2178,377 @@ def test_resume_after_announcement_files_nothing_2192(tmp_path):
     assert rerun is False
     assert len(runner.issues) == issues_before == 1
     assert len(runner.comments) == comments_before
+
+
+# --- #2208: issue-mode filing is decided per note from typed filing claims ---
+
+import dataclasses as _dataclasses  # noqa: E402
+
+from agent_loop_helpers import structured_plan_review, structured_pr_review  # noqa: E402
+from coding_review_agent_loop.followups import (  # noqa: E402
+    _approved_followup_from_unresolved_item,
+    _plan_followup_source_from_unresolved_item,
+    followup_filing_reason,
+)
+from coding_review_agent_loop.protocol import (  # noqa: E402
+    parse_structured_plan_review,
+    parse_structured_pr_review,
+)
+from coding_review_agent_loop.round_closure_writer import (  # noqa: E402
+    mint_pr_review_items,
+    mint_plan_review_items,
+)
+
+_FILEABLE_TEXT = "Bound the retry loop in the uploader."
+_NOT_FILED_TEXT = "Document the cache directory layout for operators."
+_SECOND_NOT_FILED = "Rename the scratch-report helper for clarity."
+_NOT_FILED_HEADING = "Not filed (summary only):"
+
+
+def _note(text, fields=FILEABLE, reviewer="Claude"):
+    return ApprovedFollowup(reviewer=reviewer, text=text, filing_fields=tuple(fields))
+
+
+def _publish_notes(runner, config, notes, *, pr_comments=()):
+    return _publish_approved_followups(
+        runner,
+        config=config,
+        pr_number=488,
+        head_sha="head-488",
+        pr_comments=list(pr_comments),
+        followups=list(notes),
+        source_context=_source(parent=473),
+    )
+
+
+def _plan_note(item_id, text, fields=FILEABLE):
+    from coding_review_agent_loop.followups import PlanApprovedFollowupSource
+
+    return PlanApprovedFollowupSource(
+        item_id=item_id, reviewer="codex", source_round=1, text=text, filing_fields=tuple(fields),
+    )
+
+
+def _publish_plan_notes(runner, config, sources, *, notes=None):
+    return _publish_plan_approved_followups(
+        runner,
+        config=config,
+        issue_number=2208,
+        approved_plan="Approved plan summary.",
+        plan_hash="7117763347a3f69f",
+        plan_subject="subject-2208",
+        issue_comments=[],
+        sources=list(sources),
+        source_context=_source(parent=2208),
+        implementation_notes=notes,
+    )
+
+
+def _not_filed_section(comment):
+    assert _NOT_FILED_HEADING in comment
+    return comment.split(_NOT_FILED_HEADING, 1)[1]
+
+
+@pytest.mark.parametrize(
+    ("fields", "reason"),
+    [
+        (("impact", "trigger"), None),
+        (("impact",), "no reachable trigger"),
+        (("trigger",), "no impact"),
+        ((), "no reachable trigger or impact"),
+    ],
+)
+def test_followup_filing_reason_is_decided_from_typed_claims_2208(fields, reason):
+    assert followup_filing_reason(_note("Any text trigger: x impact: y", fields)) == reason
+    assert followup_filing_reason(_plan_note("item-1", "Any text", fields)) == reason
+
+
+def test_issue_mode_files_only_the_note_with_both_claims_2208(tmp_path):
+    """Matrix rows `pr-issue-both-fields` and `pr-issue-missing-trigger`."""
+    runner = FakeRunner(issue_urls=["https://github.com/OWNER/REPO/issues/901"])
+    config = make_config(tmp_path, approved_followups="issue", semantic_followup_dedupe=False)
+
+    assert _publish_notes(
+        runner, config, [_note(_FILEABLE_TEXT), _note(_NOT_FILED_TEXT, ("impact",), reviewer="Codex")]
+    ) is True
+
+    assert [issue["title"] for issue in runner.issues] == [
+        f"Follow up future review note: {_FILEABLE_TEXT}"
+    ]
+    assert _NOT_FILED_TEXT not in "".join(issue["body"] for issue in runner.issues)
+    # The tracker search covered only the fileable note.
+    searched = json.dumps(runner.search_issues_calls)
+    assert "cache directory" not in searched
+    comment = runner.comments[-1]
+    assert comment.startswith("Created approved-review future follow-up issues for PR #488:")
+    assert "https://github.com/OWNER/REPO/issues/901" in comment
+    assert f"Created: {_FILEABLE_TEXT}" in comment
+    section = _not_filed_section(comment)
+    assert f"- {_NOT_FILED_TEXT} (Codex) — not filed: no reachable trigger" in section
+    assert _FILEABLE_TEXT not in section
+    assert "An operator may file any of the notes above by hand." in section
+    assert "AGENT_APPROVED_FOLLOWUPS" in comment
+    assert comment.index(_NOT_FILED_HEADING) < comment.index("-- coding-review-agent-loop")
+
+
+@pytest.mark.parametrize("entry", ("pr", "plan"))
+def test_no_fileable_note_posts_summary_without_matcher_or_tracker_2208(tmp_path, monkeypatch, entry):
+    """Matrix row `pr-issue-none-fileable`: semantic dedupe on, nothing fileable."""
+    clone_calls: list[object] = []
+    _break_isolated_clone(monkeypatch, clone_calls)
+    runner = FakeRunner(issue_urls=["https://github.com/OWNER/REPO/issues/901"])
+    config = make_config(tmp_path, approved_followups="fix-and-issue")
+    assert config.semantic_followup_dedupe
+
+    if entry == "pr":
+        published = _publish_notes(
+            runner, config, [_note(_NOT_FILED_TEXT, ("impact",)), _note(_SECOND_NOT_FILED, ())],
+        )
+        record = "AGENT_APPROVED_FOLLOWUPS"
+    else:
+        published = _publish_plan_notes(
+            runner, config,
+            [_plan_note("item-1", _NOT_FILED_TEXT, ("impact",)), _plan_note("item-2", _SECOND_NOT_FILED, ())],
+        )
+        record = "AGENT_PLAN_APPROVED_FOLLOWUPS"
+
+    assert published is True
+    assert clone_calls == []
+    assert runner.search_issues_calls == []
+    assert runner.issues == []
+    assert not any(cmd[:3] == ["gh", "issue", "create"] for cmd, _cwd in runner.commands)
+    comment = runner.comments[-1]
+    assert record in comment
+    section = _not_filed_section(comment)
+    assert f"- {_NOT_FILED_TEXT} (" in section and "not filed: no reachable trigger\n" in section
+    assert f"- {_SECOND_NOT_FILED} (" in section and "not filed: no reachable trigger or impact" in section
+    if entry == "pr":
+        assert comment.startswith("Approved-review future follow-ups for PR #488:")
+        assert "No follow-up was filed as an issue." in comment
+    else:
+        assert comment.startswith("Planning complete for issue #2208.")
+        assert "Filed future follow-up issues:" not in comment
+
+
+def test_fileable_publication_without_identity_keeps_the_no_marker_return_2208(tmp_path):
+    """Matrix row `fileable-publish-no-identity`: a resume retries the filing."""
+    runner = FakeRunner(issue_urls=[None])
+    config = make_config(tmp_path, approved_followups="issue", semantic_followup_dedupe=False)
+
+    assert _publish_notes(
+        runner, config, [_note(_FILEABLE_TEXT), _note(_NOT_FILED_TEXT, ("impact",))]
+    ) is False
+
+    assert len(runner.issues) == 1
+    assert runner.comments == []
+
+
+def test_plan_approval_files_only_the_note_with_both_claims_2208(tmp_path):
+    """Matrix row `plan-approval-split`, with the #2192 delivered-note split intact."""
+    runner = FakeRunner(issue_urls=["https://github.com/OWNER/REPO/issues/901"])
+    config = make_config(tmp_path, approved_followups="fix-and-issue", semantic_followup_dedupe=False)
+
+    assert _publish_plan_notes(
+        runner, config,
+        [
+            _plan_note("item-1", _FILEABLE_TEXT),
+            _plan_note("item-2", _NOT_FILED_TEXT, ("impact",)),
+            _plan_note("item-3", _DELIVERED_NOTE),
+        ],
+        notes=_collected_notes(_DELIVERED_NOTE),
+    ) is True
+
+    assert [issue["title"] for issue in runner.issues] == [
+        f"Follow up future plan-review note: {_FILEABLE_TEXT}"
+    ]
+    comment = runner.comments[-1]
+    assert "Filed future follow-up issues:" in comment
+    assert "- https://github.com/OWNER/REPO/issues/901" in comment
+    section = _not_filed_section(comment)
+    assert f"- {_NOT_FILED_TEXT} (codex) — not filed: no reachable trigger" in section
+    # The delivered note appears only in the implementation-notes section.
+    assert _DELIVERED_NOTE not in section.split("These planning-stage future follow-ups", 1)[0]
+    assert f"1 {_DELIVERED_LINE}" in comment
+    assert "AGENT_PLAN_APPROVED_FOLLOWUPS" in comment
+
+
+# Parser-to-publication: the real parser, minting and ledger conversion.
+
+def _parsed_pr_notes(entries, *, reviewer="OpenAI Codex"):
+    parsed = parse_structured_pr_review(
+        structured_pr_review(future_followups=entries), reviewer=reviewer,
+        architecture_status_mode="legacy",
+    )
+    items = mint_pr_review_items(
+        parsed, reviewer=reviewer, round_number=1, next_item_number=1,
+        has_blocking_summary=False, approved_followups="issue",
+    )
+    return [_approved_followup_from_unresolved_item(item) for item in items]
+
+
+def _parsed_plan_sources(entries, *, reviewer="OpenAI Codex"):
+    parsed = parse_structured_plan_review(
+        structured_plan_review(future_followups=entries), reviewer=reviewer,
+        architecture_status_mode="legacy",
+    )
+    items = mint_plan_review_items(parsed, round_number=1, next_item_number=1, prior_items=())
+    return [_plan_followup_source_from_unresolved_item(item) for item in items]
+
+
+_TRIGGER = "An upload that returns HTTP 503 on every attempt."
+_IMPACT = "The run retries forever."
+
+
+@pytest.mark.parametrize("trigger", ["", "t" * 2001], ids=["blank", "overlong"])
+@pytest.mark.parametrize("entry", ("pr", "plan"))
+def test_rejected_trigger_reaches_the_not_filed_summary_2208(tmp_path, entry, trigger):
+    """Matrix row `malformed-field-degrades`: parsed, accepted and not filed."""
+    raw = {"text": "A later concern", "trigger": trigger, "impact": "Incorrect output"}
+    runner = FakeRunner(issue_urls=["https://github.com/OWNER/REPO/issues/901"])
+    config = make_config(tmp_path, approved_followups="issue", semantic_followup_dedupe=False)
+    if entry == "pr":
+        assert _publish_notes(runner, config, _parsed_pr_notes([raw])) is True
+    else:
+        assert _publish_plan_notes(runner, config, _parsed_plan_sources([raw])) is True
+    assert runner.issues == []
+    section = _not_filed_section(runner.comments[-1])
+    assert "A later concern" in section
+    assert "not filed: no reachable trigger\n" in section
+
+
+@pytest.mark.parametrize("entry", ("pr", "plan"))
+def test_both_claims_through_the_parser_are_filed_2208(tmp_path, entry):
+    """Matrix row `pr-issue-both-fields` end to end from the reviewer JSON."""
+    raw = {"text": _FILEABLE_TEXT, "trigger": _TRIGGER, "impact": _IMPACT}
+    runner = FakeRunner(issue_urls=["https://github.com/OWNER/REPO/issues/901"])
+    config = make_config(tmp_path, approved_followups="issue", semantic_followup_dedupe=False)
+    if entry == "pr":
+        assert _publish_notes(runner, config, _parsed_pr_notes([raw])) is True
+    else:
+        assert _publish_plan_notes(runner, config, _parsed_plan_sources([raw])) is True
+    assert len(runner.issues) == 1
+    assert _FILEABLE_TEXT in runner.issues[0]["title"]
+    assert _NOT_FILED_HEADING not in runner.comments[-1]
+
+
+_LONG_IMPACT = "Impact detail. " * 150  # over 2000 characters
+
+
+def _accepted_ineligible_entries(entry):
+    entries = [{"text": "Track the slow sweep", "trigger": ["first step", "second step"], "impact": _IMPACT}]
+    if entry == "plan":
+        entries.append({"text": "Bound the export size", "trigger": _TRIGGER, "impact": _LONG_IMPACT})
+    return entries
+
+
+@pytest.mark.parametrize("entry", ("pr", "plan"))
+def test_accepted_but_ineligible_claims_are_listed_with_legacy_text_in_issue_mode_2208(tmp_path, entry):
+    """Matrix row `accepted-ineligible-claim-kept` (issue mode)."""
+    runner = FakeRunner(issue_urls=["https://github.com/OWNER/REPO/issues/901"])
+    config = make_config(tmp_path, approved_followups="issue", semantic_followup_dedupe=False)
+    raws = _accepted_ineligible_entries(entry)
+    if entry == "pr":
+        notes = _parsed_pr_notes(raws)
+        assert _publish_notes(runner, config, notes) is True
+        texts = [note.text for note in notes]
+    else:
+        sources = _parsed_plan_sources(raws)
+        assert _publish_plan_notes(runner, config, sources) is True
+        texts = [source.text for source in sources]
+    assert runner.issues == []
+    section = _not_filed_section(runner.comments[-1])
+    assert "trigger: first step, second step" in texts[0]
+    for text in texts:
+        assert f"- {text} (" in section
+    assert "not filed: no reachable trigger" in section
+    if entry == "plan":
+        assert _LONG_IMPACT.strip() in texts[1]
+        assert "not filed: no impact" in section
+
+
+def _summary_comment(tmp_path, mode, entry, notes_or_sources):
+    runner = FakeRunner()
+    config = make_config(tmp_path, approved_followups=mode)
+    if entry == "pr":
+        assert _publish_notes(runner, config, notes_or_sources) is True
+    else:
+        assert _publish_plan_notes(runner, config, notes_or_sources) is True
+    assert runner.issues == []
+    assert runner.search_issues_calls == []
+    return runner.comments[-1]
+
+
+@pytest.mark.parametrize("mode", ("summarize", "fix-and-summarize"))
+@pytest.mark.parametrize("entry", ("pr", "plan"))
+def test_summarize_modes_are_unchanged_by_filing_claims_2208(tmp_path, mode, entry):
+    """Matrix rows `summarize-unchanged` and `accepted-ineligible-claim-kept` (summarize)."""
+    raws = [
+        {"text": _FILEABLE_TEXT, "trigger": _TRIGGER, "impact": _IMPACT},
+        *_accepted_ineligible_entries(entry),
+    ]
+    if entry == "pr":
+        parsed = [
+            *_parsed_pr_notes(raws),
+            # Same rendered text from another reviewer, without claims: a
+            # mixed-eligibility duplicate group.
+            *_parsed_pr_notes(
+                [f"{_FILEABLE_TEXT} trigger: {_TRIGGER} impact: {_IMPACT}"], reviewer="Anthropic Claude"
+            ),
+        ]
+        legacy = [_dataclasses.replace(note, filing_fields=()) for note in parsed]
+    else:
+        parsed = [
+            *_parsed_plan_sources(raws),
+            *_parsed_plan_sources(
+                [f"{_FILEABLE_TEXT} Impact: {_IMPACT} trigger: {_TRIGGER}"], reviewer="Anthropic Claude"
+            ),
+        ]
+        legacy = [_dataclasses.replace(source, filing_fields=()) for source in parsed]
+    assert any(item.filing_fields for item in parsed)
+
+    comment = _summary_comment(tmp_path / "new", mode, entry, parsed)
+    reference = _summary_comment(tmp_path / "legacy", mode, entry, legacy)
+
+    assert comment == reference
+    assert _NOT_FILED_HEADING not in comment
+    assert "not filed:" not in comment
+    assert "Trigger:" not in comment
+    if entry == "pr":
+        assert (
+            f"- {_FILEABLE_TEXT} trigger: {_TRIGGER} impact: {_IMPACT} (OpenAI Codex, Anthropic Claude)"
+            in comment
+        )
+    else:
+        assert f"- {_FILEABLE_TEXT} Impact: {_IMPACT} trigger: {_TRIGGER} (OpenAI Codex, Anthropic Claude)" in comment
+
+
+def test_mixed_eligibility_duplicate_appears_in_both_issue_mode_sections_2208(tmp_path):
+    """A concern raised once with and once without claims: accepted as harmless."""
+    runner = FakeRunner(issue_urls=["https://github.com/OWNER/REPO/issues/901"])
+    config = make_config(tmp_path, approved_followups="issue", semantic_followup_dedupe=False)
+    raw = {"text": _FILEABLE_TEXT, "trigger": _TRIGGER, "impact": _IMPACT}
+    notes = [
+        *_parsed_pr_notes([raw]),
+        *_parsed_pr_notes([f"{_FILEABLE_TEXT} trigger: {_TRIGGER} impact: {_IMPACT}"], reviewer="Anthropic Claude"),
+    ]
+    assert _publish_notes(runner, config, notes) is True
+    assert len(runner.issues) == 1
+    section = _not_filed_section(runner.comments[-1])
+    assert "(Anthropic Claude) — not filed: no reachable trigger or impact" in section
+
+
+def test_downgraded_carried_item_has_no_filing_claims_and_is_summarized_2208(tmp_path):
+    """Step 5: an item moved to future by a disposition carries no filing claims."""
+    from coding_review_agent_loop.unresolved_items import _next_unresolved_item
+
+    blocker = _next_unresolved_item(
+        item_number=1, reviewer="Codex", source_round=1, text="A hypothetical blocker.", status="blocking",
+    )
+    downgraded = _dataclasses.replace(blocker, status="future")
+    note = _approved_followup_from_unresolved_item(downgraded)
+    assert note.filing_fields == ()
+    runner = FakeRunner(issue_urls=["https://github.com/OWNER/REPO/issues/901"])
+    config = make_config(tmp_path, approved_followups="issue", semantic_followup_dedupe=False)
+    assert _publish_notes(runner, config, [note]) is True
+    assert runner.issues == []
+    assert "A hypothetical blocker." in _not_filed_section(runner.comments[-1])

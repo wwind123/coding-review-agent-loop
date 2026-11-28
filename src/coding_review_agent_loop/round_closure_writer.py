@@ -393,7 +393,8 @@ def mint_pr_review_items(
                  fix_scope=followup.fix_scope, sub_items=followup.sub_items)
     if approved_followups != "ignore":
         for followup in parsed.followups.future:  # type: ignore[attr-defined]
-            mint(reviewer=followup.reviewer, text=followup.text, status="future")
+            mint(reviewer=followup.reviewer, text=followup.text, status="future",
+                 filing_fields=followup.filing_fields)
     return items
 
 
@@ -467,6 +468,8 @@ def mint_plan_review_items(
                 item_number=next_item_number + len(items), reviewer=item.reviewer,
                 source_round=round_number, text=item.text, status=status,
                 **plan_review_item_tags(item, prior_items),  # type: ignore[arg-type]
+                # Filing claims exist only on future follow-ups (#2208).
+                filing_fields=getattr(item, "filing_fields", ()) if status == "future" else (),
             ))
     return items
 

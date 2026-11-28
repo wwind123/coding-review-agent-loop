@@ -638,6 +638,7 @@ def test_pr_loop_summarizes_approved_followups_from_multiple_reviewers(tmp_path)
     assert "future work and did not block merge readiness" in summary
     assert summary.endswith("-- coding-review-agent-loop")
 
+@pytest.mark.usefixtures("fileable_followups")
 def test_pr_loop_creates_issues_for_approved_followups(tmp_path):
     runner = FakeRunner(
         codex_outputs=[
@@ -707,6 +708,7 @@ def test_pr_loop_creates_issues_for_approved_followups(tmp_path):
     assert "future work and did not block merge readiness" in issue_summary
     assert issue_summary.endswith("-- coding-review-agent-loop")
 
+@pytest.mark.usefixtures("fileable_followups")
 def test_pr_loop_deduplicates_approved_followup_issues_across_reviewers(tmp_path):
     runner = FakeRunner(
         codex_outputs=[
@@ -803,6 +805,7 @@ def test_reconcile_approved_followups_selects_more_specific_canonical_wording_an
     assert reconciliation.skipped_by_cap == 1
     assert reconciliation.deduplicated_count == 1
 
+@pytest.mark.usefixtures("fileable_followups")
 def test_pr_loop_files_earlier_future_followup_not_repeated_in_final_round(tmp_path):
     runner = FakeRunner(
         codex_outputs=[
@@ -864,6 +867,7 @@ def test_pr_loop_files_earlier_future_followup_not_repeated_in_final_round(tmp_p
     assert "Update from Codex: Still useful as separate tracking." in runner.issues[0]["body"]
 
 
+@pytest.mark.usefixtures("fileable_followups")
 def test_pr_loop_does_not_allocate_new_items_for_repeated_carried_future_followups(tmp_path):
     future_text = "Rate limit the preferences write endpoint to avoid provider validation abuse."
     runner = FakeRunner(
@@ -993,6 +997,7 @@ def test_pr_loop_does_not_file_resolved_earlier_future_followup(tmp_path):
     assert runner.issues == []
     assert not any(comment.startswith("Created approved-review future follow-up issues") for comment in runner.comments)
 
+@pytest.mark.usefixtures("fileable_followups")
 def test_pr_loop_semantically_deduplicates_followup_issues_and_keeps_provenance(tmp_path):
     runner = FakeRunner(
         codex_outputs=[
@@ -1039,6 +1044,7 @@ def test_pr_loop_semantically_deduplicates_followup_issues_and_keeps_provenance(
     assert "- Gemini: Document repair pass ownership" in body
     assert "Reconciliation: 1 filed, 1 deduplicated, 0 skipped by cap." in runner.comments[-1]
 
+@pytest.mark.usefixtures("fileable_followups")
 def test_pr_loop_suppresses_followup_issue_summary_when_no_urls_returned(tmp_path):
     runner = FakeRunner(
         codex_outputs=[
@@ -1065,6 +1071,7 @@ def test_pr_loop_creates_no_issues_without_approved_followups(tmp_path):
     assert len(runner.comments) == 1
     assert runner.issues == []
 
+@pytest.mark.usefixtures("fileable_followups")
 def test_pr_loop_logs_created_followup_issue_url(tmp_path, capsys):
     runner = FakeRunner(
         codex_outputs=[
@@ -1142,6 +1149,7 @@ def test_pr_loop_treats_same_pr_prose_followups_as_blocking_without_fix_mode(tmp
     assert not runner.issues
     assert not any(cmd[:1] == ["claude"] for cmd, _cwd in runner.commands)
 
+@pytest.mark.usefixtures("fileable_followups")
 def test_pr_loop_caps_approved_followup_issues(tmp_path):
     runner = FakeRunner(
         codex_outputs=[
@@ -1242,6 +1250,7 @@ def test_blocking_same_pr_followup_reaches_coder_even_when_approved_followups_ig
     assert "Rename the helper before merge." in followup_prompt
     assert "does not enable a same-pr fix path" not in followup_prompt
 
+@pytest.mark.usefixtures("fileable_followups")
 def test_pr_loop_fix_and_issue_uses_final_round_future_followups_after_same_pr_cleanup(tmp_path):
     runner = FakeRunner(
         codex_outputs=[
@@ -1268,6 +1277,7 @@ def test_pr_loop_fix_and_issue_uses_final_round_future_followups_after_same_pr_c
     commands = [cmd[:3] for cmd, _cwd in runner.commands]
     assert commands.count(["gh", "issue", "create"]) == 1
 
+@pytest.mark.usefixtures("fileable_followups")
 def test_pr_loop_fix_and_issue_files_carried_blocking_round_future_followups(tmp_path):
     # Issue #1389: a future follow-up raised on a blocking round is no longer
     # dropped; it is filed at approval like an approved-review future item.
@@ -1297,6 +1307,7 @@ def test_pr_loop_fix_and_issue_files_carried_blocking_round_future_followups(tmp
     coder_prompts = [cmd[-1] for cmd, _cwd in runner.commands if cmd[:1] == ["claude"]]
     assert coder_prompts and all("Off-scope item from the blocking round." not in p for p in coder_prompts)
 
+@pytest.mark.usefixtures("fileable_followups")
 def test_pr_loop_fix_and_issue_uses_only_final_round_future_followups(tmp_path):
     runner = FakeRunner(
         codex_outputs=[
@@ -1387,6 +1398,7 @@ def test_pr_loop_fix_and_summarize_uses_only_final_round_future_followups(tmp_pa
     assert "Add Codex's larger follow-up later." not in summary
     assert "Add Claude's larger follow-up later." not in summary
 
+@pytest.mark.usefixtures("fileable_followups")
 def test_pr_loop_fix_and_issue_extracts_final_round_bullet_and_prose_future_followups(tmp_path):
     runner = FakeRunner(
         codex_outputs=[
@@ -1673,6 +1685,7 @@ def _advance_head_after_coder_1389(monkeypatch, runner, *, interrupt=None):
     return Interrupted
 
 
+@pytest.mark.usefixtures("fileable_followups")
 def test_blocking_pr_review_future_followup_is_recorded_and_filed_at_approval(tmp_path, monkeypatch):
     runner = FakeRunner(
         codex_outputs=[
@@ -1746,6 +1759,7 @@ def test_blocking_pr_review_future_followup_is_not_recorded_under_ignore(tmp_pat
     assert all("item [item-2]" not in prompt for prompt in _coder_prompts_1389(runner))
 
 
+@pytest.mark.usefixtures("fileable_followups")
 def test_compact_carried_blocker_downgraded_on_blocking_round_is_filed_once(tmp_path, monkeypatch):
     runner = FakeRunner(
         codex_outputs=[
@@ -1797,6 +1811,7 @@ def test_compact_carried_blocker_downgraded_on_blocking_round_is_filed_once(tmp_
     assert "unresolved blocking item [item-2]" in coder_prompts[1]
 
 
+@pytest.mark.usefixtures("fileable_followups")
 def test_resume_after_blocking_round_future_followup_publishes_it_once(tmp_path, monkeypatch):
     runner = FakeRunner(
         codex_outputs=[
@@ -1904,6 +1919,7 @@ def test_resume_after_future_item_repromotion_never_publishes_it(tmp_path, monke
     assert "Validate the config path before use." in coder_prompts[-1]
 
 
+@pytest.mark.usefixtures("fileable_followups")
 def test_merge_conflict_handoff_omits_retained_future_followup_and_still_files_it(
     tmp_path, monkeypatch
 ):
@@ -2205,3 +2221,46 @@ def test_resumed_scratch_report_classification(tmp_path, monkeypatch):
     assert payload['out_of_checkout_context_runs_not_evidence'] == [baseline]
     assert payload['local_test_evidence'] is None
     assert metadata.raw_structured_coder_response == raw
+
+
+# --- #2208: the per-note filing gate through the real PR loop ----------------
+
+
+def test_pr_loop_issue_mode_files_only_notes_with_both_filing_claims_2208(tmp_path):
+    """Matrix rows `pr-issue-both-fields` and `pr-issue-missing-trigger` via run_pr_loop."""
+    runner = FakeRunner(
+        codex_outputs=[
+            structured_pr_review(
+                state="approved",
+                summary="Codex approves.",
+                future_followups=[
+                    {
+                        "text": "Bound the retry loop in the uploader.",
+                        "trigger": "An upload that returns HTTP 503 on every attempt.",
+                        "impact": "The run retries forever.",
+                    },
+                    {"text": "Document the cache layout.", "impact": "Operators guess the layout."},
+                    "Rename the scratch helper.",
+                ],
+                reviewer="OpenAI Codex",
+            ),
+        ],
+    )
+    config = make_config(tmp_path, approved_followups="issue", semantic_followup_dedupe=False)
+
+    assert run_pr_loop(runner, pr_number=77, config=config) == 0
+
+    assert len(runner.issues) == 1
+    assert runner.issues[0]["title"].startswith(
+        "Follow up future review note: Bound the retry loop in the uploader. trigger: "
+    )
+    assert "Document the cache layout" not in runner.issues[0]["body"]
+    summary = runner.comments[-1]
+    assert summary.startswith("Created approved-review future follow-up issues for PR #77:")
+    not_filed = summary.split("Not filed (summary only):", 1)[1]
+    assert (
+        "- Document the cache layout. impact: Operators guess the layout. (Codex) "
+        "— not filed: no reachable trigger"
+    ) in not_filed
+    assert "- Rename the scratch helper. (Codex) — not filed: no reachable trigger or impact" in not_filed
+    assert "AGENT_APPROVED_FOLLOWUPS" in summary

@@ -5,8 +5,9 @@ from __future__ import annotations
 import json
 import hashlib
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from types import MappingProxyType
+from typing import TypeVar
 import dataclasses
 from dataclasses import dataclass, field
 
@@ -24,6 +25,8 @@ from .protocol_discuss_types import (
 )
 from .protocol_markers import sanitize_historical_text
 from .review_scheduling import normalize_fix_scope
+
+_T = TypeVar("_T")
 
 from .protocol_common import (
     ANY_HEADING_RE,
@@ -172,6 +175,19 @@ class ApprovedFollowup:
     # review or was already present.  Advisory telemetry only; never part of
     # the finding text and never an input to classification or approval.
     provenance: str | None = None
+    # Sorted subset of FILING_CLAIM_FIELDS the raising reviewer supplied as
+    # valid filing claims on a ``future_followups`` entry (#2208).  Decides
+    # only whether issue-mode publication files the note; never part of the
+    # text.  Empty for every other finding list.
+    filing_fields: tuple[str, ...] = ()
+
+# Reviewer-written filing claims on a future follow-up (#2208): ``trigger`` is
+# an input or sequence that reaches the case in the current code, ``impact``
+# is what goes wrong.  Both must be valid for issue-mode filing.
+FILING_CLAIM_TRIGGER = "trigger"
+FILING_CLAIM_IMPACT = "impact"
+FILING_CLAIM_FIELDS: tuple[str, ...] = (FILING_CLAIM_IMPACT, FILING_CLAIM_TRIGGER)
+FILING_CLAIM_MAX_CHARS = 2000
 
 # Allowed values of the optional plan review finding ``provenance`` key (#1505).
 PROVENANCE_REVISION_INTRODUCED = "revision_introduced"
@@ -300,6 +316,9 @@ class UnresolvedReviewItem:
     repeat_of: str | None = None
     origin_scope: str | None = None
     screenshot_request: dict | None = None
+    # Filing claims of a minted future follow-up (#2208); reviewer findings
+    # only.  Legacy records decode to (), which is never fileable.
+    filing_fields: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         from .review_images_coverage import validate_item
@@ -474,6 +493,8 @@ class ParsedPlanReview:
     architecture_impact_degradations: tuple[ParseDegradation, ...] = ()
     # Finding provenance tags that degraded to untagged (#1505).
     provenance_degradations: tuple[ParseDegradation, ...] = ()
+    # Future follow-up filing claims that were dropped or not counted (#2208).
+    filing_claim_degradations: tuple[ParseDegradation, ...] = field(default=(), compare=False)
     # Parser-derived (#2100): well-formed disposition IDs outside the live
     # carried set, dropped before parsing.  Never part of any payload encoding.
     ignored_prior_disposition_ids: tuple[str, ...] = field(default=(), compare=False)
@@ -2124,6 +2145,89 @@ def _flatten_plan_review_finding(raw: object, *, item_context: str) -> str:
     return " ".join(parts)
 
 
+def _valid_filing_claim(value: object) -> bool:
+    """Whether a filing claim counts toward issue-mode filing (#2208).
+
+    Pure eligibility: a string, non-empty after strip, of at most
+    FILING_CLAIM_MAX_CHARS characters.  Never edits the finding text.
+    """
+    return isinstance(value, str) and bool(value.strip()) and len(value.strip()) <= FILING_CLAIM_MAX_CHARS
+
+
+def _filing_claim_rejected(key: str, value: object, *, text_fields: frozenset[str]) -> bool:
+    """Whether today's finding parser rejects this claim value on its own (#2208).
+
+    ``text_fields`` names claim keys the parser reads as a labelled text field
+    (plan ``impact``); every other claim key is folded as an unknown key.
+    """
+    if key in text_fields:
+        try:
+            _expect_non_empty_string(value, context=key)
+        except AgentLoopError:
+            return True
+        return False
+    if _flat_object_defect({key: value}) is not None:
+        return True
+    entries = [value] if isinstance(value, str) else value
+    return len(entries) > REVIEW_FINDING_FOLD_MAX_ENTRIES or any(  # type: ignore[arg-type]
+        len(entry) > REVIEW_FINDING_FOLD_MAX_VALUE_CHARS for entry in entries  # type: ignore[union-attr]
+    )
+
+
+def _parse_future_followup_claims(
+    raw: object,
+    parse: Callable[[object], _T],
+    *,
+    item_context: str,
+    text_fields: frozenset[str] = frozenset(),
+) -> tuple[_T, tuple[str, ...], tuple[ParseDegradation, ...]]:
+    """Parse one future follow-up legacy-first and read its filing claims (#2208).
+
+    Rendering is decided only by the unchanged parser: an entry it accepts
+    keeps its text byte for byte.  Only when that parse raises are the
+    ``trigger``/``impact`` keys whose values the parser rejects removed and
+    the entry parsed again; if it still fails, the original error propagates.
+    Filing eligibility is a separate predicate and never causes a re-ask.
+    """
+    if not isinstance(raw, dict) or not any(key in raw for key in FILING_CLAIM_FIELDS):
+        return parse(raw), (), ()
+    degradations: list[ParseDegradation] = []
+    kept: Mapping[str, object] = raw
+    try:
+        result = parse(raw)
+    except AgentLoopError as original:
+        rejecting = [
+            key for key in FILING_CLAIM_FIELDS
+            if key in raw and _filing_claim_rejected(key, raw[key], text_fields=text_fields)
+        ]
+        if not rejecting:
+            raise
+        kept = {key: value for key, value in raw.items() if key not in rejecting}
+        try:
+            result = parse(kept)
+        except AgentLoopError:
+            raise original from None
+        for key in rejecting:
+            degradations.append(ParseDegradation.build(
+                element_path=f"{item_context}.{key}",
+                rule="filing-claim-unparseable",
+                observed=raw[key],
+                outcome="claim-dropped",
+            ))
+    filing_fields = tuple(
+        sorted(key for key in FILING_CLAIM_FIELDS if key in kept and _valid_filing_claim(kept[key]))
+    )
+    for key in FILING_CLAIM_FIELDS:
+        if key in raw and key not in filing_fields:
+            degradations.append(ParseDegradation.build(
+                element_path=f"{item_context}.{key}",
+                rule="filing-claim-ineligible",
+                observed=raw[key],
+                outcome="claim-not-counted",
+            ))
+    return result, filing_fields, tuple(degradations)
+
+
 def _normalize_review_finding_shapes(
     payload: dict[str, object], field_names: Sequence[str], *, context: str, pr_findings: bool
 ) -> dict[str, object]:
@@ -2174,6 +2278,38 @@ def _expect_plan_review_finding_list(
         _flatten_plan_review_finding(raw, item_context=f"{context} at index {index}")
         for index, raw in enumerate(value)
     )
+
+
+def _expect_plan_future_followup_list(
+    payload: dict[str, object],
+    *,
+    context: str,
+) -> tuple[tuple[str, ...], tuple[tuple[str, ...], ...], tuple[ParseDegradation, ...]]:
+    """Plan ``future_followups`` with positional filing claims (#2208).
+
+    Returns ``(texts, filing_fields, degradations)``; ``filing_fields`` is
+    aligned with ``texts`` by index.  ``impact`` stays a labelled text field.
+    """
+    value = payload.get("future_followups", [])
+    if not isinstance(value, list):
+        raise AgentLoopError(f"{context} must be a JSON array.")
+    texts: list[str] = []
+    fields: list[tuple[str, ...]] = []
+    degradations: list[ParseDegradation] = []
+    for index, raw in enumerate(value):
+        item_context = f"{context} at index {index}"
+        text, filing_fields, records = _parse_future_followup_claims(
+            raw,
+            lambda entry, item_context=item_context: _flatten_plan_review_finding(
+                entry, item_context=item_context
+            ),
+            item_context=item_context,
+            text_fields=frozenset({FILING_CLAIM_IMPACT}),
+        )
+        texts.append(text)
+        fields.append(filing_fields)
+        degradations.extend(records)
+    return tuple(texts), tuple(fields), tuple(degradations)
 
 
 def _plan_review_finding_provenances(
@@ -2272,64 +2408,42 @@ def _expect_review_finding_list(
     degradations: list[ParseDegradation] | None = None,
     allow_sub_items: bool = True,
     allow_evidence_row_ids: bool = False,
+    filing_claims: bool = False,
 ) -> tuple[ApprovedFollowup, ...]:
-    """Accept legacy strings and the scoped PR finding representation."""
+    """Accept legacy strings and the scoped PR finding representation.
+
+    ``filing_claims`` (#2208, ``future_followups`` only) reads the optional
+    ``trigger``/``impact`` filing claims legacy-first; see
+    ``_parse_future_followup_claims``.
+    """
     value = payload.get(field_name, [])
     if not isinstance(value, list):
         raise AgentLoopError(f"{context} must be a JSON array.")
     findings: list[ApprovedFollowup] = []
     for index, raw in enumerate(value):
         item_context = f"{context} at index {index}"
-        sub_items: tuple[str, ...] = ()
-        evidence_row_ids: tuple[str, ...] = ()
-        if isinstance(raw, str):
-            text = _expect_non_empty_string(raw, context=item_context)
-            scope = None
-        else:
-            item = _expect_object(raw, context=item_context)
-            if "text" not in item:
-                raise AgentLoopError(f"{item_context} is missing required field(s): text")
-            folded_parts, folded_keys, unknown = _fold_unknown_finding_keys(
-                item,
-                accepted=REVIEW_FINDING_PR_ACCEPTED_KEYS,
-                reserved=REVIEW_FINDING_RESERVED_KEYS | PLAN_REVIEW_FINDING_ID_FIELDS,
+
+        def parse(entry: object, item_context: str = item_context) -> tuple[
+            str, tuple[str, ...] | None, tuple[str, ...], tuple[str, ...], tuple[ParseDegradation, ...]
+        ]:
+            return _parse_pr_finding_entry(
+                entry,
                 item_context=item_context,
+                allow_sub_items=allow_sub_items,
+                allow_evidence_row_ids=allow_evidence_row_ids,
             )
-            if unknown:
-                raise AgentLoopError(
-                    f"{item_context} has unknown field(s): {', '.join(sorted(unknown))}"
-                )
-            if "evidence_row_ids" in item:
-                if not allow_evidence_row_ids:
-                    raise AgentLoopError(
-                        f"{item_context}.evidence_row_ids is accepted only on `blocking_items`."
-                    )
-                evidence_row_ids = _expect_evidence_row_ids(
-                    item["evidence_row_ids"], context=f"{item_context}.evidence_row_ids"
-                )
-            text = _expect_non_empty_string(item["text"], context=f"{item_context}.text")
-            if folded_parts:
-                text = " ".join([text, *folded_parts])
-            try:
-                scope = normalize_fix_scope(item.get("fix_scope")) if "fix_scope" in item else None
-            except AgentLoopError as exc:
-                raise AgentLoopError(f"{item_context}.fix_scope is invalid: {exc}") from exc
-            if "sub_items" in item:
-                if allow_sub_items:
-                    sub_items, record = _degradable_sub_items(
-                        item["sub_items"], context=item_context
-                    )
-                else:
-                    sub_items = ()
-                    record = ParseDegradation.build(
-                        element_path=f"{item_context}.sub_items",
-                        rule="sub_items-not-supported-on-this-finding-list",
-                        observed=item["sub_items"],
-                        outcome="claim-dropped",
-                    )
-                if record is not None and degradations is not None:
-                    degradations.append(record)
-            _log_folded_finding_keys(item_context, folded_keys)
+
+        filing_fields: tuple[str, ...] = ()
+        if filing_claims:
+            parsed_entry, filing_fields, claim_records = _parse_future_followup_claims(
+                raw, parse, item_context=item_context
+            )
+        else:
+            parsed_entry, claim_records = parse(raw), ()
+        text, scope, sub_items, evidence_row_ids, records = parsed_entry
+        if degradations is not None:
+            degradations.extend(records)
+            degradations.extend(claim_records)
         findings.append(
             ApprovedFollowup(
                 reviewer=reviewer,
@@ -2337,9 +2451,70 @@ def _expect_review_finding_list(
                 fix_scope=scope,
                 sub_items=sub_items,
                 evidence_row_ids=evidence_row_ids,
+                filing_fields=filing_fields,
             )
         )
     return tuple(findings)
+
+
+def _parse_pr_finding_entry(
+    raw: object,
+    *,
+    item_context: str,
+    allow_sub_items: bool,
+    allow_evidence_row_ids: bool,
+) -> tuple[str, tuple[str, ...] | None, tuple[str, ...], tuple[str, ...], tuple[ParseDegradation, ...]]:
+    """Parse one PR finding entry; returns text, scope, sub-items, row IDs, records."""
+    sub_items: tuple[str, ...] = ()
+    evidence_row_ids: tuple[str, ...] = ()
+    records: list[ParseDegradation] = []
+    if isinstance(raw, str):
+        return _expect_non_empty_string(raw, context=item_context), None, (), (), ()
+    item = _expect_object(raw, context=item_context)
+    if "text" not in item:
+        raise AgentLoopError(f"{item_context} is missing required field(s): text")
+    folded_parts, folded_keys, unknown = _fold_unknown_finding_keys(
+        item,
+        accepted=REVIEW_FINDING_PR_ACCEPTED_KEYS,
+        reserved=REVIEW_FINDING_RESERVED_KEYS | PLAN_REVIEW_FINDING_ID_FIELDS,
+        item_context=item_context,
+    )
+    if unknown:
+        raise AgentLoopError(
+            f"{item_context} has unknown field(s): {', '.join(sorted(unknown))}"
+        )
+    if "evidence_row_ids" in item:
+        if not allow_evidence_row_ids:
+            raise AgentLoopError(
+                f"{item_context}.evidence_row_ids is accepted only on `blocking_items`."
+            )
+        evidence_row_ids = _expect_evidence_row_ids(
+            item["evidence_row_ids"], context=f"{item_context}.evidence_row_ids"
+        )
+    text = _expect_non_empty_string(item["text"], context=f"{item_context}.text")
+    if folded_parts:
+        text = " ".join([text, *folded_parts])
+    try:
+        scope = normalize_fix_scope(item.get("fix_scope")) if "fix_scope" in item else None
+    except AgentLoopError as exc:
+        raise AgentLoopError(f"{item_context}.fix_scope is invalid: {exc}") from exc
+    if "sub_items" in item:
+        if allow_sub_items:
+            sub_items, record = _degradable_sub_items(
+                item["sub_items"], context=item_context
+            )
+        else:
+            sub_items = ()
+            record = ParseDegradation.build(
+                element_path=f"{item_context}.sub_items",
+                rule="sub_items-not-supported-on-this-finding-list",
+                observed=item["sub_items"],
+                outcome="claim-dropped",
+            )
+        if record is not None:
+            records.append(record)
+    _log_folded_finding_keys(item_context, folded_keys)
+    return text, scope, sub_items, evidence_row_ids, tuple(records)
 
 
 EVIDENCE_ROW_IDS_MAX = 32
@@ -3599,12 +3774,14 @@ def _structured_followups(
     *,
     reviewer: str,
     provenances: Sequence[str | None] = (),
+    filing_fields: Sequence[tuple[str, ...]] = (),
 ) -> tuple[ApprovedFollowup, ...]:
     return tuple(
         ApprovedFollowup(
             reviewer=reviewer,
             text=item,
             provenance=provenances[index] if index < len(provenances) else None,
+            filing_fields=filing_fields[index] if index < len(filing_fields) else (),
         )
         for index, item in enumerate(items)
     )
@@ -3728,7 +3905,7 @@ def parse_structured_pr_review(
     )
     future_followups = _expect_review_finding_list(
         payload, "future_followups", context="pr_review.future_followups", reviewer=reviewer,
-        degradations=sub_item_degradations, allow_sub_items=False,
+        degradations=sub_item_degradations, allow_sub_items=False, filing_claims=True,
     )
     raw_dispositions, ignored_ids = _partition_live_dispositions(
         payload["prior_item_dispositions"], carried_item_ids
@@ -3901,10 +4078,8 @@ def parse_structured_plan_review(
         "same_plan_followups",
         context="plan_review.same_plan_followups",
     )
-    future_followups = _expect_plan_review_finding_list(
-        payload,
-        "future_followups",
-        context="plan_review.future_followups",
+    future_followups, future_filing_fields, filing_claim_degradations = (
+        _expect_plan_future_followup_list(payload, context="plan_review.future_followups")
     )
     raw_implementation_notes = _expect_plan_review_finding_list(
         payload,
@@ -3958,6 +4133,7 @@ def parse_structured_plan_review(
             future=_structured_followups(
                 future_followups, reviewer=reviewer,
                 provenances=provenances["future_followups"],
+                filing_fields=future_filing_fields,
             ),
         )
     )
@@ -3973,6 +4149,14 @@ def parse_structured_plan_review(
     if provenance_degradations:
         parsed = dataclasses.replace(
             parsed, provenance_degradations=tuple(provenance_degradations)
+        )
+    if filing_claim_degradations:
+        for record in filing_claim_degradations:
+            _logger.warning(
+                "%s: filing claim not counted (%s)", record.element_path, record.rule
+            )
+        parsed = dataclasses.replace(
+            parsed, filing_claim_degradations=filing_claim_degradations
         )
     if ignored_ids:
         parsed = dataclasses.replace(parsed, ignored_prior_disposition_ids=ignored_ids)

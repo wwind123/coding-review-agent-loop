@@ -671,6 +671,14 @@ def _plan_review_volatile_blocks(
     )
 
 
+# Filing-claim guidance (#2208); the same in every --approved-followups mode.
+_FUTURE_FOLLOWUP_FILING_GUIDANCE = """To have a `future_followups` entry filed as a GitHub issue, write it as an
+object with `text`, `trigger` (an input or sequence that reaches the case in
+the current code) and `impact` (what goes wrong). An entry without both is
+listed in the run summary and not filed.
+"""
+
+
 def _future_followup_scope_guidance(flow: str) -> str:
     """Static guidance separating future work from implementer advice (#2192)."""
     if flow == "plan":
@@ -680,13 +688,13 @@ merge of the change this plan produces. Advice for the implementer of this plan
 belongs in `implementation_notes`, never in `future_followups`. A note about
 code outside the change, or about later work, still belongs in
 `future_followups`.
-"""
+""" + _FUTURE_FOLLOWUP_FILING_GUIDANCE
     return """`future_followups` is only for independent later work that survives the
 merge of this PR. Advice for the implementer of this PR belongs in a
 non-blocking note in the review `summary` (or in current-PR work when it must
 be done before merge), never in `future_followups`. A note about code outside
 the change, or about later work, still belongs in `future_followups`.
-"""
+""" + _FUTURE_FOLLOWUP_FILING_GUIDANCE
 
 
 def _plan_review_implementation_notes_guidance() -> str:

@@ -170,3 +170,75 @@ def test_2156_a_malformed_identity_is_rejected(value):
     if isinstance(value, str):
         with pytest.raises(ValueError):
             _planner_2156(prior_plan_content_identity=value)
+
+
+# --- Future follow-up filing claims (#2208) ----------------------------------
+
+from coding_review_agent_loop.round_metadata import (  # noqa: E402
+    _deserialize_unresolved_item,
+    _serialize_unresolved_item,
+)
+
+
+def _future_item(**fields):
+    return UnresolvedReviewItem(
+        item_id="item-3", reviewer="Codex", source_round=1, text="Later work.",
+        status="future", source_status="future", **fields,
+    )
+
+
+def _resumed_new_items(item):
+    review = PostedRoundMetadata(
+        flow="pr", role="reviewer", agent="Codex", round_number=1, subject=HEAD,
+        state="approved", new_items=(item,),
+    )
+    records = _extract_round_metadata_records(
+        [SimpleNamespace(body=_attach_round_metadata("review", review))], flow="pr"
+    )
+    (record,) = records
+    return record.metadata.new_items
+
+
+def test_filing_fields_round_trip_through_posted_round_metadata_2208():
+    """Matrix row `resume-roundtrip`: a record written today keeps eligibility."""
+    item = _future_item(filing_fields=("impact", "trigger"))
+    assert _serialize_unresolved_item(item)["filing_fields"] == ["impact", "trigger"]
+    (resumed,) = _resumed_new_items(item)
+    assert resumed.filing_fields == ("impact", "trigger")
+    assert resumed == item
+
+
+def test_empty_filing_fields_are_omitted_and_decode_as_not_fileable_2208():
+    item = _future_item()
+    payload = _serialize_unresolved_item(item)
+    assert "filing_fields" not in payload
+    assert _deserialize_unresolved_item(payload).filing_fields == ()
+    (resumed,) = _resumed_new_items(item)
+    assert resumed.filing_fields == ()
+
+
+@pytest.mark.parametrize(
+    "raw",
+    ["impact", ["impact", "nonsense"], [1, 2], {"trigger": True}, None, [], [["trigger"]]],
+    ids=["string", "unknown-name", "numbers", "object", "null", "empty", "nested"],
+)
+def test_malformed_filing_fields_decode_as_not_fileable_2208(raw):
+    """Matrix row `resume-roundtrip`: never treat a malformed record as fileable."""
+    payload = _serialize_unresolved_item(_future_item())
+    payload["filing_fields"] = raw
+    assert _deserialize_unresolved_item(payload).filing_fields == ()
+
+
+def test_machine_obligations_never_carry_filing_fields_2208():
+    from coding_review_agent_loop.unresolved_items import _next_unresolved_item
+
+    machine = _next_unresolved_item(
+        item_number=4, reviewer="Orchestrator", source_round=1, text="CI failed.",
+        status="blocking", obligation_kind="merge-conflict", filing_fields=("impact", "trigger"),
+    )
+    assert machine.filing_fields == ()
+    reviewer = _next_unresolved_item(
+        item_number=5, reviewer="Codex", source_round=1, text="Later.", status="future",
+        filing_fields=("impact", "trigger"),
+    )
+    assert reviewer.filing_fields == ("impact", "trigger")

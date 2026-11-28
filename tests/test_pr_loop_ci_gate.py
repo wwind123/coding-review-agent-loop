@@ -3103,6 +3103,7 @@ def test_pr_loop_summary_marker_has_single_blank_line_before_footer_marker(tmp_p
         "-- coding-review-agent-loop"
     ) in summary
 
+@pytest.mark.usefixtures("fileable_followups")
 def test_pr_loop_creates_approved_followup_issues_before_unavailable_check_stop(tmp_path):
     runner = FakeRunner(
         codex_outputs=[
