@@ -8993,3 +8993,16 @@ def test_entry_still_invalid_without_its_claims_raises_the_original_error_2208()
         _pr_future(entry)
     with pytest.raises(AgentLoopError, match="bogus, trigger"):
         _plan_future(entry)
+
+
+@pytest.mark.parametrize("observed", ["", "   ", "x", 5, {"a": 1}, [], None])
+def test_every_built_parse_degradation_decodes_2208(observed):
+    """A record built from any observation round-trips through the strict decoder."""
+    from coding_review_agent_loop.protocol_common import ParseDegradation, parse_degradation_payload
+
+    for outcome in ("claim-dropped", "claim-not-counted"):
+        record = ParseDegradation.build(
+            element_path="pr_review.future_followups at index 0.trigger",
+            rule="filing-claim-ineligible", observed=observed, outcome=outcome,
+        )
+        assert parse_degradation_payload(record.to_payload()) == record

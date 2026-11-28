@@ -242,3 +242,37 @@ def test_machine_obligations_never_carry_filing_fields_2208():
         filing_fields=("impact", "trigger"),
     )
     assert reviewer.filing_fields == ("impact", "trigger")
+
+
+@pytest.mark.parametrize(
+    ("trigger", "expected"),
+    [
+        (["step 1", "step 2"], {("filing-claim-ineligible", "claim-not-counted")}),
+        ("", {("filing-claim-unparseable", "claim-dropped"),
+              ("filing-claim-ineligible", "claim-not-counted")}),
+    ],
+    ids=["accepted-ineligible", "rejected"],
+)
+def test_pr_filing_claim_degradations_survive_round_metadata_2208(trigger, expected):
+    """Every outcome the filing-claim parser emits decodes on resume (#2208)."""
+    from agent_loop_helpers import structured_pr_review
+    from coding_review_agent_loop.protocol import parse_structured_pr_review
+    from coding_review_agent_loop.protocol_common import PARSE_DEGRADATION_OUTCOMES
+
+    parsed = parse_structured_pr_review(
+        structured_pr_review(
+            future_followups=[{"text": "Later work", "trigger": trigger, "impact": "Breaks"}]
+        ),
+        reviewer="OpenAI Codex", architecture_status_mode="legacy",
+    )
+    records = parsed.sub_item_degradations
+    assert {(r.rule, r.outcome) for r in records} == expected
+    assert {r.outcome for r in records} <= PARSE_DEGRADATION_OUTCOMES
+    review = PostedRoundMetadata(
+        flow="pr", role="reviewer", agent="Codex", round_number=1, subject=HEAD,
+        state="approved", sub_item_degradations=records,
+    )
+    (record,) = _extract_round_metadata_records(
+        [SimpleNamespace(body=_attach_round_metadata("review", review))], flow="pr"
+    )
+    assert record.metadata.sub_item_degradations == records

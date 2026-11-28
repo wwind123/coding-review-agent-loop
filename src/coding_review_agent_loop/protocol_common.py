@@ -120,6 +120,8 @@ PARSE_DEGRADATION_OUTCOMES = frozenset(
         "normalized-to-changed",
         "degraded-to-undetermined",
         "claim-dropped",
+        # A future follow-up filing claim that is kept but not counted (#2208).
+        "claim-not-counted",
         "citation-dropped",
         "citations-decoded-from-string",
     }
@@ -159,6 +161,10 @@ class ParseDegradation:
     @classmethod
     def build(cls, *, element_path: str, rule: str, observed: object, outcome: str) -> "ParseDegradation":
         observed_text = observed if isinstance(observed, str) else json.dumps(observed, sort_keys=True, default=str)
+        if not observed_text.strip():
+            # A blank observation renders as its JSON literal, so the record
+            # still decodes on resume (#2208).
+            observed_text = json.dumps(observed_text)
         return cls(
             element_path=_bounded_single_line(element_path, PARSE_DEGRADATION_FIELD_CHARS),
             rule=_bounded_single_line(rule, PARSE_DEGRADATION_FIELD_CHARS),
