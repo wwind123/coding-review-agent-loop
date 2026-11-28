@@ -48,6 +48,7 @@ from .protocol_risk import (
     risk_test_matrix_identity,
 )
 from .protocol import (
+    FILING_CLAIM_FIELDS,
     ReviewItemDisposition,
     ReviewSubItem,
     SUB_ITEM_STATUSES,
@@ -1653,7 +1654,25 @@ def _serialize_unresolved_item(item: UnresolvedReviewItem) -> dict[str, object]:
         payload["origin_scope"] = item.origin_scope
     if item.repeat_of is not None:
         payload["repeat_of"] = item.repeat_of
+    # Future follow-up filing claims (#2208): omitted when empty so legacy
+    # items re-encode byte-identically.
+    if item.filing_fields:
+        payload["filing_fields"] = list(item.filing_fields)
     return payload
+
+
+def _deserialize_filing_fields(payload: dict) -> tuple[str, ...]:
+    """Decode persisted filing claims fail-closed (#2208).
+
+    Anything but a list of known claim names decodes to (), meaning not
+    fileable, so a resume never invents filing eligibility.
+    """
+    raw = payload.get("filing_fields")
+    if not isinstance(raw, list) or not raw:
+        return ()
+    if any(not isinstance(name, str) or name not in FILING_CLAIM_FIELDS for name in raw):
+        return ()
+    return tuple(sorted(set(raw)))
 
 
 def _deserialize_converted_row_ids(payload: dict, evidence_row_ids: tuple[str, ...]) -> tuple[str, ...]:
@@ -1897,6 +1916,7 @@ def _deserialize_unresolved_item(payload: object) -> UnresolvedReviewItem:
         repeat_of=_deserialize_repeat_of(payload),
         origin_scope=payload.get("origin_scope"),
         screenshot_request=payload.get("screenshot_request"),
+        filing_fields=_deserialize_filing_fields(payload),
     )
 
 

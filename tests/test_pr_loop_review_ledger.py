@@ -62,6 +62,7 @@ from pr_loop_test_helpers import (
 )
 
 
+@pytest.mark.usefixtures("fileable_followups")
 def test_pr_loop_keeps_blocking_review_with_off_scope_future_followups(tmp_path):
     # Issue #1389: a blocking review may carry an off-scope future follow-up.
     # It is rendered, never sent to the coder, and filed at approval.

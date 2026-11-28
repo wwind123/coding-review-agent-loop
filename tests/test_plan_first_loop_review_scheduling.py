@@ -2468,6 +2468,7 @@ def test_approved_resume_with_historical_board_link_keeps_approving_board(tmp_pa
 
 
 @pytest.mark.parametrize("mode,policy", [("auto", "issue"), ("auto", "ignore"), ("plan-only", "issue")])
+@pytest.mark.usefixtures("fileable_followups")
 def test_approved_neutral_resume_preserves_lifecycle_and_publication_parity(tmp_path, mode, policy):
     from coding_review_agent_loop.protocol import ReviewItemDisposition
     from coding_review_agent_loop.round_state import _extract_round_metadata_records
@@ -2578,6 +2579,7 @@ def test_approved_resume_does_not_activate_pending_post_approval_link(tmp_path):
 @pytest.mark.parametrize("policy", ["issue", "ignore"])
 @pytest.mark.parametrize("mode", ["plan-only", "auto"])
 @pytest.mark.parametrize("review_policy", ["primary-then-panel", "all-reviewers"])
+@pytest.mark.usefixtures("fileable_followups")
 def test_approved_publication_resume_preserves_followups(tmp_path, policy, mode, review_policy):
     runner, config, _ = _approved_closed_history(tmp_path, future=True)
     if review_policy == "all-reviewers":

@@ -503,6 +503,10 @@ merge of this PR. Advice for the implementer of this PR belongs in a
 non-blocking note in the review `summary` (or in current-PR work when it must
 be done before merge), never in `future_followups`. A note about code outside
 the change, or about later work, still belongs in `future_followups`.
+To have a `future_followups` entry filed as a GitHub issue, write it as an
+object with `text`, `trigger` (an input or sequence that reaches the case in
+the current code) and `impact` (what goes wrong). An entry without both is
+listed in the run summary and not filed.
 Approved means there are no blocking issues, no Same-PR follow-ups, and no
 carried-forward prior unresolved items left active for this round.
 Same-PR follow-ups will be sent back to Claude and require another review
@@ -541,6 +545,10 @@ merge of this PR. Advice for the implementer of this PR belongs in a
 non-blocking note in the review `summary` (or in current-PR work when it must
 be done before merge), never in `future_followups`. A note about code outside
 the change, or about later work, still belongs in `future_followups`.
+To have a `future_followups` entry filed as a GitHub issue, write it as an
+object with `text`, `trigger` (an input or sequence that reaches the case in
+the current code) and `impact` (what goes wrong). An entry without both is
+listed in the run summary and not filed.
 Do not use the Same-PR follow-ups section in this mode; mark the review blocking
 instead when small or local cleanup should be fixed before merge.
 Before returning approved, self-check that no Future follow-up is trivial or
@@ -6947,7 +6955,8 @@ def test_root_only_under_limit_full_prompt_equals_pre_change_output(tmp_path, mo
     implementation-notes list and guidance from #2145, and the shared
     all-background-work coder rule from #2157, and the reachable-today
     blocking-scope criterion from #2164, and the future-follow-up scope
-    guidance from #2192.
+    guidance from #2192, and the future-follow-up filing-claim guidance from
+    #2208.
     """
     import json as _golden_json
     import os as _golden_os
@@ -7895,3 +7904,32 @@ def test_pr_review_prompts_carry_future_followup_scope_2192(tmp_path, approved_f
 def test_ignore_followup_guidance_has_no_future_followup_scope_2192(tmp_path):
     config = make_config(tmp_path, approved_followups="ignore")
     assert _PR_FLOW_SENTENCE not in _build_followup_guidance(config)
+
+
+# --- #2208: future follow-up filing claims -----------------------------------
+
+_FILING_SENTENCE = "To have a `future_followups` entry filed as a GitHub issue, write it as an"
+
+
+def test_future_followup_guidance_names_both_filing_claims_in_both_flows_2208():
+    for flow in ("plan", "pr"):
+        text = " ".join(_future_followup_scope_guidance(flow).split())
+        assert "`trigger` (an input or sequence that reaches the case in the current code)" in text
+        assert "`impact` (what goes wrong)" in text
+        assert "An entry without both is listed in the run summary and not filed." in text
+
+
+@pytest.mark.parametrize("approved_followups", ["summarize", "fix-and-summarize", "issue", "fix-and-issue"])
+def test_filing_claim_guidance_is_mode_independent_in_review_prompts_2208(tmp_path, approved_followups):
+    config = make_config(tmp_path, approved_followups=approved_followups)
+    pr_prompt = build_review_prompt(77, 1, config, reviewer="codex", compact_context=False)
+    plan_prompt = build_plan_review_prompt(56, 1, "Plan.", config, reviewer="codex", compact_context=False)
+    # The filing guidance travels with every copy of the #2192 scope guidance.
+    scope = "`future_followups` is only for independent later work that survives the"
+    for prompt in (pr_prompt, plan_prompt):
+        assert prompt.count(_FILING_SENTENCE) == prompt.count(scope) >= 1
+
+
+def test_ignore_mode_pr_followup_guidance_has_no_filing_claims_2208(tmp_path):
+    config = make_config(tmp_path, approved_followups="ignore")
+    assert _FILING_SENTENCE not in _build_followup_guidance(config)

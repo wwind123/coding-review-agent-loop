@@ -169,6 +169,7 @@ def _next_unresolved_item(
     evidence_row_ids: Sequence[str] = (),
     provenance: str | None = None,
     repeat_of: str | None = None,
+    filing_fields: Sequence[str] = (),
 ) -> UnresolvedReviewItem:
     if obligation_kind is not None and authority is None:
         authority = MACHINE_AUTHORITY
@@ -215,6 +216,12 @@ def _next_unresolved_item(
         ),
         repeat_of=(
             repeat_of if authority not in {MACHINE_AUTHORITY, UNKNOWN_MACHINE_AUTHORITY} else None
+        ),
+        # Future follow-up filing claims (#2208); reviewer findings only.
+        filing_fields=(
+            tuple(filing_fields)
+            if authority not in {MACHINE_AUTHORITY, UNKNOWN_MACHINE_AUTHORITY}
+            else ()
         ),
     )
 

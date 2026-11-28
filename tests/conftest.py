@@ -331,3 +331,19 @@ def _tmp_path_stays_removable(tmp_path):
         pytest.fail("tmp_path cleanup failed:\n" + "\n".join(
             restoration_errors + verification_errors
         ), pytrace=False)
+
+
+@pytest.fixture
+def fileable_followups(monkeypatch):
+    """Opt-in: treat every approved follow-up as fileable (#2208).
+
+    For pre-#2208 tests of issue-filing mechanics (dedupe, caps, carry-over,
+    resume, ordering), several of which drive legacy prose reviews that cannot
+    carry the typed ``trigger``/``impact`` filing claims.  The per-note filing
+    gate itself is covered without this fixture by the #2208 tests in
+    tests/test_followups.py and tests/test_pr_loop_followups.py.
+    """
+    import coding_review_agent_loop.followups as followups_module
+
+    monkeypatch.setattr(followups_module, "followup_filing_reason", lambda note: None)
+
