@@ -440,6 +440,9 @@ class AuthenticatedCanonicalPr:
 
     record: IssuePrHandoffMetadata
     state: str
+    # The lineage the record was resolved from, so a direct-mode rerun can
+    # match a later retirement record against it (#2212).
+    lineage: IssuePrHandoffLineage | None = None
 
     @property
     def pr_number(self) -> int:
@@ -525,7 +528,7 @@ def authenticate_canonical_issue_pr(
             f"({exc}). Verify the PR exists and rerun `agent-loop pr {canonical.pr_number}` "
             "directly to continue, or close/select the correct duplicate."
         ) from exc
-    return AuthenticatedCanonicalPr(record=canonical, state=state)
+    return AuthenticatedCanonicalPr(record=canonical, state=state, lineage=lineage)
 
 
 def resolve_canonical_pr_for_issue(
@@ -565,6 +568,21 @@ def resolve_canonical_pr_for_issue(
         return ResolvedIssuePr(
             pr_number=authenticated.pr_number, source="canonical", evidence=authenticated.record
         )
+    return _resolve_legacy_closing_reference(
+        runner,
+        config=config,
+        issue_number=issue_number,
+        expected_fallback_scope=expected_fallback_scope,
+    )
+
+
+def _resolve_legacy_closing_reference(
+    runner: Runner,
+    *,
+    config: AgentLoopConfig,
+    issue_number: int,
+    expected_fallback_scope: IssuePrProvenanceScope | None | object,
+) -> ResolvedIssuePr | None:
     if expected_fallback_scope is _UNSET_FALLBACK_SCOPE:
         expected_fallback_scope = IssuePrProvenanceScope(
             repository=config.repo, issue_number=issue_number, flow="direct"
@@ -581,6 +599,100 @@ def resolve_canonical_pr_for_issue(
         pr_number=legacy_match.pr_number,
         source="legacy-closing-reference",
         evidence=legacy_match,
+    )
+
+
+@dataclass(frozen=True)
+class DirectIssuePrResolution:
+    """What a direct-mode (`--no-plan`) issue rerun should do (#2212).
+
+    ``resolved`` keeps the ``ResolvedIssuePr | None`` meaning of
+    :func:`resolve_canonical_pr_for_issue`.  ``retired`` is the canonical
+    handoff whose PR was closed unmerged and is therefore abandoned;
+    ``retirement_needed`` says no handoff-retirement record names it yet, so
+    the caller must post one before any coder invocation.
+    """
+
+    resolved: ResolvedIssuePr | None
+    retired: AuthenticatedCanonicalPr | None = None
+    retirement_needed: bool = False
+
+
+def resolve_direct_canonical_pr_for_issue(
+    runner: Runner,
+    *,
+    config: AgentLoopConfig,
+    issue_number: int,
+    issue_context: IssueContext,
+    expected_fallback_scope: IssuePrProvenanceScope | None | object = _UNSET_FALLBACK_SCOPE,
+) -> DirectIssuePrResolution:
+    """Direct-mode resolver: a CLOSED (unmerged) canonical PR is abandoned (#2212).
+
+    Unlike :func:`resolve_canonical_pr_for_issue`, a live-CLOSED canonical
+    handoff PR does not raise: it is reported as retired so the caller can
+    record the retirement and start a fresh attempt.  A MERGED PR still
+    raises.  A PR named by an authenticated handoff-retirement record is
+    never resumed or adopted again: if it was reopened before a newer handoff
+    exists, or if the legacy open-PR fallback surfaces it, this raises.
+    """
+    if config.dry_run:
+        return DirectIssuePrResolution(resolved=None)
+    from .execution_retirement import execution_view
+    issue_context = execution_view(config, issue_context)
+    retirements = find_issue_pr_handoff_retirements(
+        issue_context.comments, issue_number=issue_number, repo=config.repo
+    )
+    authenticated = authenticate_canonical_issue_pr(
+        runner, config=config, issue_number=issue_number, issue_context=issue_context
+    )
+    retired: AuthenticatedCanonicalPr | None = None
+    retirement_needed = False
+    if authenticated is not None:
+        recorded = _matching_retirement(authenticated, retirements) is not None
+        if authenticated.state == "OPEN":
+            if recorded:
+                raise AgentLoopError(
+                    f"Canonical handoff to PR #{authenticated.pr_number} for issue "
+                    f"#{issue_number} was retired because the PR was closed unmerged, but the "
+                    "PR is OPEN again and no newer handoff exists. Close PR "
+                    f"#{authenticated.pr_number} again to continue the fresh attempt, or "
+                    f"review it directly with `agent-loop pr {authenticated.pr_number}`."
+                )
+            return DirectIssuePrResolution(
+                resolved=ResolvedIssuePr(
+                    pr_number=authenticated.pr_number,
+                    source="canonical",
+                    evidence=authenticated.record,
+                )
+            )
+        if authenticated.state != "CLOSED":
+            raise AgentLoopError(
+                f"Canonical handoff record for issue #{issue_number} references PR "
+                f"#{authenticated.pr_number}, which is {authenticated.state}, not OPEN. Rerun "
+                f"`agent-loop pr {authenticated.pr_number}` directly if that PR should still be "
+                "reviewed, or close/select the correct duplicate before rerunning the issue."
+            )
+        retired = authenticated
+        retirement_needed = not recorded
+    resolved = _resolve_legacy_closing_reference(
+        runner,
+        config=config,
+        issue_number=issue_number,
+        expected_fallback_scope=expected_fallback_scope,
+    )
+    if resolved is not None:
+        retired_numbers = {record.pr_number for _index, record in retirements}
+        if retired is not None:
+            retired_numbers.add(retired.pr_number)
+        if resolved.pr_number in retired_numbers:
+            raise AgentLoopError(
+                f"Open PR #{resolved.pr_number} references issue #{issue_number}, but its "
+                "earlier handoff was retired because it was closed unmerged. Issue mode will "
+                f"not adopt a retired PR again. Close PR #{resolved.pr_number} to start a "
+                f"fresh attempt, or review it directly with `agent-loop pr {resolved.pr_number}`."
+            )
+    return DirectIssuePrResolution(
+        resolved=resolved, retired=retired, retirement_needed=retirement_needed
     )
 
 
@@ -700,6 +812,183 @@ def post_issue_pr_handoff_comment(
             expected_tokens=("AGENT_ISSUE_PR_HANDOFF",),
         ),
     )
+
+
+# ---------------------------------------------------------------------------
+# Handoff retirement records (#2212).
+#
+# A direct-mode issue rerun retires a canonical handoff whose PR was closed
+# unmerged.  The orchestrator posts this record on the issue before the fresh
+# attempt's coder runs, so later reruns and readers see why the issue has
+# more than one PR and never adopt the retired PR again.
+# ---------------------------------------------------------------------------
+
+RETIREMENT_SCHEMA_VERSION = 1
+RETIREMENT_REASON_CLOSED_UNMERGED = "closed-unmerged"
+_RETIREMENT_REASONS = frozenset({RETIREMENT_REASON_CLOSED_UNMERGED})
+_RETIREMENT_KEYS = frozenset(
+    {"schema_version", "issue_number", "pr_number", "pr_url", "contract_hash", "reason"}
+)
+
+AGENT_ISSUE_PR_RETIREMENT_RE = re.compile(
+    r"<!--\s*AGENT_ISSUE_PR_RETIREMENT:\s*(?P<payload>[A-Za-z0-9+/=_-]+)\s*-->",
+    re.I,
+)
+
+
+@dataclass(frozen=True)
+class IssuePrHandoffRetirement:
+    issue_number: int
+    pr_number: int
+    pr_url: str
+    contract_hash: str | None
+    reason: str = RETIREMENT_REASON_CLOSED_UNMERGED
+    schema_version: int = RETIREMENT_SCHEMA_VERSION
+
+
+def encode_issue_pr_handoff_retirement(record: IssuePrHandoffRetirement) -> str:
+    return _encode_json_payload(
+        {
+            "schema_version": record.schema_version,
+            "issue_number": record.issue_number,
+            "pr_number": record.pr_number,
+            "pr_url": record.pr_url,
+            "contract_hash": record.contract_hash,
+            "reason": record.reason,
+        }
+    )
+
+
+def _positive_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def decode_issue_pr_handoff_retirement(encoded: str) -> IssuePrHandoffRetirement:
+    try:
+        payload = json.loads(base64.urlsafe_b64decode(encoded.encode("ascii")).decode("utf-8"))
+    except (ValueError, UnicodeError, json.JSONDecodeError) as exc:
+        raise AgentLoopError("Invalid issue-to-PR handoff retirement payload.") from exc
+    if not isinstance(payload, dict) or set(payload) != _RETIREMENT_KEYS:
+        raise AgentLoopError("Invalid issue-to-PR handoff retirement payload: unexpected fields.")
+    contract = payload["contract_hash"]
+    if (
+        payload["schema_version"] != RETIREMENT_SCHEMA_VERSION
+        or not _positive_int(payload["issue_number"])
+        or not _positive_int(payload["pr_number"])
+        or not isinstance(payload["pr_url"], str)
+        or not payload["pr_url"]
+        or not (contract is None or (isinstance(contract, str) and contract))
+        or payload["reason"] not in _RETIREMENT_REASONS
+    ):
+        raise AgentLoopError("Invalid issue-to-PR handoff retirement payload.")
+    record = IssuePrHandoffRetirement(
+        issue_number=payload["issue_number"],
+        pr_number=payload["pr_number"],
+        pr_url=payload["pr_url"],
+        contract_hash=contract,
+        reason=payload["reason"],
+    )
+    if encode_issue_pr_handoff_retirement(record) != encoded:
+        raise AgentLoopError("Issue-to-PR handoff retirement record is not canonically encoded.")
+    return record
+
+
+def find_issue_pr_handoff_retirements(
+    comments: Sequence[object], *, issue_number: int, repo: str
+) -> tuple[tuple[int, IssuePrHandoffRetirement], ...]:
+    """Every retirement record for ``issue_number`` with its comment index.
+
+    Reads the invocation-actor projection (``record_body``) of the same
+    authenticated issue view the handoff lineage uses, so records from other
+    authors are never seen.  Records for other issues or with a URL that does
+    not name the recorded PR in ``repo`` are ignored.
+    """
+    from .pr_round_ingestion import record_body
+    found: list[tuple[int, IssuePrHandoffRetirement]] = []
+    for comment_index, comment in enumerate(comments):
+        body = record_body(comment)
+        if not isinstance(body, str):
+            continue
+        for match in AGENT_ISSUE_PR_RETIREMENT_RE.finditer(body):
+            record = decode_issue_pr_handoff_retirement(match.group("payload"))
+            if record.issue_number != issue_number:
+                continue
+            try:
+                _validate_issue_pr_handoff_url(
+                    record.pr_url, repo=repo, pr_number=record.pr_number
+                )
+            except AgentLoopError:
+                continue
+            found.append((comment_index, record))
+    return tuple(found)
+
+
+def _matching_retirement(
+    authenticated: AuthenticatedCanonicalPr,
+    retirements: Sequence[tuple[int, IssuePrHandoffRetirement]],
+) -> IssuePrHandoffRetirement | None:
+    """A retirement of exactly this canonical handoff, posted after it."""
+    lineage = authenticated.lineage
+    if lineage is None:
+        return None
+    base = lineage.closing_base
+    for comment_index, record in retirements:
+        if (
+            comment_index > lineage.latest_comment_index
+            and record.issue_number == base.issue_number
+            and record.pr_number == authenticated.pr_number
+            and record.pr_url.casefold() == authenticated.pr_url.casefold()
+            and record.contract_hash == base.contract_hash
+        ):
+            return record
+    return None
+
+
+def format_issue_pr_handoff_retirement_comment(record: IssuePrHandoffRetirement) -> str:
+    encoded = encode_issue_pr_handoff_retirement(record)
+    if encode_issue_pr_handoff_retirement(decode_issue_pr_handoff_retirement(encoded)) != encoded:
+        raise AgentLoopError("Issue-to-PR handoff retirement failed canonical rendering validation.")
+    return "\n".join(
+        [
+            f"Issue #{record.issue_number} handoff to PR #{record.pr_number} retired: "
+            "the PR was closed without merging.",
+            "",
+            f"Retired PR: {record.pr_url}",
+            "",
+            "A direct-mode rerun of `agent-loop issue` starts a fresh implementation; its new "
+            f"handoff becomes canonical. Issue mode will not resume or adopt PR "
+            f"#{record.pr_number} again, even if it is reopened.",
+            "",
+            f"<!-- AGENT_ISSUE_PR_RETIREMENT: {encoded} -->",
+            "-- coding-review-agent-loop",
+        ]
+    )
+
+
+def post_issue_pr_handoff_retirement_comment(
+    runner: Runner,
+    *,
+    config: AgentLoopConfig,
+    issue_number: int,
+    retired: AuthenticatedCanonicalPr,
+) -> IssuePrHandoffRetirement:
+    base = retired.lineage.closing_base if retired.lineage is not None else retired.record
+    record = IssuePrHandoffRetirement(
+        issue_number=issue_number,
+        pr_number=retired.pr_number,
+        pr_url=retired.pr_url,
+        contract_hash=base.contract_hash,
+    )
+    post_trusted_issue_comment(
+        runner,
+        config=config,
+        issue_number=issue_number,
+        body=TrustedBody.canonical(
+            format_issue_pr_handoff_retirement_comment(record),
+            expected_tokens=("AGENT_ISSUE_PR_RETIREMENT",),
+        ),
+    )
+    return record
 
 
 # ---------------------------------------------------------------------------

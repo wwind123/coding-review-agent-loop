@@ -127,7 +127,8 @@
     "handoff": {
       "readers": [
         "find_latest_issue_pr_handoff",
-        "resolve_issue_pr_handoff_lineage"
+        "resolve_issue_pr_handoff_lineage",
+        "find_issue_pr_handoff_retirements"
       ],
       "admission": "issue_pr_handoff requires github.AuthenticatedCommentView from complete REST history bound to invocation actor and issue surface, independently of the shared family projection."
     },
@@ -2154,6 +2155,14 @@
       "family": "split",
       "provenance": "split_materialization.materialize_split_proposals: split_materialization selects invocation-only protocol_comments from discuss_loop or execution_policy authenticated issue acquisition; issue-body child identities are independently checked during search/adoption. Pure body/record codecs are offline only; live callers must preserve the named acquisition boundary.",
       "occurrence": 1
+    },
+    {
+      "module": "issue_pr_handoff",
+      "function": "resolve_direct_canonical_pr_for_issue",
+      "call": "find_issue_pr_handoff_retirements(issue_context.comments, issue_number=issue_number, repo=config.repo)",
+      "family": "handoff",
+      "provenance": "issue_pr_handoff.resolve_direct_canonical_pr_for_issue: issue_pr_handoff requires github.AuthenticatedCommentView from complete REST history bound to invocation actor and issue surface, independently of the shared family projection. The retirement reader selects invocation-only record_body from the same authenticated issue view as authenticate_canonical_issue_pr. Pure body/record codecs are offline only; live callers must preserve the named acquisition boundary.",
+      "occurrence": 1
     }
   ],
   "boundaries": [
@@ -3710,6 +3719,12 @@
       "function": "load_backtest_corpus",
       "classification": "presentation",
       "admission": "triage_backtest.load_backtest_corpus presents raw discussion or offline export; text is not an authority grant."
+    },
+    {
+      "module": "issue_pr_handoff",
+      "function": "find_issue_pr_handoff_retirements",
+      "classification": "reader",
+      "admission": "issue_pr_handoff requires github.AuthenticatedCommentView from complete REST history bound to invocation actor and issue surface, independently of the shared family projection. Handoff-retirement records (#2212) are read through invocation-only record_body only."
     }
   ]
 }

@@ -913,9 +913,10 @@ def test_issue_loop_direct_mode_incidental_open_pr_invokes_coder(tmp_path):
 
 
 def test_issue_loop_direct_mode_stale_canonical_record_raises(tmp_path):
-    """A canonical record pointing at a closed/merged PR must fail safely
-    with an actionable message before any coder invocation, never falling
-    back to a fresh implementation (#589)."""
+    """A canonical record pointing at a merged PR must fail safely with an
+    actionable message before any coder invocation, never falling back to a
+    fresh implementation (#589). A closed-unmerged PR is retired instead and
+    starts a fresh attempt (#2212; see tests/test_issue_loop_direct.py)."""
     canonical_comment = {
         "author": {"login": "bot"},
         "createdAt": "2026-05-23T00:00:00Z",
@@ -932,17 +933,18 @@ def test_issue_loop_direct_mode_stale_canonical_record_raises(tmp_path):
         issue_comments=[canonical_comment],
         pr_payload={
             "number": 77,
-            "state": "CLOSED",
+            "state": "MERGED",
             "url": "https://github.com/OWNER/REPO/pull/77",
             "body": "Fixes #56",
         },
     )
     config = make_config(tmp_path)
 
-    with pytest.raises(AgentLoopError, match=r"agent-loop pr 77"):
+    with pytest.raises(AgentLoopError, match=r"MERGED, not OPEN"):
         run_issue_loop(runner, issue_number=56, config=config)
 
     assert not any(cmd[:1] in (["claude"], ["codex"]) for cmd, _cwd in runner.commands)
+    assert not any("AGENT_ISSUE_PR_RETIREMENT" in c["body"] for c in runner.issue_comments)
 
 
 def test_issue_loop_direct_mode_ambiguous_open_prs_raises(tmp_path):

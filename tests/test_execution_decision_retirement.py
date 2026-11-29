@@ -433,7 +433,9 @@ def test_plan_only_terminal_deferral_never_writes_split_scope(
     assert not any(cmd[:2] == ["git", "push"] for cmd, _ in runner.commands)
 
 
-@pytest.mark.parametrize("state", ["CLOSED", "MERGED"])
+# A closed-unmerged canonical PR is retired and starts a fresh attempt in
+# direct mode (#2212; tests/test_issue_loop_direct.py); merged still refuses.
+@pytest.mark.parametrize("state", ["MERGED"])
 def test_terminal_canonical_direct_mode_still_refuses(tmp_path, state):
     body = format_issue_pr_handoff_comment(issue_number=56, pr_number=82,
         pr_url="https://github.com/OWNER/REPO/pull/82", pr_head_sha="6367c48dd193d56ea7b0baad25b19455e529f5ee",

@@ -547,7 +547,7 @@ def test_all_protocol_projections_share_owned_envelope_validation(tmp_path, proj
     'PLAN_TOPOLOGY_CHECKPOINT', 'PLAN_EXECUTION_DECISION', 'PLAN_ONE_SHOT_IMPL',
     'CHILD_PLAN_REBIND', 'EXECUTION_RECOMMENDATION', 'PLAN_PHASE_IDENTITY',
     'SPLIT_CHILD', 'SPLIT_STAGE_HANDOFF', 'SPLIT_UNFILED_WARNING', 'DISCUSS_SPLIT',
-    'ISSUE_PR_HANDOFF', 'PLAN_APPROVED_FOLLOWUPS',
+    'ISSUE_PR_HANDOFF', 'ISSUE_PR_RETIREMENT', 'PLAN_APPROVED_FOLLOWUPS',
 ])
 def test_protocol_candidate_recognizes_registered_tokens_before_payload_parsing(token):
     from coding_review_agent_loop.pr_round_ingestion import protocol_candidate

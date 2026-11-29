@@ -3429,10 +3429,39 @@ posted once an implementation PR passes validation, recording the PR number,
 URL, head SHA, flow (`issue-implementation` or `approved-plan-implementation`),
 and (for plan-first runs) the approved-plan hash. If a valid record names a
 still-open PR, the rerun resumes PR review on that PR directly instead of
-invoking the coder again. A record whose PR is closed, merged, or otherwise
+invoking the coder again. A record whose PR is merged or otherwise
 unresolvable fails safely with an actionable message rather than falling back
 to a fresh implementation; fix or select the correct PR and rerun
 `agent-loop pr <number>` directly.
+
+**Closed-unmerged handoff PR in direct mode (#2212).** When a human closes the
+handoff PR without merging it, a direct (`--no-plan`) rerun of
+`agent-loop issue <n>` treats that PR as abandoned. No flag is needed: the live
+closed-unmerged state is the evidence. Before any coder runs, the orchestrator
+posts a handoff-retirement record on the issue naming the closed PR. The rerun
+then starts a fresh implementation, and the new PR's handoff record becomes
+canonical. A later rerun resumes the new PR. A rerun that crashed between the
+retirement and the new handoff does not post a second retirement record: it
+resumes an orphan fresh PR through the closing-reference fallback described
+below, or runs the coder. Issue mode never resumes or adopts a retired PR
+again:
+
+- If the retired PR is reopened before a newer handoff exists, the rerun
+  refuses. Close it again to continue the fresh attempt, or review it with
+  `agent-loop pr <number>`.
+- Once a newer handoff exists, that handoff stays canonical even if the retired
+  PR is reopened.
+- If the closing-reference fallback finds a reopened retired PR, the rerun
+  refuses instead of adopting it.
+
+With `--managed-ci`, the fresh attempt needs the reserved
+`agent-loop/managed-<n>` branch. If that branch still exists from the retired
+PR, or its existence cannot be read, the rerun refuses before posting the
+retirement record or running the coder. Delete the branch (for example
+`git push origin --delete agent-loop/managed-<n>`) and rerun. The orchestrator
+never deletes or rewrites the branch itself. A merged handoff PR still refuses
+as before, and plan-first reruns keep their existing behaviour for closed and
+merged handoff PRs and post no retirement record.
 
 Approved-plan propagation is a separate PR-bound channel. The implementation
 handoff's plan hash selects the canonical raw plan record (including its
@@ -6027,7 +6056,9 @@ rerun `agent-loop pr <n>`.
 Issue mode first trusts a validated `AGENT_ISSUE_PR_HANDOFF` marker. Its schema,
 issue, case-insensitive repository/PR URL, PR number, and current open state are
 checked against GitHub; the recorded head SHA is historical handoff evidence
-and may change after review commits. Canonical records resume across direct and
+and may change after review commits. In direct mode a closed-unmerged canonical PR is
+retired with a handoff-retirement record and a fresh attempt starts (see
+above); a PR named by such a record is never adopted again. Canonical records resume across direct and
 plan-first invocations, including `implement-by-phase` child PRs, regardless of
 the producer flow stored in the marker.
 

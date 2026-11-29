@@ -35,6 +35,7 @@ def _compressed(value: object) -> str:
 
 MARKERS = (
     ("AGENT_ISSUE_PR_HANDOFF", f"<!-- AGENT_ISSUE_PR_HANDOFF: {_b64({'issue_number': 1})} -->", ISSUE_COMMENT_SURFACE),
+    ("AGENT_ISSUE_PR_RETIREMENT", f"<!-- AGENT_ISSUE_PR_RETIREMENT: {_b64({'issue_number': 1})} -->", ISSUE_COMMENT_SURFACE),
     ("AGENT_PR_EXPECTED_CLOSING_ISSUES", f"<!-- AGENT_PR_EXPECTED_CLOSING_ISSUES: {_b64({'issue_ids': [1]})} -->", PR_COMMENT_SURFACE),
     ("AGENT_PLAN_EXPECTED_CLOSING_ISSUES", f"<!-- AGENT_PLAN_EXPECTED_CLOSING_ISSUES: {_b64({'issue_ids': [1]})} -->", ISSUE_COMMENT_SURFACE),
     ("AGENT_LOOP_META", f"<!-- AGENT_LOOP_META: {_compressed({'flow': 'pr'})} -->", PR_COMMENT_SURFACE),
@@ -216,7 +217,7 @@ def test_ordinary_issue_comment_writer_enforces_issue_comment_surface():
 
 def test_source_inventory_has_no_unregistered_protocol_literals():
     assert_source_inventory(Path(__file__).parents[1])
-    assert len(RESERVED_MARKER_REGISTRY) == 39
+    assert len(RESERVED_MARKER_REGISTRY) == 40
 
 
 def test_issue_provenance_trailer_is_not_a_reserved_marker_or_forged_body_record():
@@ -567,3 +568,18 @@ def test_board_change_link_record_is_orchestrator_only_on_pr_comments():
         TrustedBody.current_untrusted_visible(f"Reviewer summary.\n{marker}\n-- OpenAI Codex")
     safe = sanitize_untrusted_prose(f"Reviewer summary {marker} done.")
     assert token not in safe and not scan_reserved_markers(safe)
+
+
+def test_handoff_retirement_record_is_issue_only_and_safely_labelled():
+    """The #2212 retirement record is an issue-comment-only reserved record."""
+    marker = f"<!-- AGENT_ISSUE_PR_RETIREMENT: {_b64({'issue_number': 1})} -->"
+    TrustedBody.canonical(
+        marker, surface=ISSUE_COMMENT_SURFACE, expected_tokens=("AGENT_ISSUE_PR_RETIREMENT",)
+    ).validate_for_surface(ISSUE_COMMENT_SURFACE)
+    with pytest.raises(AgentLoopError):
+        TrustedBody.canonical(
+            marker, surface=PR_COMMENT_SURFACE, expected_tokens=("AGENT_ISSUE_PR_RETIREMENT",)
+        ).validate_for_surface(PR_COMMENT_SURFACE)
+    safe = sanitize_historical_text(f"Earlier: {marker}")
+    assert "AGENT_ISSUE_PR_RETIREMENT" not in safe
+    assert "[protocol ISSUE_PR_RETIREMENT record]" in safe
