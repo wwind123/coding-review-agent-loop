@@ -897,6 +897,12 @@ def test_existing_pr_resumption_skips_triage_and_logs_the_recorded_route(
     runner, config, usage, _seen = _guarded_run(tmp_path, monkeypatch, quiet=False)
     resumed: list[dict] = []
     monkeypatch.setattr(issue_recovery, "resolve_canonical_pr_for_issue", lambda *a, **k: _resolved_pr(None))
+    # Direct mode resolves through the retirement-aware resolver (#2212).
+    from coding_review_agent_loop.issue_pr_handoff import DirectIssuePrResolution
+    monkeypatch.setattr(
+        issue_recovery, "resolve_direct_canonical_pr_for_issue",
+        lambda *a, **k: DirectIssuePrResolution(resolved=_resolved_pr(None)),
+    )
     def resume_pr(*args, **kwargs):
         _record_dispatch(resumed, runner, raise_stop=False)(*args, **kwargs)
         return result

@@ -285,6 +285,8 @@ def _line_definition(token: str, *, surfaces: frozenset[str], strictness: Marker
 def _make_registry() -> tuple[MarkerDefinition, ...]:
     entries: list[MarkerDefinition] = [
         _b64_definition("AGENT_ISSUE_PR_HANDOFF", surfaces=_ISSUE_ONLY),
+        # Direct-mode retirement of a closed-unmerged handoff PR (#2212).
+        _b64_definition("AGENT_ISSUE_PR_RETIREMENT", surfaces=_ISSUE_ONLY),
         _b64_definition("AGENT_PR_EXPECTED_CLOSING_ISSUES", surfaces=_COMMENT),
         _b64_definition("AGENT_PLAN_EXPECTED_CLOSING_ISSUES", surfaces=_ISSUE_ONLY),
         _b64_definition("AGENT_LOOP_META", surfaces=_COMMENT, codec="compressed-mapping"),

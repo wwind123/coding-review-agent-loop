@@ -1,5 +1,7 @@
 """Shared issue execution recovery, independent of lifecycle entry points."""
 from __future__ import annotations
+import re
+import urllib.parse
 from dataclasses import dataclass
 from collections.abc import Callable
 from .pr_head_sync import get_observed_pr_review_context
@@ -18,14 +20,17 @@ from .github import (
 from .issue_pr_handoff import (
     find_latest_issue_pr_handoff,
     post_issue_pr_handoff_comment,
+    post_issue_pr_handoff_retirement_comment,
     require_pr_metadata_for_handoff,
     resolve_canonical_pr_for_issue,
+    resolve_direct_canonical_pr_for_issue,
 )
 from .issue_pr_provenance import IssuePrProvenanceScope
 from .pr_contract import format_pr_contract_comment, make_pr_contract
 from .logging import log
 from .memory import prepare_agent_memory
 from .runner import Runner
+from .workdirs import active_workdir
 from .usage import RunUsageContext
 from .round_metadata import ApprovedPlanContext, _plan_subject
 from .round_state import (
@@ -236,23 +241,57 @@ def recover_issue_execution(
     # coder in either direct or plan-first mode, so a rerun after an
     # interrupted PR review resumes that PR instead of creating a
     # duplicate (#589).
-    resolved_pr = resolve_canonical_pr_for_issue(
-        runner,
-        config=config,
-        issue_number=issue_number,
-        issue_context=issue_context,
-        defer_terminal=plan_first,
-        expected_fallback_scope=(
-            None
-            if plan_first and recovered_plan_hash is None
-            else IssuePrProvenanceScope(
-                repository=config.repo,
-                issue_number=issue_number,
-                flow="approved" if plan_first else "direct",
-                approved_plan_hash=recovered_plan_hash if plan_first else None,
-            )
-        ),
+    expected_fallback_scope = (
+        None
+        if plan_first and recovered_plan_hash is None
+        else IssuePrProvenanceScope(
+            repository=config.repo,
+            issue_number=issue_number,
+            flow="approved" if plan_first else "direct",
+            approved_plan_hash=recovered_plan_hash if plan_first else None,
+        )
     )
+    if plan_first:
+        resolved_pr = resolve_canonical_pr_for_issue(
+            runner,
+            config=config,
+            issue_number=issue_number,
+            issue_context=issue_context,
+            defer_terminal=True,
+            expected_fallback_scope=expected_fallback_scope,
+        )
+    else:
+        # Direct mode retires a canonical handoff whose PR was closed
+        # unmerged (#2212): record the retirement before any coder runs,
+        # then resume an orphan fresh PR or start a fresh attempt.
+        direct = resolve_direct_canonical_pr_for_issue(
+            runner,
+            config=config,
+            issue_number=issue_number,
+            issue_context=issue_context,
+            expected_fallback_scope=expected_fallback_scope,
+        )
+        resolved_pr = direct.resolved
+        if direct.retired is not None:
+            if resolved_pr is None and config.managed_ci:
+                _require_reserved_branch_absent(
+                    runner,
+                    config=config,
+                    issue_number=issue_number,
+                    retired_pr_number=direct.retired.pr_number,
+                )
+            if direct.retirement_needed:
+                post_issue_pr_handoff_retirement_comment(
+                    runner,
+                    config=config,
+                    issue_number=issue_number,
+                    retired=direct.retired,
+                )
+                log(
+                    config,
+                    f"Issue #{issue_number}: retired handoff to PR #{direct.retired.pr_number} "
+                    "(closed unmerged).",
+                )
     if resolved_pr is not None:
         recovered_execution: ResolvedExecution | None = None
         recovered_topology = None
@@ -494,3 +533,40 @@ def recover_issue_execution(
         )
 
     return RecoveryContinuation(config, issue_context)
+
+
+_BRANCH_NOT_FOUND_RE = re.compile(r"(?:HTTP 404|\b404\b.*Not Found|Not Found.*\b404\b)")
+
+
+def _require_reserved_branch_absent(
+    runner: Runner, *, config: AgentLoopConfig, issue_number: int, retired_pr_number: int,
+) -> None:
+    """Refuse a managed fresh attempt while the reserved branch still exists (#2212).
+
+    The fresh attempt's coder must create its PR on the reserved managed-CI
+    branch. A leftover branch from the retired PR is never rewritten here;
+    only a definite 404 counts as absent, and any other read failure refuses.
+    """
+    branch_name = f"agent-loop/managed-{issue_number}"
+    result = runner.run(
+        [
+            config.gh_cmd,
+            "api",
+            f"repos/{config.repo}/branches/{urllib.parse.quote(branch_name, safe='')}",
+        ],
+        cwd=active_workdir(config),
+        check=False,
+    )
+    if result.returncode != 0 and _BRANCH_NOT_FOUND_RE.search(result.stderr or ""):
+        return
+    if result.returncode == 0:
+        problem = "still exists"
+    else:
+        problem = "could not be checked"
+    raise AgentLoopError(
+        f"Issue #{issue_number}: the reserved managed-CI branch `{branch_name}` {problem}, "
+        f"left over from retired PR #{retired_pr_number}, which was closed unmerged. "
+        "A fresh managed attempt needs that branch name. Verify the retired work is no "
+        f"longer needed, delete the branch (for example `git push origin --delete "
+        f"{branch_name}`), and rerun. This run posted no retirement record and ran no coder."
+    )

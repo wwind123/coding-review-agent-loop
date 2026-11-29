@@ -277,3 +277,290 @@ def test_new_issue_pr_transient_convergence_binds_latest_context(tmp_path, monke
     coder = [body for body in runner.comments if body.startswith('## Issue implementation')]
     assert len(coder) == 1
     assert metadata and all(record.subject == 'b' * 40 for record in metadata)
+
+
+# ---------------------------------------------------------------------------
+# Direct-mode retirement of a closed-unmerged handoff PR (#2212).
+# ---------------------------------------------------------------------------
+
+from coding_review_agent_loop.expected_closure import contract_hash
+from coding_review_agent_loop.issue_pr_handoff import (
+    IssuePrHandoffRetirement,
+    format_issue_pr_handoff_comment,
+    format_issue_pr_handoff_retirement_comment,
+)
+from coding_review_agent_loop.runner import CommandResult
+from issue_loop_test_helpers import _provenance_pages
+
+_RETIREMENT_TOKEN = "AGENT_ISSUE_PR_RETIREMENT"
+_RESERVED_BRANCH_API = "repos/OWNER/REPO/branches/agent-loop%2Fmanaged-56"
+
+
+def _handoff_comment(pr_number, stamp="2026-05-23T00:00:00Z"):
+    return {
+        "author": {"login": "bot"},
+        "createdAt": stamp,
+        "body": format_issue_pr_handoff_comment(
+            issue_number=56,
+            pr_number=pr_number,
+            pr_url=f"https://github.com/OWNER/REPO/pull/{pr_number}",
+            pr_head_sha="6367c48dd193d56ea7b0baad25b19455e529f5ee",
+            flow="issue-implementation",
+            plan_hash=None,
+        ),
+    }
+
+
+def _retirement_comment(pr_number, stamp="2026-05-23T00:01:00Z"):
+    return {
+        "author": {"login": "bot"},
+        "createdAt": stamp,
+        "body": format_issue_pr_handoff_retirement_comment(
+            IssuePrHandoffRetirement(
+                issue_number=56,
+                pr_number=pr_number,
+                pr_url=f"https://github.com/OWNER/REPO/pull/{pr_number}",
+                contract_hash=contract_hash((56,)),
+            )
+        ),
+    }
+
+
+def _pr_state(number, state):
+    return {"state": state, "url": f"https://github.com/OWNER/REPO/pull/{number}",
+            "body": "Fixes #56"}
+
+
+def _retirements(runner):
+    return [c["body"] for c in runner.issue_comments if _RETIREMENT_TOKEN in c["body"]]
+
+
+def _handoffs_for(runner, pr_number):
+    return [
+        c["body"] for c in runner.issue_comments
+        if "<!-- AGENT_ISSUE_PR_HANDOFF:" in c["body"]
+        and f"handed off to PR #{pr_number}." in c["body"]
+    ]
+
+
+def _coder_turns(runner):
+    return [i for i, (cmd, _cwd) in enumerate(runner.commands) if cmd[:2] == ["claude", "--print"]]
+
+
+def _record_retirements_at_first_coder_turn(runner):
+    """Snapshot posted retirement records when the coder is first invoked."""
+    seen = []
+    original = runner._record_command
+
+    def record(args, cwd, **kwargs):
+        if not seen and [str(a) for a in args[:2]] == ["claude", "--print"]:
+            seen.append(len(_retirements(runner)))
+        return original(args, cwd, **kwargs)
+
+    runner._record_command = record
+    return seen
+
+
+def test_direct_rerun_retires_closed_handoff_then_starts_fresh_attempt(tmp_path):
+    """Closed-unmerged #70: post its retirement, run the coder, hand off #77."""
+    runner = FakeRunner(
+        issue_comments=[_handoff_comment(70)],
+        pr_payloads_by_number={70: _pr_state(70, "CLOSED")},
+        claude_outputs=["Created PR.\n<!-- AGENT_PR: 77 -->\n<!-- AGENT_STATE: blocking -->"],
+        codex_outputs=["LGTM.\n<!-- AGENT_STATE: approved -->\n-- OpenAI Codex"],
+    )
+    at_coder = _record_retirements_at_first_coder_turn(runner)
+
+    assert run_issue_loop(runner, issue_number=56, config=make_config(tmp_path)) == 0
+
+    retirements = _retirements(runner)
+    assert len(retirements) == 1
+    assert "handoff to PR #70 retired" in retirements[0]
+    assert "closed without merging" in retirements[0]
+    assert _coder_turns(runner)
+    assert at_coder == [1]
+    assert len(_handoffs_for(runner, 77)) == 1
+    assert not any(cmd[:3] == ["gh", "pr", "reopen"] for cmd, _cwd in runner.commands)
+    assert not any(cmd[:3] == ["gh", "pr", "review"] and "70" in cmd for cmd, _cwd in runner.commands)
+
+
+def test_direct_rerun_with_merged_handoff_refuses_without_retirement(tmp_path):
+    runner = FakeRunner(
+        issue_comments=[_handoff_comment(70)],
+        pr_payloads_by_number={70: _pr_state(70, "MERGED")},
+    )
+
+    with pytest.raises(AgentLoopError, match=r"PR #70, which is MERGED, not OPEN"):
+        run_issue_loop(runner, issue_number=56, config=make_config(tmp_path))
+
+    assert not _retirements(runner)
+    assert not _coder_turns(runner)
+
+
+def test_direct_rerun_after_fresh_attempt_resumes_the_new_pr(tmp_path):
+    runner = FakeRunner(
+        issue_comments=[
+            _handoff_comment(70),
+            _retirement_comment(70),
+            _handoff_comment(77, stamp="2026-05-23T00:02:00Z"),
+        ],
+        pr_payload={"body": "Fixes #56"},
+        pr_payloads_by_number={70: _pr_state(70, "CLOSED")},
+        codex_outputs=["LGTM.\n<!-- AGENT_STATE: approved -->\n-- OpenAI Codex"],
+    )
+
+    assert run_issue_loop(runner, issue_number=56, config=make_config(tmp_path)) == 0
+
+    assert len(_retirements(runner)) == 1
+    assert not _coder_turns(runner)
+    assert any(cmd[:2] == ["codex", "exec"] for cmd, _cwd in runner.commands)
+
+
+def test_direct_rerun_never_adopts_reopened_retired_pr_from_legacy_fallback(tmp_path):
+    """Retire #70, hand off #77, reopen #70, close #77, rerun: #70 is refused."""
+    runner = FakeRunner(
+        issue_comments=[
+            _handoff_comment(70),
+            _retirement_comment(70),
+            _handoff_comment(77, stamp="2026-05-23T00:02:00Z"),
+        ],
+        pr_payload={"state": "CLOSED", "body": "Fixes #56"},
+        pr_payloads_by_number={70: _pr_state(70, "OPEN")},
+        open_prs_payload=[{"number": 70, "body": "Fixes #56"}],
+        pr_commit_pages=_provenance_pages(
+            "Implement issue.\n\nAgent-Issue-Provenance: v1 repo=owner/repo issue=56 flow=direct"
+        ),
+    )
+    before = len(runner.issue_comments)
+
+    with pytest.raises(AgentLoopError, match=r"Open PR #70.*retired.*will\s+not adopt"):
+        run_issue_loop(runner, issue_number=56, config=make_config(tmp_path))
+
+    assert len(runner.issue_comments) == before
+    assert not _handoffs_for(runner, 70)[1:]
+    assert not any(
+        "AGENT_PR_EXPECTED_CLOSING_ISSUES" in c.get("body", "")
+        for c in runner.pr_payload.get("comments", [])
+    )
+    assert not _coder_turns(runner)
+    assert not any(cmd[:2] == ["codex", "exec"] for cmd, _cwd in runner.commands)
+
+
+def test_direct_rerun_after_interrupted_fresh_attempt_does_not_repost_retirement(tmp_path):
+    runner = FakeRunner(
+        issue_comments=[_handoff_comment(70), _retirement_comment(70)],
+        pr_payloads_by_number={70: _pr_state(70, "CLOSED")},
+        claude_outputs=["Created PR.\n<!-- AGENT_PR: 77 -->\n<!-- AGENT_STATE: blocking -->"],
+        codex_outputs=["LGTM.\n<!-- AGENT_STATE: approved -->\n-- OpenAI Codex"],
+    )
+
+    assert run_issue_loop(runner, issue_number=56, config=make_config(tmp_path)) == 0
+
+    assert len(_retirements(runner)) == 1
+    assert _coder_turns(runner)
+    assert len(_handoffs_for(runner, 77)) == 1
+
+
+def test_direct_rerun_after_interrupted_fresh_attempt_resumes_orphan_pr(tmp_path):
+    """A fresh PR created before its handoff was posted is resumed, not duplicated."""
+    runner = FakeRunner(
+        issue_comments=[_handoff_comment(70), _retirement_comment(70)],
+        pr_payload={"body": "Fixes #56"},
+        pr_payloads_by_number={70: _pr_state(70, "CLOSED")},
+        open_prs_payload=[{"number": 77, "body": "Fixes #56"}],
+        pr_commit_pages=_provenance_pages(
+            "Implement issue.\n\nAgent-Issue-Provenance: v1 repo=owner/repo issue=56 flow=direct"
+        ),
+        codex_outputs=["LGTM.\n<!-- AGENT_STATE: approved -->\n-- OpenAI Codex"],
+    )
+
+    assert run_issue_loop(runner, issue_number=56, config=make_config(tmp_path)) == 0
+
+    assert len(_retirements(runner)) == 1
+    assert not _coder_turns(runner)
+    assert len(_handoffs_for(runner, 77)) == 1
+
+
+class _ReservedBranchRunner(FakeRunner):
+    """Answers the reserved managed-CI branch read with a scripted result."""
+
+    branch_result = "exists"
+
+    def run(self, args, **kwargs):
+        cmd = [str(arg) for arg in args]
+        if cmd[:3] == ["gh", "api", _RESERVED_BRANCH_API]:
+            self.commands.append((cmd, kwargs.get("cwd")))
+            if self.branch_result == "exists":
+                return CommandResult(cmd, kwargs.get("cwd"), '{"name": "agent-loop/managed-56"}', "", 0)
+            if self.branch_result == "absent":
+                return CommandResult(
+                    cmd, kwargs.get("cwd"), "", "gh: Branch not found (HTTP 404)", 1
+                )
+            return CommandResult(cmd, kwargs.get("cwd"), "", "gh: Server Error (HTTP 502)", 1)
+        if any(_RESERVED_BRANCH_API in part for part in cmd):
+            raise AssertionError(f"unexpected reserved-branch command {cmd}")
+        return super().run(args, **kwargs)
+
+
+def _managed_config(tmp_path):
+    return make_config(
+        tmp_path, managed_ci=True, managed_ci_pr_mode=True,
+        managed_ci_trusted_actor="agent-loop", allow_unprotected_managed_ci=True,
+    )
+
+
+@pytest.mark.parametrize("branch_result,problem", [
+    ("exists", "still exists"),
+    ("unreadable", "could not be checked"),
+])
+def test_managed_fresh_attempt_refuses_while_reserved_branch_is_occupied(
+    tmp_path, branch_result, problem
+):
+    runner = _ReservedBranchRunner(
+        issue_comments=[_handoff_comment(70)],
+        pr_payloads_by_number={70: _pr_state(70, "CLOSED")},
+    )
+    runner.branch_result = branch_result
+
+    with pytest.raises(
+        AgentLoopError, match=rf"`agent-loop/managed-56` {problem}.*PR #70.*delete the branch"
+    ):
+        run_issue_loop(runner, issue_number=56, config=_managed_config(tmp_path))
+
+    assert not _retirements(runner)
+    assert not _coder_turns(runner)
+    assert not any(
+        cmd[:2] == ["git", "push"] or (cmd[:2] == ["gh", "api"] and "DELETE" in cmd)
+        for cmd, _cwd in runner.commands
+    )
+
+
+def test_managed_fresh_attempt_proceeds_once_reserved_branch_is_deleted(tmp_path, monkeypatch):
+    import coding_review_agent_loop.issue_loop as issue_loop
+
+    monkeypatch.setattr(issue_loop, "preflight_managed_ci_creation", lambda *a, **k: None)
+    runner = _ReservedBranchRunner(
+        issue_comments=[_handoff_comment(70)],
+        pr_payloads_by_number={70: _pr_state(70, "CLOSED")},
+        claude_outputs=["Created something.\n<!-- AGENT_STATE: blocking -->"],
+    )
+    runner.branch_result = "absent"
+    at_coder = _record_retirements_at_first_coder_turn(runner)
+    at_branch_read = []
+    original = runner.run
+
+    def run(args, **kwargs):
+        if [str(a) for a in args[:3]] == ["gh", "api", _RESERVED_BRANCH_API]:
+            at_branch_read.append(len(_retirements(runner)))
+        return original(args, **kwargs)
+
+    runner.run = run
+
+    # The coder reports no PR, so the run stops after the coder turn.
+    with pytest.raises(AgentLoopError, match="valid PR"):
+        run_issue_loop(runner, issue_number=56, config=_managed_config(tmp_path))
+
+    assert len(_retirements(runner)) == 1
+    assert _coder_turns(runner)
+    assert at_branch_read == [0]
+    assert at_coder == [1]
