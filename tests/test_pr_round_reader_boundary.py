@@ -35,7 +35,7 @@ CODECS = {'_extract_round_metadata_records', '_decode_round_metadata_records', '
           'find_one_shot_impl_handoffs', 'find_existing_split_materialization',
           'find_existing_split_stage_handoff', 'has_unfiled_split_warning',
           'find_latest_issue_pr_handoff', 'resolve_issue_pr_handoff_lineage',
-          'find_staged_completion_records', 'resolve_transaction_lineage', 'resolve_pr_contract_lineage', 'resolve_handoff_lineage',
+          'find_staged_completion_records',
           'recover_execution_recommendation', 'collect_board_change_links', 'parse_board_change_link',
           'plan_history_bears_lineage',
           'admitted_capture_history', '_parse_issue_human_requirements',
