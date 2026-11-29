@@ -373,8 +373,9 @@ def test_untrusted_prose_neutralization_covers_every_strictness_class():
         assert token not in sanitize_untrusted_prose(f"prose naming {token} here")
 
 
-# Issue #827 stage A: registering the workflow transaction record is the one
-# runtime-visible change of the stage.  Nothing reads or writes the record yet.
+# The workflow transaction record (#827) stays registered as a reserved,
+# PR-comment-only record so look-alike text in untrusted prose is neutralized.
+# No module reads or writes it.
 
 _TRANSACTION_TOKEN = "AGENT_WORKFLOW_TRANSACTION"
 
@@ -383,7 +384,7 @@ def _transaction_marker() -> str:
     return next(marker for token, marker, _surface in MARKERS if token == _TRANSACTION_TOKEN)
 
 
-def test_workflow_transaction_record_is_pr_comment_only():
+def test_transaction_record_is_pr_comment_only():
     marker = _transaction_marker()
     for surface in (PR_BODY_SURFACE, ISSUE_COMMENT_SURFACE, ISSUE_BODY_SURFACE):
         with pytest.raises(AgentLoopError, match=f"not allowed on the {surface} surface"):
@@ -509,22 +510,13 @@ def test_no_existing_module_imports_the_v2_aware_entry_points():
     }
     offenders: list[str] = []
     for path in sorted(source_root.rglob("*.py")):
-        if path.name == "workflow_transaction.py":
-            continue
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         for node in ast.walk(tree):
             if isinstance(node, ast.ImportFrom):
-                module_name = node.module or ""
                 imported = {alias.name for alias in node.names}
-                if module_name.endswith("workflow_transaction") or "workflow_transaction" in imported:
-                    offenders.append(f"{path.name} imports workflow_transaction")
                 for name in sorted(imported & v2_names):
                     if (path.name, name) not in allowed:
                         offenders.append(f"{path.name} imports {name}")
-            elif isinstance(node, ast.Import):
-                for alias in node.names:
-                    if alias.name.endswith("workflow_transaction"):
-                        offenders.append(f"{path.name} imports workflow_transaction")
     assert offenders == []
 
 

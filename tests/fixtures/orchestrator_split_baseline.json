@@ -86,7 +86,6 @@
   "workdir_guard",
   "workdirs",
   "worker_telemetry",
-  "workflow_transaction",
   "worktree_hints",
   "worktree_pr_env",
   "worktree_setup"

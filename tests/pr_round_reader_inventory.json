@@ -65,12 +65,9 @@
     },
     "contracts": {
       "readers": [
-        "find_latest_pr_contract",
-        "resolve_transaction_lineage",
-        "resolve_pr_contract_lineage",
-        "resolve_handoff_lineage"
+        "find_latest_pr_contract"
       ],
-      "admission": "pr_contract uses invocation-only protocol_body for legacy records; workflow_transaction requires github.AuthenticatedCommentView bound to invocation actor, surface and complete REST listing for transaction records."
+      "admission": "pr_contract uses invocation-only protocol_body for legacy records."
     },
     "salvage": {
       "readers": [
@@ -851,7 +848,7 @@
       "function": "authenticate_canonical_issue_pr",
       "call": "find_latest_pr_contract(pr_context.comments, repository=config.repo, pr_number=canonical.pr_number)",
       "family": "contracts",
-      "provenance": "issue_pr_handoff.authenticate_canonical_issue_pr: pr_contract uses invocation-only protocol_body for legacy records; workflow_transaction requires github.AuthenticatedCommentView bound to invocation actor, surface and complete REST listing for transaction records. authenticate_canonical_issue_pr obtains get_pr_review_context authenticated observations; the legacy contract reducer selects invocation-only record_body before validating the closing scope.",
+      "provenance": "issue_pr_handoff.authenticate_canonical_issue_pr: pr_contract uses invocation-only protocol_body for legacy records. authenticate_canonical_issue_pr obtains get_pr_review_context authenticated observations; the legacy contract reducer selects invocation-only record_body before validating the closing scope.",
       "occurrence": 1
     },
     {
@@ -1595,7 +1592,7 @@
       "function": "authenticate_named_legacy_pr_entry",
       "call": "find_latest_pr_contract(pr_view.authored, repository=repo, pr_number=pr_number)",
       "family": "contracts",
-      "provenance": "pr_board_state.authenticate_named_legacy_pr_entry: pr_contract uses invocation-only protocol_body for legacy records; workflow_transaction requires github.AuthenticatedCommentView bound to invocation actor, surface and complete REST listing for transaction records. Named-board preflight reads read_authenticated_protocol_comments and passes only pr_view.authored, preserving the existing transaction actor partition.",
+      "provenance": "pr_board_state.authenticate_named_legacy_pr_entry: pr_contract uses invocation-only protocol_body for legacy records. Named-board preflight reads read_authenticated_protocol_comments and passes only pr_view.authored, preserving the existing transaction actor partition.",
       "occurrence": 1
     },
     {
@@ -1667,7 +1664,7 @@
       "function": "_entry_plan_handoff_board::recorded_primary_issue_number",
       "call": "find_latest_pr_contract(pr_context.comments, repository=config.repo, pr_number=pr_number)",
       "family": "contracts",
-      "provenance": "pr_loop._entry_plan_handoff_board::recorded_primary_issue_number: pr_contract uses invocation-only protocol_body for legacy records; workflow_transaction requires github.AuthenticatedCommentView bound to invocation actor, surface and complete REST listing for transaction records. PR startup and owning-issue lookup receive get_observed_pr_review_context comments bound by admit_pr_comments; find_latest_pr_contract selects record_body invocation-only bytes before decoding.",
+      "provenance": "pr_loop._entry_plan_handoff_board::recorded_primary_issue_number: pr_contract uses invocation-only protocol_body for legacy records. PR startup and owning-issue lookup receive get_observed_pr_review_context comments bound by admit_pr_comments; find_latest_pr_contract selects record_body invocation-only bytes before decoding.",
       "occurrence": 1
     },
     {
@@ -1859,7 +1856,7 @@
       "function": "run_pr_loop",
       "call": "find_latest_pr_contract(initial_pr_context.comments, repository=config.repo, pr_number=pr_number)",
       "family": "contracts",
-      "provenance": "pr_loop.run_pr_loop: pr_contract uses invocation-only protocol_body for legacy records; workflow_transaction requires github.AuthenticatedCommentView bound to invocation actor, surface and complete REST listing for transaction records. PR startup and owning-issue lookup receive get_observed_pr_review_context comments bound by admit_pr_comments; find_latest_pr_contract selects record_body invocation-only bytes before decoding.",
+      "provenance": "pr_loop.run_pr_loop: pr_contract uses invocation-only protocol_body for legacy records. PR startup and owning-issue lookup receive get_observed_pr_review_context comments bound by admit_pr_comments; find_latest_pr_contract selects record_body invocation-only bytes before decoding.",
       "occurrence": 1
     },
     {
@@ -2156,46 +2153,6 @@
       "call": "find_existing_split_materialization(issue_comments, parent_issue=parent_issue)",
       "family": "split",
       "provenance": "split_materialization.materialize_split_proposals: split_materialization selects invocation-only protocol_comments from discuss_loop or execution_policy authenticated issue acquisition; issue-body child identities are independently checked during search/adoption. Pure body/record codecs are offline only; live callers must preserve the named acquisition boundary.",
-      "occurrence": 1
-    },
-    {
-      "module": "workflow_transaction",
-      "function": "_plan_carrying_pr_records",
-      "call": "_extract_round_metadata_records(view.authored, flow='pr')",
-      "family": "rounds",
-      "provenance": "workflow_transaction._plan_carrying_pr_records: pr_round_ingestion.protocol_comments masks invocation-only PR, plan and discuss anchors and sidecars after github authenticated acquisition; managed_ci_authorization independently binds continuity history. AuthenticatedCommentView.authored from exhaustive actor-bound REST acquisition; foreign bodies are absent before hydration.",
-      "occurrence": 1
-    },
-    {
-      "module": "workflow_transaction",
-      "function": "_plan_records",
-      "call": "_extract_round_metadata_records(issue_view.authored, flow='plan')",
-      "family": "rounds",
-      "provenance": "workflow_transaction._plan_records: pr_round_ingestion.protocol_comments masks invocation-only PR, plan and discuss anchors and sidecars after github authenticated acquisition; managed_ci_authorization independently binds continuity history. AuthenticatedCommentView.authored from exhaustive actor-bound REST acquisition; foreign bodies are absent before hydration.",
-      "occurrence": 1
-    },
-    {
-      "module": "workflow_transaction",
-      "function": "resolve_handoff_lineage",
-      "call": "resolve_issue_pr_handoff_lineage(v1_comments, issue_number=issue_number, repo=repository)",
-      "family": "handoff",
-      "provenance": "workflow_transaction.resolve_handoff_lineage: issue_pr_handoff requires github.AuthenticatedCommentView from complete REST history bound to invocation actor and issue surface, independently of the shared family projection. Pure body/record codecs are offline only; live callers must preserve the named acquisition boundary.",
-      "occurrence": 1
-    },
-    {
-      "module": "workflow_transaction",
-      "function": "resolve_pr_contract_lineage",
-      "call": "find_latest_pr_contract(v1_comments, repository=repository, pr_number=pr_number)",
-      "family": "contracts",
-      "provenance": "workflow_transaction.resolve_pr_contract_lineage: pr_contract uses invocation-only protocol_body for legacy records; workflow_transaction requires github.AuthenticatedCommentView bound to invocation actor, surface and complete REST listing for transaction records. resolve_pr_contract_lineage requires an AuthenticatedCommentView and splits only view.authored by schema version; aborted and committed transaction checks remain intact.",
-      "occurrence": 1
-    },
-    {
-      "module": "workflow_transaction",
-      "function": "validate_legacy_root",
-      "call": "resolve_issue_pr_handoff_lineage((handoff_comment,), issue_number=intent.primary_issue, repo=intent.repository)",
-      "family": "handoff",
-      "provenance": "workflow_transaction.validate_legacy_root: issue_pr_handoff requires github.AuthenticatedCommentView from complete REST history bound to invocation actor and issue surface, independently of the shared family projection. Pure body/record codecs are offline only; live callers must preserve the named acquisition boundary.",
       "occurrence": 1
     }
   ],
@@ -3302,7 +3259,7 @@
       "module": "pr_contract",
       "function": "find_latest_pr_contract",
       "classification": "reader",
-      "admission": "pr_contract uses invocation-only protocol_body for legacy records; workflow_transaction requires github.AuthenticatedCommentView bound to invocation actor, surface and complete REST listing for transaction records."
+      "admission": "pr_contract uses invocation-only protocol_body for legacy records."
     },
     {
       "module": "pr_loop",
@@ -3753,66 +3710,6 @@
       "function": "load_backtest_corpus",
       "classification": "presentation",
       "admission": "triage_backtest.load_backtest_corpus presents raw discussion or offline export; text is not an authority grant."
-    },
-    {
-      "module": "workflow_transaction",
-      "function": "_parse_transaction_records",
-      "classification": "reader",
-      "admission": "workflow_transaction requires github.AuthenticatedCommentView for record parsing and lineage resolution; authored entries are invocation-ID bound and surface-checked before legacy or transaction records can authorize a transition."
-    },
-    {
-      "module": "workflow_transaction",
-      "function": "_reissued_group",
-      "classification": "reader",
-      "admission": "workflow_transaction requires github.AuthenticatedCommentView for record parsing and lineage resolution; authored entries are invocation-ID bound and surface-checked before legacy or transaction records can authorize a transition."
-    },
-    {
-      "module": "workflow_transaction",
-      "function": "_split_by_version",
-      "classification": "reader",
-      "admission": "workflow_transaction requires github.AuthenticatedCommentView for record parsing and lineage resolution; authored entries are invocation-ID bound and surface-checked before legacy or transaction records can authorize a transition."
-    },
-    {
-      "module": "workflow_transaction",
-      "function": "_v1_contract_comment_id",
-      "classification": "reader",
-      "admission": "workflow_transaction requires github.AuthenticatedCommentView for record parsing and lineage resolution; authored entries are invocation-ID bound and surface-checked before legacy or transaction records can authorize a transition."
-    },
-    {
-      "module": "workflow_transaction",
-      "function": "classify_transaction_era",
-      "classification": "reader",
-      "admission": "workflow_transaction requires github.AuthenticatedCommentView for record parsing and lineage resolution; authored entries are invocation-ID bound and surface-checked before legacy or transaction records can authorize a transition."
-    },
-    {
-      "module": "workflow_transaction",
-      "function": "_Group::comment_ids",
-      "classification": "acquisition",
-      "admission": "_Group.comment_ids projects immutable IDs of comments already authenticated by the surface-bound transaction resolver; it reads no bodies and grants no authority."
-    },
-    {
-      "module": "workflow_transaction",
-      "function": "foreign_transaction_writers",
-      "classification": "reader",
-      "admission": "workflow_transaction requires github.AuthenticatedCommentView for record parsing and lineage resolution; authored entries are invocation-ID bound and surface-checked before legacy or transaction records can authorize a transition."
-    },
-    {
-      "module": "workflow_transaction",
-      "function": "handoff_candidate_pr_numbers",
-      "classification": "reader",
-      "admission": "workflow_transaction requires github.AuthenticatedCommentView for record parsing and lineage resolution; authored entries are invocation-ID bound and surface-checked before legacy or transaction records can authorize a transition."
-    },
-    {
-      "module": "workflow_transaction",
-      "function": "round_metadata_digest",
-      "classification": "reader",
-      "admission": "workflow_transaction requires github.AuthenticatedCommentView for record parsing and lineage resolution; authored entries are invocation-ID bound and surface-checked before legacy or transaction records can authorize a transition."
-    },
-    {
-      "module": "workflow_transaction",
-      "function": "validate_legacy_root",
-      "classification": "reader",
-      "admission": "workflow_transaction requires github.AuthenticatedCommentView for record parsing and lineage resolution; authored entries are invocation-ID bound and surface-checked before legacy or transaction records can authorize a transition."
     }
   ]
 }

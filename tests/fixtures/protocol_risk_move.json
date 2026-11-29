@@ -1866,13 +1866,10 @@
           "tests/test_pr_loop_evidence_stall.py:932",
           "tests/test_capture_dispatch.py:91",
           "tests/test_capture_dispatch.py:93",
-          "tests/workflow_transaction_helpers.py:263",
           "tests/test_issue_implementation_handoff.py:16",
           "tests/test_issue_implementation_handoff.py:58",
           "tests/test_issue_implementation_handoff.py:65",
-          "tests/test_issue_implementation_handoff.py:603",
-          "tests/test_workflow_transaction.py:1036",
-          "tests/test_workflow_transaction.py:1074"
+          "tests/test_issue_implementation_handoff.py:603"
         ],
         "decorators": [],
         "retained_driver_lookup_sites": []
