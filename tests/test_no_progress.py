@@ -1006,3 +1006,261 @@ def test_a_free_form_plan_uses_the_rendered_subject_for_both_sides():
     assert no_progress_decision(
         _observe(records), live_subject=live, live_blocking_ids=IDS, k=3, through_round=3
     ) == np.NoProgressDecision(P, IDS, (1, 2, 3), 3)
+
+
+# --- #2215: the evidence-only section -----------------------------------------
+
+
+def _board(**changes):
+    from coding_review_agent_loop.github import PullRequestCheck, PullRequestChecks
+
+    fields = dict(
+        state="passing", required_checks=(), passing=(), pending=(), failing=(),
+        missing_required=(), branch_protection_status="unavailable", branch_protection_note=None,
+        check_query_status="ok", check_query_errors=(),
+    )
+    if changes.pop("failing_check", False):
+        fields["failing"] = (PullRequestCheck(name="test", kind="check_run", status="failure"),)
+        fields["state"] = "failing"
+    if changes.pop("stalled_check", False):
+        fields["infrastructure_stalls"] = (PullRequestCheck(name="test", kind="check_run", status="queued"),)
+    fields.update(changes)
+    return PullRequestChecks(**fields)
+
+
+@pytest.mark.parametrize(
+    ("board", "expected"),
+    [
+        (None, None),
+        ({}, True),
+        ({"failing_check": True}, False),
+        ({"stalled_check": True}, False),
+        ({"check_query_status": "partial"}, None),
+        ({"check_query_status": "unavailable"}, None),
+        ({"state": "unavailable"}, None),
+        ({"check_query_errors": ("check-runs read failed",)}, None),
+        ({"check_query_status": "partial", "failing_check": True}, None),
+    ],
+    ids=["none", "clean", "failing", "stalled", "partial", "query-unavailable", "state-unavailable",
+         "query-errors", "partial-failing"],
+)
+def test_only_an_authoritative_clean_board_counts_as_clean_2215(board, expected):
+    """`stop-check-board-unavailable` (unit): empty lists from a non-authoritative read are not clean."""
+    value = np.authoritative_clean_check_board(None if board is None else _board(**board))
+    assert value is expected
+    assert np.evidence_only_blockers(
+        [_item("item-1", evidence_row_ids=("row-a",))], {"row-a"}, value,
+    ) is (expected is True)
+
+
+def _ci_obligation():
+    return UnresolvedReviewItem(
+        item_id="item-9", reviewer="Orchestrator", source_round=1, text="CI failed",
+        status="blocking", source_status="blocking", resolution_owners=("Orchestrator",),
+        owner_states=(("Orchestrator", "pending"),), authority="machine",
+        obligation_kind="github-pr-checks", lifecycle="repair_required", failed_head_sha=H,
+        obligation_identity="github-pr-checks",
+    )
+
+
+@pytest.mark.parametrize(
+    ("items", "unsatisfied", "expected"),
+    [
+        ([_item("item-1", evidence_row_ids=("row-a",))], {"row-a"}, True),
+        ([_item("item-1", evidence_row_ids=("row-a",)), _item("item-2")], {"row-a"}, False),
+        ([_item("item-1", evidence_row_ids=("row-b",))], {"row-a"}, False),
+        ([_item("item-1", evidence_row_ids=("row-a",)), _ci_obligation()], {"row-a"}, False),
+        ([_item("item-1", evidence_row_ids=("row-a",))], set(), False),
+        ([_item("item-1", evidence_row_ids=("row-a",))], None, False),
+        ([_item("item-1", status="future", evidence_row_ids=("row-z",))], {"row-a"}, False),
+    ],
+    ids=["tagged-unsatisfied", "untagged-finding", "tag-names-satisfied-row", "ci-obligation",
+         "no-rows", "unreadable-rows", "no-mandatory-finding"],
+)
+def test_evidence_only_ledger_classification_2215(items, unsatisfied, expected):
+    """`stop-with-code-blocker` (unit): any code blocker or other obligation keeps today's stop."""
+    assert np.evidence_only_ledger(items, unsatisfied) is expected
+
+
+def test_evidence_only_message_section_is_optional_and_today_text_is_unchanged_2215():
+    kwargs = dict(
+        lead="PR #77: ", subject_label="head", subject=H, k=3, rounds=(1, 2, 3),
+        item_lines=("- [item-1] text",), evidence=" Some evidence.",
+    )
+    today = render_no_progress_message(**kwargs)
+    assert render_no_progress_message(**kwargs, evidence_only=None) == today
+    assert render_no_progress_message(**kwargs, evidence_only="  ") == today
+    with_section = render_no_progress_message(**kwargs, evidence_only="Remaining blockers are evidence only: x")
+    assert with_section.replace("Remaining blockers are evidence only: x\n", "") == today
+    assert with_section.startswith("PR #77: " + NO_PROGRESS_PREFIX_TEXT)
+
+
+def test_evidence_only_section_names_each_row_with_its_latest_diagnostic_2215():
+    section = np.render_evidence_only_section(
+        {"row-b": "canonical-status:stale/unverified, inadmissible-execution", "row-a": "canonical-status:missing, missing-claim"},
+        [
+            {"row_id": "row-b", "code": "head-mismatch", "message": "older"},
+            {"row_id": "row-b", "code": "inadmissible-execution",
+             "message": "Execution selector `turn:observation-3` is not an admissible passing receipt."},
+        ],
+        environment_cause="a scratch interpreter",
+    )
+    lines = section.splitlines()
+    assert lines[0].startswith("Remaining blockers are evidence only")
+    assert lines[1] == "- `row-a` (canonical-status:missing): no diagnostic recorded"
+    assert lines[2] == (
+        "- `row-b` (canonical-status:stale/unverified): inadmissible-execution — Execution selector "
+        "'turn:observation-3' is not an admissible passing receipt."
+    )
+    assert lines[3] == "Likely environment cause: a scratch interpreter"
+
+
+# The real section builder, from durable records.
+
+_ROWS_2215 = ("row-a", "row-b")
+
+
+def _plan_context_2215():
+    from coding_review_agent_loop import execution_policy
+    from coding_review_agent_loop.comment_rendering import render_risk_test_matrix_section
+    from coding_review_agent_loop.protocol_risk import parse_risk_test_matrix, risk_test_matrix_identity
+
+    matrix = parse_risk_test_matrix({
+        "applicability": "applicable", "important_exclusions": [],
+        "rows": [{
+            "row_id": row_id, "label": f"Behaviour {row_id}", "entry_path_or_mode": "agent-loop pr",
+            "initial_state": "approved plan", "event": "coder reports", "expected_outcome": "outcome",
+            "forbidden_side_effects": ["none"], "proposed_test_level": "unit",
+            "proposed_test_location": "tests/test_x.py", "applicability": "applicable",
+            "related_scope_item_ids": ["scope-1"], "execution_owner": "one-shot",
+        } for row_id in _ROWS_2215],
+    })
+    identity = risk_test_matrix_identity(matrix)
+    context = execution_policy.make_approved_plan_context(
+        "Approved plan.\n\n" + render_risk_test_matrix_section(matrix),
+        source_locator="test approved plan", risk_test_matrix_contract_version=1,
+        risk_test_matrix_payload=matrix.to_payload(), risk_test_matrix_changes_payload=(),
+        risk_test_matrix_identity=identity, risk_test_matrix_boundary_digest=identity,
+    )
+    return matrix, context
+
+
+def _evidence_records_2215(*, identity_override=None, absent=False, subject=H, local=None):
+    from coding_review_agent_loop.protocol_risk import derive_risk_test_matrix_evidence, risk_test_matrix_identity
+
+    matrix, context = _plan_context_2215()
+    derived = derive_risk_test_matrix_evidence(
+        matrix=matrix, claims=(), observations=(),
+        expected_identity=identity_override or risk_test_matrix_identity(matrix),
+    )
+    record = _coder(
+        15, 2, subject,
+        risk_test_matrix_evidence=None if absent else derived.evidence.to_payload(),
+        risk_test_matrix_diagnostics=tuple(item.to_payload() for item in derived.diagnostics),
+        local_test_evidence=local,
+    )
+    return [_review(10, 1, H), record], context
+
+
+def _section_2215(records, context, items, board=_board(), reader=None):
+    from coding_review_agent_loop.pr_loop_support import _pr_evidence_only_section
+
+    config = SimpleNamespace(quiet=True)
+    return _pr_evidence_only_section(
+        config, records, H, context, items, pr_checks=board, read_checks=reader,
+    )
+
+
+def test_partial_conversion_uses_the_residual_tag_and_omits_the_converted_row_2215():
+    """`stop-partial-conversion`: tagged A,B with A converted names only B."""
+    from coding_review_agent_loop.unresolved_items import apply_residual_row_conversion, _upsert_converted_evidence_obligation
+
+    records, context = _evidence_records_2215()
+    identity = context.risk_test_matrix_identity
+    ledger = [_item("item-1", evidence_row_ids=_ROWS_2215)]
+    ledger, obligation, _minted = _upsert_converted_evidence_obligation(
+        ledger, item_number=2, row_id="row-a", matrix_identity=identity, head_sha=H,
+        owners=("Codex",), source_round=1, explanation="capture limited",
+    )
+    ledger, _converted = apply_residual_row_conversion(ledger, {"row-a": obligation.item_id})
+    assert ledger[0].residual_evidence_row_ids == ("row-b",)
+    section = _section_2215(records, context, ledger)
+    assert section is not None
+    assert "- `row-b` (canonical-status:missing): missing-claim" in section
+    assert "row-a" not in section
+
+
+@pytest.mark.parametrize("variant", ["absent", "identity-mismatch", "no-head-bound-record"])
+def test_unreadable_head_bound_evidence_omits_the_section_2215(variant):
+    """`stop-evidence-unreadable` (unit): the section is omitted, never raised."""
+    if variant == "absent":
+        records, context = _evidence_records_2215(absent=True)
+    elif variant == "identity-mismatch":
+        records, context = _evidence_records_2215(identity_override="0" * 64)
+    else:
+        records, context = _evidence_records_2215(subject=H2)
+    assert _section_2215(records, context, [_item("item-1", evidence_row_ids=("row-a",))]) is None
+
+
+def test_code_blocker_omits_the_section_without_reading_the_board_2215(tmp_path):
+    """`stop-with-code-blocker` (unit): today's message, and no stop-time board read."""
+    from coding_review_agent_loop.pr_loop_support import _pr_no_progress_error
+
+    records, context = _evidence_records_2215()
+
+    def reader(_head):
+        raise AssertionError("the board is read only after the ledger qualifies")
+
+    items = [_item("item-1", evidence_row_ids=("row-a",)), _item("item-2")]
+    assert _section_2215(records, context, items, board=None, reader=reader) is None
+    assert _section_2215(records, context, [_item("item-1", evidence_row_ids=("row-a",)), _ci_obligation()],
+                         board=None, reader=reader) is None
+    decision = no_progress_decision(
+        pr_no_progress_observations(_history(3)), live_subject=H, live_blocking_ids=IDS, k=3,
+    )
+    kwargs = dict(
+        pr_number=77, decision=decision, records=_history(3),
+        items=[_item("item-1"), _item("item-2")], base_branch="main",
+    )
+    config = _support_config(tmp_path)
+    today = str(_pr_no_progress_error(_GitRunner(error=OSError("no git")), config, **kwargs))
+    assert str(_pr_no_progress_error(
+        _GitRunner(error=OSError("no git")), config, **kwargs, evidence_only=None,
+    )) == today
+    assert "Remaining blockers are evidence only" not in today
+
+
+@pytest.mark.parametrize("board", [None, {"check_query_status": "partial"}, {"failing_check": True}])
+def test_a_qualifying_ledger_still_needs_an_authoritative_clean_board_2215(board):
+    records, context = _evidence_records_2215()
+    items = [_item("item-1", evidence_row_ids=("row-a",))]
+    assert _section_2215(records, context, items, board=None if board is None else _board(**board)) is None
+    assert _section_2215(records, context, items) is not None
+    # The stop-time reader supplies the board when none was given.
+    read = []
+    assert _section_2215(records, context, items, board=None, reader=lambda head: read.append(head) or _board())
+    assert read == [H]
+
+
+def test_failed_receipt_names_the_likely_environment_cause_2215():
+    """`stop-evidence-only-dispatch` (builder): a failed receipt on the head-bound record."""
+    records, context = _evidence_records_2215(local=_bounded(("receipt-fail-1", "turn-1")))
+    section = _section_2215(records, context, [_item("item-1", evidence_row_ids=("row-a",))])
+    assert section is not None
+    cause = section.splitlines()[-1]
+    assert cause.startswith("Likely environment cause: The latest local test evidence still holds")
+    assert "receipt-fail-1" in cause
+    # When the base stop already shows the same receipts, the line points to them instead.
+    from coding_review_agent_loop.local_test_evidence import unsuperseded_receipts_sentence
+    from coding_review_agent_loop.pr_loop_support import _pr_evidence_only_section
+
+    local = _bounded(("receipt-fail-1", "turn-1"))
+    pointed = _pr_evidence_only_section(
+        SimpleNamespace(quiet=True), records, H, context,
+        [_item("item-1", evidence_row_ids=("row-a",))], pr_checks=_board(),
+        base_evidence=unsuperseded_receipts_sentence(local),
+    )
+    assert pointed.splitlines()[-1] == (
+        "Likely environment cause: the failed or flagged receipts listed under "
+        "'Latest coder turn evidence' below."
+    )

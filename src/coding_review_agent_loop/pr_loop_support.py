@@ -26,6 +26,7 @@ from collections.abc import (
 )
 from dataclasses import (
     dataclass,
+    field,
     replace as dataclasses_replace,
 )
 from pathlib import Path
@@ -129,10 +130,14 @@ from .no_progress import (
     NoProgressDecision,
     NoProgressObservation,
     blocking_item_ids,
+    authoritative_clean_check_board,
     citation_diagnosis_sentence,
     defers_to_evidence_stall,
+    evidence_only_blockers,
+    evidence_only_ledger,
     no_progress_decision,
     pr_no_progress_observations,
+    render_evidence_only_section,
     render_no_progress_item_lines,
     render_no_progress_message,
 )
@@ -3950,6 +3955,18 @@ class PrStepBackDecision:
     # first at this dispatch (#1372, #2097); raised before any coder
     # invocation.  Built from the registered renderer and carried (#2069).
     deferred_stop: HumanDecisionRequiredError | None = None
+    # Re-renders the deferred stop against the reconciled ledger and the
+    # then-current check board when it is raised (#2215).
+    deferred_render: Callable[..., HumanDecisionRequiredError] | None = field(default=None, compare=False)
+
+    def raise_deferred_stop(
+        self, open_items: Sequence[UnresolvedReviewItem], pr_checks: PullRequestChecks | None,
+        *, may_read_checks: bool,
+    ) -> HumanDecisionRequiredError:
+        assert self.deferred_stop is not None
+        if self.deferred_render is None:
+            return self.deferred_stop
+        return self.deferred_render(open_items, pr_checks, may_read_checks)
 
     def coder_guidance(self) -> str:
         if not self.triggers:
@@ -4126,7 +4143,7 @@ def _latest_pr_coder_metadata(records: Sequence[PostedRoundRecord]) -> PostedRou
     return max(coders, key=lambda record: record.index).metadata if coders else None
 
 
-def _pr_no_progress_error(
+def _pr_no_progress_inputs(
     runner: Runner,
     config: AgentLoopConfig,
     *,
@@ -4136,8 +4153,8 @@ def _pr_no_progress_error(
     items: Sequence[UnresolvedReviewItem],
     route: str = "",
     base_branch: str | None = None,
-) -> HumanDecisionRequiredError:
-    """The single PR no-progress stop, carrying every retired stop's diagnostics.
+) -> dict[str, object]:
+    """Today's PR no-progress message inputs, computed once per decision.
 
     The child-plan supersession route (#985), the newest coder record's
     unsuperseded receipts and tool identity (#1182, #1632), the non-array
@@ -4152,7 +4169,7 @@ def _pr_no_progress_error(
         if evidence_value
         else ""
     )
-    message = render_no_progress_message(
+    return dict(
         lead=f"PR #{pr_number}: ",
         subject_label="head",
         subject=decision.subject,
@@ -4169,7 +4186,90 @@ def _pr_no_progress_error(
             runner, config, current_head=decision.subject, base_branch=base_branch
         ),
     )
+
+
+def _pr_no_progress_error(
+    runner: Runner,
+    config: AgentLoopConfig,
+    *,
+    pr_number: int,
+    decision: NoProgressDecision,
+    records: Sequence[PostedRoundRecord],
+    items: Sequence[UnresolvedReviewItem],
+    route: str = "",
+    base_branch: str | None = None,
+    evidence_only: str | None = None,
+    inputs: Mapping[str, object] | None = None,
+) -> HumanDecisionRequiredError:
+    """The single PR no-progress stop, carrying every retired stop's diagnostics.
+
+    ``evidence_only`` is the optional evidence-only section (#2215); without
+    it the message is exactly today's.
+    """
+    if inputs is None:
+        inputs = _pr_no_progress_inputs(
+            runner, config, pr_number=pr_number, decision=decision, records=records,
+            items=items, route=route, base_branch=base_branch,
+        )
+    message = render_no_progress_message(**inputs, evidence_only=evidence_only)  # type: ignore[arg-type]
     return HumanDecisionRequiredError(message)
+
+
+StopCheckReader = Callable[[str], "PullRequestChecks | None"]
+
+
+def _pr_evidence_only_section(
+    config: AgentLoopConfig,
+    records: Sequence[PostedRoundRecord],
+    head_sha: str,
+    approved_plan_context: ApprovedPlanContext | None,
+    open_items: Sequence[UnresolvedReviewItem],
+    *,
+    pr_checks: PullRequestChecks | None = None,
+    read_checks: StopCheckReader | None = None,
+    signed_references: Sequence[SignedEvidenceReference] = (),
+    base_evidence: object = "",
+) -> str | None:
+    """The evidence-only stop section (#2215), or ``None`` to keep today's text.
+
+    Present only when every mandatory finding's residual tags are unsatisfied
+    at ``head_sha`` (read as the evidence stall reads them), no other
+    obligation is open, and an authoritative current-head board is clean.
+    The board is read through ``read_checks`` only after the ledger qualifies
+    and only when no board was supplied.  Every failure omits the section and
+    never suppresses or delays the stop.
+    """
+    try:
+        if not _matrix_applies(approved_plan_context):
+            return None
+        assert approved_plan_context is not None
+        identity = approved_plan_context.risk_test_matrix_identity
+        history_references, _audits = evidence_authority_from_records(records)
+        unsatisfied = _head_bound_unsatisfied_rows(
+            records, head_sha, approved_plan_context,
+            excluded_row_ids=_evidence_conversion.converted_rows(open_items, matrix_identity=identity),
+            signed_references=_cumulative_references((*history_references, *signed_references)),
+        )
+        if unsatisfied is None or unsatisfied.reason is not None or not unsatisfied.rows:
+            return None
+        if not evidence_only_ledger(open_items, unsatisfied.rows):
+            return None
+        if pr_checks is None and read_checks is not None:
+            pr_checks = read_checks(head_sha)
+        if not evidence_only_blockers(open_items, unsatisfied.rows, authoritative_clean_check_board(pr_checks)):
+            return None
+        bound = _head_bound_coder_record(records, head_sha)
+        assert bound is not None
+        local = bound.metadata.local_test_evidence
+        cause = (unsuperseded_receipts_sentence(local) + tool_identity_clause(local)) if local else ""
+        if cause and cause == base_evidence:
+            cause = "the failed or flagged receipts listed under 'Latest coder turn evidence' below."
+        return render_evidence_only_section(
+            unsatisfied.rows, bound.metadata.risk_test_matrix_diagnostics, environment_cause=cause,
+        )
+    except Exception as exc:  # the section is advisory; the stop always proceeds
+        log(config, f"No-progress evidence-only section omitted ({type(exc).__name__}: {exc})")
+        return None
 
 
 def _no_progress_defers_to_evidence_stall(
@@ -4284,6 +4384,8 @@ def _pr_dispatch_convergence(
     approved_plan_context: ApprovedPlanContext | None = None,
     open_items: Sequence[UnresolvedReviewItem] = (),
     route: str = "",
+    read_checks: StopCheckReader | None = None,
+    signed_references: Sequence[SignedEvidenceReference] = (),
 ) -> PrStepBackDecision:
     """The no-progress stop, else the step-back clusters, at a coder dispatch.
 
@@ -4341,9 +4443,28 @@ def _pr_dispatch_convergence(
         )
         if decision is not None:
             _log_no_progress(config, round_number, decision)
-            error = _pr_no_progress_error(
+            inputs = _pr_no_progress_inputs(
                 runner, config, pr_number=pr_number, decision=decision, records=fresh,
                 items=open_items, route=route, base_branch=base_branch,
+            )
+
+            def render(
+                items: Sequence[UnresolvedReviewItem], pr_checks: PullRequestChecks | None,
+                may_read_checks: bool,
+            ) -> HumanDecisionRequiredError:
+                section = _pr_evidence_only_section(
+                    config, fresh, decision.subject, approved_plan_context, items,
+                    pr_checks=pr_checks, read_checks=read_checks if may_read_checks else None,
+                    signed_references=signed_references, base_evidence=inputs["evidence"],
+                )
+                return _pr_no_progress_error(
+                    runner, config, pr_number=pr_number, decision=decision, records=fresh,
+                    items=items, evidence_only=section, inputs=inputs,
+                )
+
+            error = _pr_no_progress_error(
+                runner, config, pr_number=pr_number, decision=decision, records=fresh,
+                items=open_items, inputs=inputs,
             )
             if _no_progress_defers_to_evidence_stall(
                 config, records=fresh, head_sha=head_sha,
@@ -4355,8 +4476,8 @@ def _pr_dispatch_convergence(
                     f"Round {round_number}: the unchanged items are all evidence the "
                     "evidence-stall stop may own; it decides first at this dispatch",
                 )
-                return PrStepBackDecision(deferred_stop=error)
-            raise error
+                return PrStepBackDecision(deferred_stop=error, deferred_render=render)
+            raise render(open_items, None, True)
     if not check_step_back:
         return PrStepBackDecision()
     mapper = _git_anchor_mapper(
@@ -4393,6 +4514,8 @@ def _pr_round_start_no_progress(
     route: str = "",
     base_branch: str | None = None,
     approved_plan_context: ApprovedPlanContext | None = None,
+    read_checks: StopCheckReader | None = None,
+    signed_references: Sequence[SignedEvidenceReference] = (),
 ) -> None:
     """The no-progress stop at round start, before any reviewer is prompted.
 
@@ -4430,9 +4553,18 @@ def _pr_round_start_no_progress(
         )
         return
     _log_no_progress(config, round_number, decision)
-    raise _pr_no_progress_error(
+    inputs = _pr_no_progress_inputs(
         runner, config, pr_number=pr_number, decision=decision, records=records,
         items=open_items, route=route, base_branch=base_branch,
+    )
+    raise _pr_no_progress_error(
+        runner, config, pr_number=pr_number, decision=decision, records=records,
+        items=open_items, inputs=inputs,
+        evidence_only=_pr_evidence_only_section(
+            config, records, decision.subject, approved_plan_context, open_items,
+            read_checks=read_checks, signed_references=signed_references,
+            base_evidence=inputs["evidence"],
+        ),
     )
 
 

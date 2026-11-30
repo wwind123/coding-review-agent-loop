@@ -2078,3 +2078,212 @@ def test_resumed_second_step_back_window_routes_identically_with_legacy_entries(
     # Index 5 is the interrupted 2K dispatch, index 6 its resumed retry.
     assert _step_back_flags(_sb_coder_prompts(runner), "STEP-BACK TURN") == [2, 5, 6]
     assert _step_back_flags(_sb_codex_prompts(runner), "Enumerate ALL remaining instances") == [3, 6]
+
+
+# --- #2215: evidence-only no-progress stop -----------------------------------
+
+from test_pr_loop_evidence_stall import (  # noqa: E402
+    _FAILING_RUNS,
+    _GREEN_RUNS,
+    _checks_switch,
+    _coder_count as _ev_coder_count,
+    _codex_count as _ev_codex_count,
+    _config as _ev_config,
+    _plan_context as _ev_plan_context,
+    _resumed_after_three_unchanged_tagged_rounds,
+    _shape_evidence,
+    _unchanged_evidence_runner,
+)
+
+_EVIDENCE_ONLY_LEAD = "Remaining blockers are evidence only"
+
+
+def _ev_stop(runner, config, plan_context):
+    with pytest.raises(HumanDecisionRequiredError) as raised:
+        run_pr_loop(runner, pr_number=77, config=config, approved_plan_context=plan_context)
+    return str(raised.value)
+
+
+def _assert_evidence_only_section(message, rows=("row-a",)):
+    from coding_review_agent_loop.no_progress import NO_PROGRESS_PREFIX_TEXT
+
+    assert message.startswith("PR #77: " + NO_PROGRESS_PREFIX_TEXT)
+    assert _EVIDENCE_ONLY_LEAD in message
+    section = message[message.index(_EVIDENCE_ONLY_LEAD):]
+    for row in rows:
+        assert f"- `{row}` (canonical-status:missing): missing-claim — No semantic row claim was supplied." in section
+    # Placed right after the item lines, before the decision options.
+    assert message.index("Unchanged blocking items:") < message.index(_EVIDENCE_ONLY_LEAD)
+    assert message.index(_EVIDENCE_ONLY_LEAD) < message.index("Decide how to proceed:")
+    assert parse_human_decision(message) is not None
+
+
+def test_evidence_only_no_progress_stop_at_dispatch_names_rows_and_diagnostics_2215(tmp_path):
+    """`stop-evidence-only-dispatch`: direct raise (evidence stall disabled)."""
+    runner = _unchanged_evidence_runner(3, 2)
+    config = _ev_config(tmp_path, pr_evidence_stall_rounds=0)
+    message = _ev_stop(runner, config, _ev_plan_context("row-a"))
+    _assert_evidence_only_section(message)
+    assert "rounds 1-3" in message
+    assert _ev_coder_count(runner) == 2  # stop timing unchanged: no third coder turn
+
+
+def test_evidence_only_section_on_a_deferred_stop_raised_after_the_stall_declines_2215(tmp_path):
+    """`stop-evidence-only-dispatch` (deferred): re-rendered after check reconciliation."""
+    runner = _unchanged_evidence_runner(3, 2)
+    config = _ev_config(tmp_path, pr_evidence_stall_rounds=6)
+    message = _ev_stop(runner, config, _ev_plan_context("row-a"))
+    _assert_evidence_only_section(message)
+    assert _ev_coder_count(runner) == 2
+
+
+def test_evidence_only_section_on_a_deferred_stop_at_the_final_round_2215(tmp_path):
+    """The final-allowed-round raise site re-renders too (the board is read there)."""
+    runner = _unchanged_evidence_runner(3, 2)
+    config = _ev_config(tmp_path, max_rounds=3, pr_evidence_stall_rounds=6)
+    message = _ev_stop(runner, config, _ev_plan_context("row-a"))
+    _assert_evidence_only_section(message)
+
+
+def test_evidence_only_section_renders_at_round_start_on_resume_2215(tmp_path, monkeypatch):
+    """`stop-evidence-only-resume`: durable records alone, no agent turn before the stop."""
+    runner = _resumed_after_three_unchanged_tagged_rounds(
+        tmp_path, monkeypatch, None, pr_evidence_stall_rounds=0,
+    )
+    reviews_before = _ev_codex_count(runner)
+    message = _ev_stop(
+        runner, _ev_config(tmp_path, pr_evidence_stall_rounds=0), _ev_plan_context("row-a", "row-b"),
+    )
+    _assert_evidence_only_section(message, rows=("row-a", "row-b"))
+    assert _ev_codex_count(runner) == reviews_before
+    assert _ev_coder_count(runner) == 3
+
+
+def test_untagged_blocker_keeps_todays_no_progress_message_2215(tmp_path):
+    """`stop-with-code-blocker`: an untagged finding is never evidence only."""
+    from test_pr_loop_evidence_stall import _coder, _review
+
+    runner = FakeRunner(
+        claude_outputs=[_coder(1)] * 2,
+        codex_outputs=[_review(["Fix the parser bug"])] + [_review(carried=["item-1"])] * 2,
+        advance_pr_head_on_coder_followup=False,
+    )
+    message = _ev_stop(runner, _ev_config(tmp_path, pr_evidence_stall_rounds=0), _ev_plan_context("row-a"))
+    assert "human decision required: no progress across" in message
+    assert _EVIDENCE_ONLY_LEAD not in message
+
+
+@pytest.mark.parametrize("stall_rounds", [0, 6], ids=["direct", "deferred"])
+def test_failing_current_head_check_without_obligation_omits_the_section_2215(
+    tmp_path, monkeypatch, stall_rounds
+):
+    """`stop-failed-check-no-obligation`: a failing board found at stop time removes the label."""
+    runner = _unchanged_evidence_runner(3, 2)
+    # Green for the reviews (no CI obligation is carried), failing once the third review is in.
+    _checks_switch(monkeypatch, runner, {3: _FAILING_RUNS})
+    message = _ev_stop(
+        runner, _ev_config(tmp_path, pr_evidence_stall_rounds=stall_rounds), _ev_plan_context("row-a"),
+    )
+    assert "human decision required: no progress across" in message
+    assert _EVIDENCE_ONLY_LEAD not in message
+    assert _ev_coder_count(runner) == 2
+
+
+def _non_authoritative_board(variant):
+    from coding_review_agent_loop.github import PullRequestChecks
+
+    fields = dict(
+        state="no_checks", required_checks=(), passing=(), pending=(), failing=(),
+        missing_required=(), branch_protection_status="unavailable", branch_protection_note=None,
+        check_query_status="ok", check_query_errors=(),
+    )
+    if variant == "partial":
+        fields["check_query_status"] = "partial"
+    elif variant == "query-unavailable":
+        fields["check_query_status"] = "unavailable"
+    elif variant == "state-unavailable":
+        fields["state"] = "unavailable"
+    else:
+        fields["check_query_errors"] = ("check-runs read failed",)
+    return PullRequestChecks(**fields)
+
+
+@pytest.mark.parametrize("variant", ["partial", "query-unavailable", "state-unavailable", "query-errors"])
+@pytest.mark.parametrize(
+    ("stall_rounds", "max_rounds"),
+    [(0, 8), (6, 8), (6, 3)],
+    ids=["direct", "deferred-after-stall", "deferred-final-round"],
+)
+def test_non_authoritative_board_at_stop_time_omits_the_section_2215(
+    tmp_path, monkeypatch, variant, stall_rounds, max_rounds
+):
+    """`stop-check-board-unavailable`: empty failure lists from such a board are not clean."""
+    board = _non_authoritative_board(variant)
+    monkeypatch.setattr(pr_loop, "get_pr_checks", lambda *args, **kwargs: board)
+    runner = _unchanged_evidence_runner(3, 2)
+    message = _ev_stop(
+        runner,
+        _ev_config(tmp_path, pr_evidence_stall_rounds=stall_rounds, max_rounds=max_rounds),
+        _ev_plan_context("row-a"),
+    )
+    assert "human decision required: no progress across" in message
+    assert _EVIDENCE_ONLY_LEAD not in message
+    assert _ev_coder_count(runner) == 2
+
+
+def test_unreadable_head_bound_evidence_omits_the_section_2215(tmp_path, monkeypatch):
+    """`stop-evidence-unreadable`: absent matrix evidence keeps today's stop."""
+    _shape_evidence(monkeypatch, ["absent"] * 4)
+    runner = _unchanged_evidence_runner(3, 2)
+    message = _ev_stop(runner, _ev_config(tmp_path, pr_evidence_stall_rounds=0), _ev_plan_context("row-a"))
+    assert "human decision required: no progress across" in message
+    assert _EVIDENCE_ONLY_LEAD not in message
+    assert _ev_coder_count(runner) == 2
+
+
+def test_a_section_failure_never_suppresses_the_stop_2215(tmp_path, monkeypatch):
+    import coding_review_agent_loop.pr_loop_support as support
+
+    def broken(*args, **kwargs):
+        raise OSError("unreadable")
+
+    monkeypatch.setattr(support, "evidence_only_ledger", broken)
+    runner = _unchanged_evidence_runner(3, 2)
+    message = _ev_stop(runner, _ev_config(tmp_path, pr_evidence_stall_rounds=0), _ev_plan_context("row-a"))
+    assert "human decision required: no progress across" in message
+    assert _EVIDENCE_ONLY_LEAD not in message
+
+
+def test_a_deferred_stop_on_the_merge_conflict_path_makes_no_check_call_2215(tmp_path, monkeypatch):
+    """#606: the final-round/merge-conflict raise site never reads checks while conflicted."""
+    from coding_review_agent_loop.protocol import UnresolvedReviewItem
+    from coding_review_agent_loop.unresolved_items import MERGE_CONFLICT_ITEM_ID
+
+    real_convergence = pr_loop._pr_dispatch_convergence
+    real_checks = pr_loop.get_pr_checks
+    state = {"deferred": False}
+
+    def convergence(*args, **kwargs):
+        decision = real_convergence(*args, **kwargs)
+        if decision.deferred_stop is not None:
+            state["deferred"] = True
+            kwargs["open_items"].append(UnresolvedReviewItem(
+                item_id=MERGE_CONFLICT_ITEM_ID, reviewer="Orchestrator", text="Resolve the conflict.",
+                source_round=kwargs["round_number"], status="blocking", source_status="blocking",
+                resolution_owners=("Orchestrator",), owner_states=(("Orchestrator", "pending"),),
+                authority="machine", obligation_kind="merge-conflict", lifecycle="repair_required",
+                obligation_identity="merge-conflict",
+            ))
+        return decision
+
+    def checks(*args, **kwargs):
+        assert not state["deferred"], "no check call while the branch is conflicted"
+        return real_checks(*args, **kwargs)
+
+    monkeypatch.setattr(pr_loop, "_pr_dispatch_convergence", convergence)
+    monkeypatch.setattr(pr_loop, "get_pr_checks", checks)
+    runner = _unchanged_evidence_runner(3, 2)
+    message = _ev_stop(runner, _ev_config(tmp_path, pr_evidence_stall_rounds=6), _ev_plan_context("row-a"))
+    assert state["deferred"]
+    assert "human decision required: no progress across" in message
+    assert _EVIDENCE_ONLY_LEAD not in message

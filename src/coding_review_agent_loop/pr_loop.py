@@ -2978,6 +2978,13 @@ def run_pr_loop(
             return _cumulative_references(
                 (*round_history_references, *signed_evidence_references_state)
             )
+
+        def stop_time_checks(head_sha: str) -> PullRequestChecks | None:
+            """The current-head board an evidence-only no-progress stop reads (#2215)."""
+            if pr_metadata.head_sha != head_sha:
+                return None
+            checks = get_pr_checks(runner, config=config, metadata=pr_metadata)
+            return intermediate_managed_checks(checks) if managed_ci_active(pr_metadata) else checks
         # The signed-requirement IDs surfaced to the reviewers whose verdict the
         # next finalization relies on; ``None`` is an unverifiable baseline.
         evidence_revalidation_required, evidence_surfaced_baseline = release_revalidation(
@@ -3227,6 +3234,7 @@ def run_pr_loop(
                     route=no_progress_route(),
                     base_branch=pr_metadata.base_branch or config.base,
                     approved_plan_context=approved_plan_context,
+                    read_checks=stop_time_checks, signed_references=current_signed_references(),
                 )
             except HumanDecisionRequiredError as exc:
                 stop_for_human_decision(exc, round_number=round_number)
@@ -8780,18 +8788,24 @@ def run_pr_loop(
                     approved_plan_context=approved_plan_context,
                     open_items=unresolved_items,
                     route=no_progress_route(),
+                    read_checks=stop_time_checks, signed_references=current_signed_references(),
                 )
             except HumanDecisionRequiredError as exc:
                 stop_for_human_decision(exc, round_number=round_number)
             # A deferred no-progress stop waits for the evidence-stall decision
             # below; on paths where that decision is not evaluated (the final
             # allowed round, a merge-conflict round) it stops here instead.
+            # Re-rendered at raise time against the then-current ledger and board
+            # (#2215); a conflicted branch never reads checks (#606).
             deferred_non_convergence = step_back_decision.deferred_stop
-            if deferred_non_convergence is not None and (
-                round_number == allowed_rounds
-                or any(item.item_id == MERGE_CONFLICT_ITEM_ID for item in unresolved_items)
-            ):
-                stop_for_human_decision(deferred_non_convergence, round_number=round_number)
+            conflicted = any(item.item_id == MERGE_CONFLICT_ITEM_ID for item in unresolved_items)
+            if deferred_non_convergence is not None and (round_number == allowed_rounds or conflicted):
+                stop_for_human_decision(
+                    step_back_decision.raise_deferred_stop(
+                        unresolved_items, None if conflicted else pr_checks, may_read_checks=not conflicted,
+                    ),
+                    round_number=round_number,
+                )
             if round_number == allowed_rounds:
                 raise AgentLoopError(
                     _round_limit_diagnostic(
@@ -8944,7 +8958,10 @@ def run_pr_loop(
             if deferred_non_convergence is not None:
                 # The evidence stall did not stop at this dispatch, so it cannot own
                 # the window: the no-progress stop fires before any coder turn.
-                stop_for_human_decision(deferred_non_convergence, round_number=round_number)
+                stop_for_human_decision(
+                    step_back_decision.raise_deferred_stop(unresolved_items, pr_checks, may_read_checks=False),
+                    round_number=round_number,
+                )
             stall_context = (
                 _coder_infrastructure_stall_notice(pr_checks.infrastructure_stalls)
                 if pr_checks is not None and is_wholly_infrastructure_blocked(pr_checks)

@@ -354,12 +354,13 @@ so a resumed stop renders the same section as the live one, the
 newest `Approach alternative:` excerpt at the stop head
 (`review_step_back.pr_approach_alternative_at_head`, selected even after later
 reviews of that head), and the child-plan supersession route for a PR bound to
-a planning child (formerly appended by the unchanged-head stop, #985). The
-retired non-convergence diff-growth line is dropped on purpose: every window
-round has the same head, so growth across it is always "no change". The
-per-head evidence-progress grant (#1626) is retired with the counter: evidence
-progress that makes a reviewer resolve an item changes the ID set and restarts
-the window.
+a planning child (#985).
+
+**Evidence-only section** (#2215). `_pr_evidence_only_section` lists each
+unsatisfied row's latest diagnostic when every mandatory finding's residual
+tags are unsatisfied at the stop head, no other obligation is open, and
+`authoritative_clean_check_board` proves the current-head board clean. Deferred
+stops re-render when raised (details in [planning](planning.md)).
 
 **Legacy step-back fields are inert.** `round_metadata` still decodes
 `step_back_entries` and `step_back_status` (absent, valid or invalid) without
