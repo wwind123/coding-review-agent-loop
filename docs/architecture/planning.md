@@ -326,7 +326,56 @@ hand-off. Such a row also
 carries the `suite-start-unverified` capture disqualifier, so it is
 `not-capture-limited` and automatic evidence conversion never hands it to a
 human: the coder can capture the check by wrapping it in a pytest test. Every
-other failing launch state keeps the re-ask/stop route above. `run-tests`
+other failing launch state keeps the re-ask/stop route above.
+
+Every post-authentication `inadmissible-execution` message names why the
+selector is not an admissible passing receipt (#2215). The reason is the first
+failing receipt condition: a failed or timed-out outcome, missing parent
+observation, wrong attribution, an unstable tree, untracked input, a
+non-equivalent environment (such as a scratch interpreter), supersession, an
+unclean fixture lifecycle, or a launch-integrity defect. The suite-start text
+above keeps its own wording. The row's last such diagnostic is replaced, never
+mutated, keeping its row ID and code, and gains one bounded remediation
+sentence. When dropping only the receipt-only failures would leave a
+non-empty, all-admissible selection, it lists the failing selectors and the
+admissible selections and receipt IDs, and says this would verify the row. It
+can instead name unselected same-turn, same-head reruns of the same command
+whose substitution would verify the row. That promise also requires that the
+claim has no other defect and that the journal holds no unsuperseded failure
+(the same predicate the row would then face). Otherwise the sentence only
+lists admissible alternatives and names the blocking condition. Status,
+citations, capture classification and diagnostic codes are unchanged.
+
+The PR no-progress stop surfaces these messages through an evidence-only section
+(#2215; the stop itself is described in
+[findings and convergence](findings-and-convergence.md)).
+`pr_loop_support._pr_evidence_only_section` adds the section right after the
+item lines only when all of these hold:
+
+- `no_progress.evidence_only_ledger`: every mandatory finding has a non-empty
+  residual evidence-row tag (tags minus converted rows) that is a subset of the
+  rows unsatisfied at the stop head, and no machine or human obligation other
+  than an evidence obligation is open. The rows come from
+  `_head_bound_unsatisfied_rows`, as the evidence stall reads them, with
+  converted rows excluded and signed references overlaid. Untagged findings are
+  never inferred from prose.
+- `no_progress.authoritative_clean_check_board` returns `True`: an `ok` query,
+  no query errors, a state other than `unavailable`, and no failing or
+  infrastructure-stalled check. A partial, unavailable or errored read (such as
+  the dry-run and missing-head boards, which report empty failure lists)
+  returns `None` and never counts as clean.
+
+The board is read only after the ledger qualifies, through a reader the loop
+passes in. The reader applies the managed-CI view, and a conflicted branch
+never reads checks (#606). The section lists each unsatisfied row with its
+canonical status and the head-bound coder record's latest diagnostic code and
+message, then a likely-environment-cause line from that record's unsuperseded
+receipts and tool identity. A deferred stop is re-rendered when it is raised
+(`PrStepBackDecision.raise_deferred_stop`), against the reconciled ledger and
+the then-current board, so CI found after deferral removes the section.
+Unreadable evidence, a non-authoritative board or any read failure omits the
+section. The stop is never suppressed or delayed, and its exit code, timing,
+other sections and the evidence-stall decision stay unchanged. `run-tests`
 prints a not-citable notice beside such a receipt, and the coder prompts list
 the citable runners from the same shared summary.
 

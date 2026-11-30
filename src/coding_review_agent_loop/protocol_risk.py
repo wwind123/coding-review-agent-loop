@@ -1645,6 +1645,12 @@ def derive_risk_test_matrix_evidence(
         citations: list[TestObservationCitation] = []
         valid_selected = True
         selected: list[object] = []
+        # Remediation bookkeeping for the inadmissible-execution message
+        # (#2215).  Read-only: it never feeds status, citations or codes.
+        receipt_only_refs: list[str] = []
+        admissible_selections: list[tuple[str, str]] = []
+        last_inadmissible_index: int | None = None
+        claim_defect = False
         # Structured capture classification (#1325), recorded beside each
         # diagnostic below and never derived from diagnostic codes.
         capture_classes: list[str] = []
@@ -1668,6 +1674,9 @@ def derive_risk_test_matrix_evidence(
                 for field_name in SEMANTIC_RISK_CLAIM_FACT_KEYS
                 if not getattr(claim, field_name)
             ]
+            claim_defect = bool(
+                missing_semantic_facts or claim.truncated_fact_fields or claim.dropped_execution_refs
+            )
             if missing_semantic_facts:
                 capture_disqualifiers.add("incomplete-semantic-claim")
                 valid_selected = False
@@ -1713,6 +1722,7 @@ def derive_risk_test_matrix_evidence(
             for execution_ref in claim.execution_refs:
                 observation = observation_by_ref.get(execution_ref)
                 if observation is None:
+                    claim_defect = True
                     capture_classes.append("unknown-ref")
                     valid_selected = False
                     diagnostics.append(PostAuthClaimDiagnostic(
@@ -1767,6 +1777,8 @@ def derive_risk_test_matrix_evidence(
                         f"Execution selector `{execution_ref}` was attributed to a different tracked tree.",
                     ))
                 if not _authoritative_receipt_passes(observation, claim="current-result"):
+                    if selected_observation_valid:
+                        receipt_only_refs.append(execution_ref)
                     valid_selected = False
                     selected_observation_valid = False
                     expected = _receipt_expected_status(observation, claim="current-result") or "stale/unverified"
@@ -1775,6 +1787,11 @@ def derive_risk_test_matrix_evidence(
                         capture_disqualifiers.add("suite-start-unverified")
                         message += " " + suite_start_unverified_diagnostic(observation)
                         message += _node_test_hint(observation, message)
+                    else:
+                        reason = _inadmissible_receipt_reason(observation)
+                        if reason:
+                            message += f" Reason: {reason}."
+                    last_inadmissible_index = len(diagnostics)
                     diagnostics.append(PostAuthClaimDiagnostic(row.row_id, "inadmissible-execution", message))
                 else:
                     receipt_id = _observation_value(observation, "receipt_id")
@@ -1786,6 +1803,7 @@ def derive_risk_test_matrix_evidence(
                         ))
                     else:
                         if selected_observation_valid:
+                            admissible_selections.append((execution_ref, receipt_id))
                             candidate_citations.append(TestObservationCitation(
                                 command=_observation_command_text(observation),
                                 receipt_id=receipt_id,
@@ -1793,6 +1811,32 @@ def derive_risk_test_matrix_evidence(
                             ))
             if not selected:
                 valid_selected = False
+            if last_inadmissible_index is not None:
+                # Replace (never mutate) the row's last inadmissible-execution
+                # diagnostic, keeping its row ID and code (#2215).
+                sentence = _inadmissible_remediation_sentence(
+                    receipt_only_refs=receipt_only_refs,
+                    admissible_selections=admissible_selections,
+                    alternatives=_same_command_alternatives(
+                        receipt_only_refs,
+                        selected_refs=claim.execution_refs,
+                        observation_by_ref=observation_by_ref,
+                        invocation_id=invocation_id,
+                        current_head=current_head,
+                        current_tree_digest=current_tree_digest,
+                        checkout_unauthenticated=checkout_head_mismatch or checkout_tree_unavailable,
+                    ),
+                    all_selected_accounted=(
+                        len(receipt_only_refs) + len(admissible_selections) == len(selected)
+                    ),
+                    claim_defect=claim_defect,
+                    journal_failure=bool(unsuperseded_failures),
+                )
+                previous = diagnostics[last_inadmissible_index]
+                if sentence and len(previous.message) + 1 + len(sentence) <= EVIDENCE_REASK_MAX_CHARS:
+                    diagnostics[last_inadmissible_index] = PostAuthClaimDiagnostic(
+                        previous.row_id, previous.code, previous.message + " " + sentence
+                    )
             # A row is verified only when every selected observation is
             # admissible.  Do not leak a citation for an otherwise passing
             # subset when any selected execution failed invocation, checkout,
@@ -2312,6 +2356,179 @@ def _authoritative_receipt_passes(
             "timeout", "timed out", "incomplete", "unknown", "disagreement",
         )
     )
+
+
+_REMEDIATION_MAX_SELECTORS = 5
+_REMEDIATION_LABEL_BYTES = 120
+
+
+def _inadmissible_receipt_reason(observation: object) -> str:
+    """Why a selected receipt is not an admissible passing receipt (#2215).
+
+    Names the first failing condition of :func:`_authoritative_receipt_passes`
+    for a current-result claim, from tool-owned receipt semantics only.  Empty
+    when no condition can be named (e.g. a non-rich projection).  Presentation
+    only: never part of any admission predicate.
+    """
+    semantics, rich = _observation_semantics(observation)
+
+    def label(value: object) -> str:
+        return _safe_label(str(value), 60) or "not recorded"
+
+    outcome = semantics["outcome"]
+    if outcome != "passed":
+        if outcome == "timed_out":
+            return "the run timed out (outcome=timed_out)"
+        if outcome == "failed":
+            return "failed receipt (outcome=failed)"
+        return f"the run did not pass (outcome={label(outcome)})"
+    if semantics["provenance"] != "parent-observed":
+        return (
+            "the run was not observed by the run-tests parent "
+            f"(provenance={label(semantics['provenance'])})"
+        )
+    if not rich:
+        return ""
+    if semantics["attribution_state"] != "current-head":
+        return (
+            "the receipt is not attributed to the current head "
+            f"(attribution={label(semantics['attribution_state'])})"
+        )
+    if semantics["attribution_stable"] is not True:
+        return "the tracked tree was not stable during the run"
+    if semantics["untracked_input"]:
+        return "untracked files were inputs to the run"
+    if semantics["environment"] not in {None, "equivalent", "not-compared"}:
+        return (
+            "the run's environment is not equivalent to the checkout's, e.g. a scratch "
+            f"or different interpreter (environment={label(semantics['environment'])})"
+        )
+    if semantics["superseded_by"]:
+        return f"the receipt was superseded by a later run (superseded_by={label(semantics['superseded_by'])})"
+    if semantics["fixture_present"] and not _fixture_lifecycle_is_clean(semantics["fixture"]):
+        return "the fixture lifecycle was not clean"
+    launch = _launch_integrity_failure_reasons(observation)
+    if launch:
+        return "launch-integrity defect: " + "; ".join(launch)
+    return "a receipt caveat disqualifies it as a current-head result"
+
+
+def _same_command_alternatives(
+    receipt_only_refs: Sequence[str],
+    *,
+    selected_refs: Sequence[str],
+    observation_by_ref: Mapping[str, object],
+    invocation_id: str | None,
+    current_head: str | None,
+    current_tree_digest: str | None,
+    checkout_unauthenticated: bool,
+) -> list[tuple[str, str]]:
+    """Unselected admissible same-turn reruns of a failing selector's command (#2215).
+
+    Only catalog observations that would pass this row's turn, head, tree,
+    checkout, receipt-authority and receipt-ID checks are listed; cross-turn,
+    wrong-head and receipt-less observations never are.
+    """
+    if not receipt_only_refs or checkout_unauthenticated:
+        return []
+    commands = {
+        _observation_command_text(observation_by_ref[ref])
+        for ref in receipt_only_refs
+        if ref in observation_by_ref
+    }
+    chosen = set(selected_refs)
+    alternatives: list[tuple[str, str]] = []
+    for ref, observation in observation_by_ref.items():
+        if ref in chosen or _observation_command_text(observation) not in commands:
+            continue
+        if invocation_id is not None and _observation_value(observation, "turn_id") != invocation_id:
+            continue
+        attribution = _observation_attribution(observation)
+        if current_head is not None and attribution.get("head") not in {None, current_head}:
+            continue
+        if current_tree_digest is not None and attribution.get("tracked_digest") not in {None, current_tree_digest}:
+            continue
+        if not _authoritative_receipt_passes(observation, claim="current-result"):
+            continue
+        receipt_id = _observation_value(observation, "receipt_id")
+        if not isinstance(receipt_id, str) or not receipt_id.strip():
+            continue
+        alternatives.append((ref, receipt_id))
+    return alternatives
+
+
+def _render_selections(selections: Sequence[tuple[str, str]]) -> str:
+    shown = [
+        f"`{_safe_label(ref, _REMEDIATION_LABEL_BYTES)}` (receipt "
+        f"{_safe_label(receipt, _REMEDIATION_LABEL_BYTES)})"
+        for ref, receipt in selections[:_REMEDIATION_MAX_SELECTORS]
+    ]
+    if len(selections) > _REMEDIATION_MAX_SELECTORS:
+        shown.append(f"and {len(selections) - _REMEDIATION_MAX_SELECTORS} more")
+    return ", ".join(shown)
+
+
+def _inadmissible_remediation_sentence(
+    *,
+    receipt_only_refs: Sequence[str],
+    admissible_selections: Sequence[tuple[str, str]],
+    alternatives: Sequence[tuple[str, str]],
+    all_selected_accounted: bool,
+    claim_defect: bool,
+    journal_failure: bool,
+) -> str:
+    """The bounded remediation hint for a row's inadmissible selectors (#2215).
+
+    Promises verification only when dropping (or replacing) exactly the
+    receipt-only failures leaves a non-empty, all-admissible selection, the
+    claim has no other defect, and the journal holds no unsuperseded failure:
+    the same conjunctive predicate the row would then face.  Otherwise it only
+    lists admissible alternatives.  Read-only; it never changes any status.
+    """
+    if not admissible_selections and not alternatives:
+        return ""
+    failing = ", ".join(
+        f"`{_safe_label(ref, _REMEDIATION_LABEL_BYTES)}`"
+        for ref in receipt_only_refs[:_REMEDIATION_MAX_SELECTORS]
+    )
+    if len(receipt_only_refs) > _REMEDIATION_MAX_SELECTORS:
+        failing += f" and {len(receipt_only_refs) - _REMEDIATION_MAX_SELECTORS} more"
+    promise = bool(receipt_only_refs) and all_selected_accounted and not claim_defect and not journal_failure
+    if promise and admissible_selections:
+        sentence = (
+            f"Only selector(s) {failing} failed this row; dropping them and keeping the "
+            f"admissible selection(s) {_render_selections(admissible_selections)} would verify the row."
+        )
+        if alternatives:
+            sentence += (
+                " Admissible same-command rerun(s) also exist: "
+                f"{_render_selections(alternatives)}."
+            )
+        return sentence
+    if promise and alternatives:
+        return (
+            f"Only selector(s) {failing} failed this row; replacing them with the admissible "
+            f"same-command rerun(s) {_render_selections(alternatives)} would verify the row."
+        )
+    parts = []
+    if admissible_selections:
+        parts.append(f"selected {_render_selections(admissible_selections)}")
+    if alternatives:
+        parts.append(f"same-command rerun(s) {_render_selections(alternatives)}")
+    sentence = (
+        "Admissible alternatives: " + "; ".join(parts)
+        + ". Citing them alone would not verify the row"
+    )
+    if journal_failure:
+        sentence += (
+            ": an unsuperseded failed, timed-out or incomplete run remains in the test "
+            "journal until a passing rerun supersedes it"
+        )
+    elif claim_defect:
+        sentence += ": the claim has another defect listed in these diagnostics"
+    elif not all_selected_accounted or not receipt_only_refs:
+        sentence += ": a selected execution also failed another check listed in these diagnostics"
+    return sentence + "."
 
 
 _LAUNCH_FAILURE_PHRASES: tuple[tuple[str, dict[str, str]], ...] = (

@@ -1502,8 +1502,10 @@ def test_stall_diagnostic_failure_preserves_identical_stop(tmp_path, monkeypatch
 
 
 def test_a_deferred_no_progress_stop_raises_the_carried_error_object(tmp_path, monkeypatch):
-    """`deferred-no-progress-object` (#2069): the object built from the renderer
-    in pr_loop_support reaches the stop unchanged, three-part and prefixed."""
+    """`deferred-no-progress-object` (#2069): the stop built from the renderer in
+    pr_loop_support reaches the stop three-part and prefixed.  Since #2215 it is
+    re-rendered at raise time: the carried base message plus the evidence-only
+    section, which applies here (tagged evidence only, green checks)."""
     from coding_review_agent_loop.cli import main
     from coding_review_agent_loop.errors import parse_human_decision
     import coding_review_agent_loop.cli as cli_module
@@ -1523,8 +1525,15 @@ def test_a_deferred_no_progress_stop_raises_the_carried_error_object(tmp_path, m
     with pytest.raises(HumanDecisionRequiredError) as raised:
         run_pr_loop(runner, pr_number=77, config=config, approved_plan_context=_plan_context("row-a"))
     assert carried and isinstance(carried[-1], HumanDecisionRequiredError)
-    assert raised.value is carried[-1]
     message = str(raised.value)
+    base = str(carried[-1])
+    assert "Remaining blockers are evidence only" not in base
+    section_start = message.index("Remaining blockers are evidence only")
+    section_end = message.index("\nDecide how to proceed:")
+    section = message[section_start:section_end]
+    assert "- `row-a` (canonical-status:missing): missing-claim" in section
+    # Removing the section restores the carried base message exactly.
+    assert message[:section_start] + message[section_end + 1:] == base
     assert message.startswith("PR #77: " + NO_PROGRESS_PREFIX_TEXT)
     parts = parse_human_decision(message)
     assert parts is not None and parts.safe_to_automate is False

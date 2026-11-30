@@ -341,6 +341,125 @@ def defers_to_evidence_stall(
     return all(rows and set(rows) <= unsatisfied_rows for rows in item_rows.values())
 
 
+# The ledger obligation kind that is itself evidence (mirrors
+# ``protocol.EVIDENCE_OBLIGATION_KIND``; kept literal so this module stays pure).
+_EVIDENCE_OBLIGATION_KIND = "human-exact-head-evidence"
+EVIDENCE_ONLY_DIAGNOSTIC_LIMIT = 600
+
+
+def authoritative_clean_check_board(pr_checks: object | None) -> bool | None:
+    """Whether a current-head check board positively proves no failing check (#2215).
+
+    ``True`` only for an ``ok`` query with no recorded query errors, a state
+    other than ``unavailable``, and no failing or infrastructure-stalled check.
+    ``False`` for a failing or stalled board.  ``None`` for anything that is not
+    authoritative: no board, a ``partial`` or ``unavailable`` query, recorded
+    query errors, or an ``unavailable`` state (the dry-run and missing-head
+    boards report empty failure lists that must never read as clean).
+    """
+    if pr_checks is None:
+        return None
+    failing = tuple(getattr(pr_checks, "failing", ()) or ())
+    stalls = tuple(getattr(pr_checks, "infrastructure_stalls", ()) or ())
+    if (
+        getattr(pr_checks, "check_query_status", None) != "ok"
+        or tuple(getattr(pr_checks, "check_query_errors", ()) or ())
+        or getattr(pr_checks, "state", None) == "unavailable"
+    ):
+        return None
+    if failing or stalls:
+        return False
+    return True
+
+
+def evidence_only_ledger(
+    open_items: Iterable[object], unsatisfied_rows: Iterable[str] | None
+) -> bool:
+    """Conditions (a) and (b) of an evidence-only no-progress stop (#2215).
+
+    (a) Every mandatory reviewer finding has a non-empty residual evidence-row
+    tag (tags minus converted rows, as the evidence stall reads it) that is a
+    subset of ``unsatisfied_rows``, and there is at least one such finding.
+    (b) No mandatory machine or human obligation other than an evidence
+    obligation is open.  Untagged findings are never inferred from prose.
+    """
+    usable = frozenset(unsatisfied_rows or ())
+    if not usable:
+        return False
+    findings = 0
+    for item in open_items:
+        if getattr(item, "status", None) not in _BLOCKING_STATUSES:
+            continue
+        if bool(getattr(item, "is_inert_ledger_record", False)):
+            continue
+        if getattr(item, "is_machine_obligation", False) or getattr(item, "authority", None) is not None:
+            if getattr(item, "obligation_kind", None) != _EVIDENCE_OBLIGATION_KIND:
+                return False
+            continue
+        residual = tuple(getattr(item, "residual_evidence_row_ids", ()) or ())
+        if not residual or not set(residual) <= usable:
+            return False
+        findings += 1
+    return findings > 0
+
+
+def evidence_only_blockers(
+    open_items: Iterable[object], unsatisfied_rows: Iterable[str] | None, checks: bool | None
+) -> bool:
+    """Whether a no-progress stop's remaining blockers are evidence only (#2215).
+
+    Requires :func:`evidence_only_ledger` and an authoritative clean
+    current-head check board (``checks is True``, from
+    :func:`authoritative_clean_check_board`); ``False`` and ``None`` both fail.
+    Independent of ``--pr-evidence-stall-rounds``.
+    """
+    return checks is True and evidence_only_ledger(open_items, unsatisfied_rows)
+
+
+def render_evidence_only_section(
+    rows: Mapping[str, str],
+    diagnostics: Iterable[Mapping[str, object]] | None,
+    *,
+    environment_cause: str = "",
+) -> str:
+    """The evidence-only section of a PR no-progress stop (#2215).
+
+    ``rows`` maps each unsatisfied row to its canonical explanation (status
+    then codes).  Each row shows its latest diagnostic's code and bounded
+    message, which names the selector and why it failed.
+    """
+    latest: dict[str, tuple[str, str]] = {}
+    for diagnostic in diagnostics or ():
+        if not isinstance(diagnostic, Mapping):
+            continue
+        row_id, code = diagnostic.get("row_id"), diagnostic.get("code")
+        if isinstance(row_id, str) and isinstance(code, str) and code.strip():
+            latest[row_id] = (code.strip(), str(diagnostic.get("message") or ""))
+    ordered = sorted(rows)
+    lines = [
+        "Remaining blockers are evidence only: every unchanged blocking item asks for "
+        "risk-matrix evidence on the rows below, and no code finding, failing check or other "
+        "machine obligation is open. Unsatisfied rows with their latest diagnostic:"
+    ]
+    for row_id in ordered[:NO_PROGRESS_SHOWN_ITEMS]:
+        status = _clean_text(str(rows[row_id]).split(",")[0].strip(), 80)
+        entry = f"- `{_clean_text(row_id, 80)}` ({status})"
+        if row_id in latest:
+            code, message = latest[row_id]
+            entry += f": {_clean_text(code, 80)}"
+            cleaned = _clean_text(message, EVIDENCE_ONLY_DIAGNOSTIC_LIMIT)
+            if cleaned:
+                entry += f" — {cleaned}"
+        else:
+            entry += ": no diagnostic recorded"
+        lines.append(entry)
+    if len(ordered) > NO_PROGRESS_SHOWN_ITEMS:
+        lines.append(f"- and {len(ordered) - NO_PROGRESS_SHOWN_ITEMS} more")
+    if environment_cause.strip():
+        lines.append("Likely environment cause: " + environment_cause.strip())
+    return "\n".join(lines)
+
+
 def _clean_text(text: object, limit: int) -> str:
     cleaned = " ".join(str(text).split()).replace("`", "'")
     if len(cleaned) > limit:
@@ -396,6 +515,7 @@ def render_no_progress_message(
     item_lines: Sequence[str],
     route: str | None = None,
     evidence: str | None = None,
+    evidence_only: str | None = None,
     citation_diagnosis: str | None = None,
     approach_alternative: tuple[int, str] | None = None,
     pr_size: str | None = None,
@@ -414,6 +534,8 @@ def render_no_progress_message(
         "was invoked.",
         "Unchanged blocking items:\n" + "\n".join(item_lines),
     ]
+    if evidence_only and evidence_only.strip():
+        sections.append(evidence_only.strip())
     if pr_size:
         sections.append(
             "Total PR size (a scope-growth signal; compare it with the issue's suggested "

@@ -3879,3 +3879,182 @@ def test_a_tampered_reference_does_not_decode():
     unsigned = reference.to_payload()
     unsigned["signed_requirement_ids"] = []
     assert SignedEvidenceReference.from_payload(unsigned) is None
+
+
+# --- #2215: actionable inadmissible-execution diagnostics -------------------
+
+_HEAD_2215 = "e3511bc949d4c1aa1f2550273a19bcc680402f62"
+
+
+def _observation_2215(ref: str, receipt: str, **overrides) -> SimpleNamespace:
+    observation = _derived_observation(execution_ref=ref, receipt_id=receipt)
+    for name, value in overrides.items():
+        setattr(observation, name, value)
+    return observation
+
+
+def _derive_2215(refs, catalog, *, journal=None, claim_overrides=None, invocation_id="turn-current"):
+    matrix = parse_risk_test_matrix(_matrix())
+    fields = dict(
+        row_id="row-ordinary",
+        execution_refs=tuple(refs),
+        test_identifiers=("test_ordinary",),
+        test_locations=("tests/test_protocol.py::test_ordinary",),
+        workflow_path_claim="The workflow path ran.",
+        outcome_assertions=("The selected test passed.",),
+        forbidden_effect_assertions=("No stale head was merged.",),
+    )
+    fields.update(claim_overrides or {})
+    result = derive_risk_test_matrix_evidence(
+        matrix=matrix,
+        claims=SemanticRiskCoverageClaims((SemanticRiskCoverageClaim(**fields),)),
+        observations=tuple(journal if journal is not None else catalog),
+        execution_catalog=tuple(catalog),
+        invocation_id=invocation_id,
+        current_head=_HEAD_2215,
+        current_tree_digest="tree-current",
+        authenticated_checkout_head=_HEAD_2215,
+        authenticated_tree_clean=True,
+        expected_identity=risk_test_matrix_identity(matrix),
+    )
+    [row] = result.evidence.rows
+    return result, row
+
+
+def _inadmissible_messages(result) -> list[str]:
+    return [item.message for item in result.diagnostics if item.code == "inadmissible-execution"]
+
+
+@pytest.mark.parametrize(
+    ("overrides", "reason"),
+    [
+        ({"environment_state": "different"}, "environment is not equivalent"),
+        ({"suite_start": "not-started"}, "launch-integrity defect: the test suite never started"),
+        ({"wrapper_bootstrap": "failed"}, "launch-integrity defect: the run-tests wrapper bootstrap failed"),
+    ],
+)
+def test_single_inadmissible_selector_names_reason_and_admissible_receipts_2215(overrides, reason) -> None:
+    bad = _observation_2215("turn:observation-3", "receipt-bad", **overrides)
+    good_one = _observation_2215("turn:observation-1", "receipt-1")
+    good_two = _observation_2215(
+        "turn:observation-5", "receipt-5", command=("node", "--test", "tests/x.test.js"),
+    )
+    result, row = _derive_2215(
+        ("turn:observation-1", "turn:observation-3", "turn:observation-5"),
+        (good_one, bad, good_two),
+    )
+
+    # Admissibility is unchanged: no verification, no citation for the subset.
+    assert row.status == "stale/unverified"
+    assert row.evidence_citations == ()
+    assert [item.code for item in result.diagnostics] == ["inadmissible-execution"]
+    [message] = _inadmissible_messages(result)
+    assert message.startswith(
+        "Execution selector `turn:observation-3` is not an admissible passing receipt (stale/unverified)."
+    )
+    assert reason in message
+    assert "Only selector(s) `turn:observation-3` failed this row" in message
+    assert "`turn:observation-1` (receipt receipt-1)" in message
+    assert "`turn:observation-5` (receipt receipt-5)" in message
+    assert "would verify the row" in message
+
+
+def test_failed_receipt_reason_names_the_outcome_2215() -> None:
+    bad = _observation_2215("turn:observation-3", "receipt-bad", outcome="failed", provenance="agent-reported")
+    good = _observation_2215("turn:observation-1", "receipt-1")
+    result, row = _derive_2215(("turn:observation-1", "turn:observation-3"), (good, bad))
+    assert row.status == "stale/unverified"
+    [message] = _inadmissible_messages(result)
+    assert "Reason: failed receipt (outcome=failed)." in message
+    # Not parent-observed, so the journal predicate does not hold it: dropping verifies.
+    assert "would verify the row" in message
+
+
+def test_same_command_unselected_rerun_is_listed_as_the_replacement_2215() -> None:
+    bad = _observation_2215("turn:observation-3", "receipt-bad", environment_state="different")
+    rerun = _observation_2215("turn:observation-4", "receipt-4")
+    cross_turn = _observation_2215("turn:observation-6", "receipt-6", turn_id="turn-old")
+    wrong_head = _observation_2215("turn:observation-7", "receipt-7")
+    wrong_head.attribution = {**wrong_head.attribution, "head": "f" * 40}
+    receiptless = _observation_2215("turn:observation-8", "")
+    other_command = _observation_2215(
+        "turn:observation-9", "receipt-9", command=("python3", "-m", "pytest", "tests/test_other.py"),
+    )
+    result, row = _derive_2215(
+        ("turn:observation-3",),
+        (bad, rerun, cross_turn, wrong_head, receiptless, other_command),
+    )
+
+    assert row.status == "stale/unverified"
+    assert row.evidence_citations == ()
+    assert [item.code for item in result.diagnostics] == ["inadmissible-execution"]
+    [message] = _inadmissible_messages(result)
+    assert (
+        "replacing them with the admissible same-command rerun(s) `turn:observation-4` "
+        "(receipt receipt-4) would verify the row"
+    ) in message
+    for excluded in ("observation-6", "observation-7", "observation-8", "observation-9"):
+        assert excluded not in message
+
+
+def test_unsuperseded_selected_failure_never_promises_verification_2215() -> None:
+    failed = _observation_2215("turn:observation-3", "receipt-bad", outcome="failed")
+    good = _observation_2215("turn:observation-1", "receipt-1")
+    result, row = _derive_2215(("turn:observation-1", "turn:observation-3"), (good, failed))
+
+    assert row.status == "stale/unverified"
+    assert row.evidence_citations == ()
+    # No new unsuperseded-journal-failure diagnostic: only the existing code.
+    assert [item.code for item in result.diagnostics] == ["inadmissible-execution"]
+    [message] = _inadmissible_messages(result)
+    assert "would verify" not in message
+    assert "Admissible alternatives: selected `turn:observation-1` (receipt receipt-1)" in message
+    assert "unsuperseded failed, timed-out or incomplete run remains" in message
+    # Dropping the failed selector alone yields an incomplete row, as promised.
+    _dropped, dropped_row = _derive_2215(("turn:observation-1",), (good, failed))
+    assert dropped_row.status == "incomplete"
+
+
+@pytest.mark.parametrize("variant", ["unknown-ref", "incomplete-semantic-claim"])
+def test_other_claim_defects_suppress_the_promise_2215(variant) -> None:
+    bad = _observation_2215("turn:observation-3", "receipt-bad", environment_state="different")
+    good = _observation_2215("turn:observation-1", "receipt-1")
+    refs = ["turn:observation-1", "turn:observation-3"]
+    overrides = {}
+    if variant == "unknown-ref":
+        refs.append("turn:observation-missing")
+    else:
+        overrides["outcome_assertions"] = ()
+    result, row = _derive_2215(refs, (good, bad), claim_overrides=overrides)
+
+    assert row.status == "stale/unverified"
+    assert row.evidence_citations == ()
+    codes = sorted(item.code for item in result.diagnostics)
+    expected = sorted(["inadmissible-execution", "unknown-execution-ref" if variant == "unknown-ref" else variant])
+    assert codes == expected
+    [message] = _inadmissible_messages(result)
+    assert "would verify" not in message
+    assert "Admissible alternatives:" in message
+    assert "another defect" in message
+
+
+def test_only_the_last_inadmissible_diagnostic_of_a_row_carries_the_hint_2215() -> None:
+    first = _observation_2215("turn:observation-2", "receipt-2", environment_state="different")
+    second = _observation_2215("turn:observation-3", "receipt-3", suite_start="not-started")
+    good = _observation_2215("turn:observation-1", "receipt-1")
+    result, row = _derive_2215(
+        ("turn:observation-1", "turn:observation-2", "turn:observation-3"), (good, first, second),
+    )
+    assert row.status == "stale/unverified"
+    first_message, last_message = _inadmissible_messages(result)
+    assert "would verify" not in first_message
+    assert "Only selector(s) `turn:observation-2`, `turn:observation-3` failed this row" in last_message
+    assert all(item.row_id == "row-ordinary" for item in result.diagnostics)
+
+
+def test_no_admissible_alternative_appends_only_the_reason_2215() -> None:
+    bad = _observation_2215("turn:observation-3", "receipt-bad", environment_state="different")
+    result, row = _derive_2215(("turn:observation-3",), (bad,))
+    [message] = _inadmissible_messages(result)
+    assert message.endswith("(environment=different).")
+    assert "alternatives" not in message and "would verify" not in message
