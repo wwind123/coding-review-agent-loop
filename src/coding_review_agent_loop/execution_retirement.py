@@ -188,6 +188,46 @@ def _records(comments, parent, repo):
     return result
 
 
+def _retired_direct_handoff_positions(comments, issue_number, repo):
+    """Hash-less handoff positions retired by a matching direct-mode record (#2213).
+
+    A direct-mode rerun (#2212) retires a closed-unmerged canonical handoff
+    with an invocation-actor retirement record.  A retirement counts only when
+    it matches the handoff lineage of the comments before it, under the same
+    predicate direct mode uses.  Returns the ``(comment_index, match.start())``
+    positions, keyed exactly as :func:`_records` keys them, of every hash-less
+    issue-to-PR handoff for the retired PR posted before the retirement, plus
+    the retired PR numbers.  Hash-bearing records are never included: plan-hash
+    ownership stays authoritative for them.
+    """
+    from .issue_pr_handoff import (
+        AGENT_ISSUE_PR_HANDOFF_RE, decode_issue_pr_handoff_record,
+        find_issue_pr_handoff_retirements, resolve_issue_pr_handoff_lineage,
+        retirement_matches_lineage,
+    )
+    positions, retired_prs = set(), set()
+    for retirement_index, record in find_issue_pr_handoff_retirements(
+        comments, issue_number=issue_number, repo=repo,
+    ):
+        lineage = resolve_issue_pr_handoff_lineage(
+            comments[:retirement_index], issue_number=issue_number, repo=repo,
+        )
+        if lineage is None or not retirement_matches_lineage(lineage, retirement_index, record):
+            continue
+        matched = False
+        for index, comment in enumerate(comments[:retirement_index]):
+            for match in AGENT_ISSUE_PR_HANDOFF_RE.finditer(record_body(comment) or ""):
+                handoff = decode_issue_pr_handoff_record(match["payload"])
+                if (handoff.issue_number == issue_number
+                        and handoff.pr_number == record.pr_number
+                        and handoff.plan_hash is None):
+                    positions.add((index, match.start()))
+                    matched = True
+        if matched:
+            retired_prs.add(record.pr_number)
+    return frozenset(positions), frozenset(retired_prs)
+
+
 def assess_execution_history(runner, *, config, issue_number, comments, plan_hash, newly_retired, approved_split_keys):
     """Partition attributed current work before checking historical completion.
 
@@ -218,6 +258,11 @@ def assess_execution_history(runner, *, config, issue_number, comments, plan_has
         issue_context=IssueContext(issue_number, config.repo, None, None, None, tuple(comments)),
     )
     records = _records(comments, issue_number, config.repo)
+    # Authenticated direct-mode retirements explain their hash-less handoffs
+    # whatever the boundary; the live inventory still requires terminality.
+    retired_direct, retired_direct_prs = _retired_direct_handoff_positions(
+        comments, issue_number, config.repo,
+    )
     boundary = max((i for i, dec in decisions if dec.retires_plan_hashes), default=(-1, -1))
     if newly_retired:
         boundary = (len(comments), 0)
@@ -270,7 +315,7 @@ def assess_execution_history(runner, *, config, issue_number, comments, plan_has
     for index, raw, record_hash, children, prs in records:
         old = record_hash in newly_retired or any(
             index < i and record_hash in dec.retires_plan_hashes for i, dec in decisions
-        ) or (record_hash is None and index < boundary)
+        ) or (record_hash is None and (index < boundary or index in retired_direct))
         if old:
             historical.append((index, raw))
             old_children.update(children)
@@ -431,7 +476,12 @@ def assess_execution_history(runner, *, config, issue_number, comments, plan_has
         for number, item in target.items():
             if number in current:
                 continue
-            if item["state"] == "OPEN":
+            if item["state"] == "OPEN" and label == "PR" and number in retired_direct_prs:
+                blockers.append(
+                    f"PR #{number} is OPEN again after its direct-mode handoff was retired "
+                    f"(closed unmerged); close it again, or review it with `agent-loop pr {number}`"
+                )
+            elif item["state"] == "OPEN":
                 blockers.append(f"{label} #{number} is OPEN")
             else:
                 old.add(number)

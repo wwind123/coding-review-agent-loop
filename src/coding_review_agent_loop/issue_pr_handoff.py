@@ -923,6 +923,29 @@ def find_issue_pr_handoff_retirements(
     return tuple(found)
 
 
+def retirement_matches_lineage(
+    lineage: IssuePrHandoffLineage,
+    comment_index: int,
+    record: IssuePrHandoffRetirement,
+) -> bool:
+    """Whether ``record`` (at ``comment_index``) retires exactly ``lineage``'s handoff.
+
+    The retirement must be posted after the lineage's latest record and name
+    its issue, PR number, URL and closing-contract hash.  Direct-mode reruns
+    and plan-first execution retirement share this predicate (#2213), so the
+    two can never disagree about which handoff a record retires.
+    """
+    base = lineage.closing_base
+    latest = lineage.latest
+    return (
+        comment_index > lineage.latest_comment_index
+        and record.issue_number == base.issue_number
+        and record.pr_number == latest.pr_number
+        and record.pr_url.casefold() == latest.pr_url.casefold()
+        and record.contract_hash == base.contract_hash
+    )
+
+
 def _matching_retirement(
     authenticated: AuthenticatedCanonicalPr,
     retirements: Sequence[tuple[int, IssuePrHandoffRetirement]],
@@ -931,15 +954,8 @@ def _matching_retirement(
     lineage = authenticated.lineage
     if lineage is None:
         return None
-    base = lineage.closing_base
     for comment_index, record in retirements:
-        if (
-            comment_index > lineage.latest_comment_index
-            and record.issue_number == base.issue_number
-            and record.pr_number == authenticated.pr_number
-            and record.pr_url.casefold() == authenticated.pr_url.casefold()
-            and record.contract_hash == base.contract_hash
-        ):
+        if retirement_matches_lineage(lineage, comment_index, record):
             return record
     return None
 

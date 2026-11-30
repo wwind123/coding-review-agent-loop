@@ -527,8 +527,12 @@ Current-plan records positively attribute children and PRs first, including the
 current managed branch. Earlier hash-bearing records follow per-record retirement
 ordering, preserving A/B/A recurrence. Hash-less records before a retirement
 boundary and unclaimed parent-linked inventory may become history only after
-terminal verification and complete inventory correlation. Reopened, ambiguous or
-unattributed open work refuses. The view excludes individual historical record
+terminal verification and complete inventory correlation. A hash-less handoff
+retired by an authenticated direct-mode retirement record that matches its
+lineage (#2212) is history whatever the boundary; the live inventory still
+requires its PR to be terminal, a reopened retired PR refuses with a
+retired-and-reopened diagnostic, and the retirement record itself stays visible
+in the view (#2213). Reopened, ambiguous or unattributed open work refuses. The view excludes individual historical record
 spans and child identities from execution selection, preserves other comment
 content and all durable records, and is carried through refetch, decomposition,
 split discovery, canonical handoff and implementation recovery.
