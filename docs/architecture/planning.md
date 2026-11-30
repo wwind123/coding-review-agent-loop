@@ -343,7 +343,10 @@ can instead name unselected same-turn, same-head reruns of the same command
 whose substitution would verify the row. That promise also requires that the
 claim has no other defect and that the journal holds no unsuperseded failure
 (the same predicate the row would then face). Otherwise the sentence only
-lists admissible alternatives and names the blocking condition. Status,
+lists admissible alternatives and names the blocking condition. The sentence is
+budgeted against the re-ask text cap: it first omits optional reruns, then
+lists fewer items with an `and N more` count, and only then falls back to a
+count-only sentence, so production-length selectors never drop the hint. Status,
 citations, capture classification and diagnostic codes are unchanged.
 
 The PR no-progress stop surfaces these messages through an evidence-only section

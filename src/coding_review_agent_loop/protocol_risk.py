@@ -1831,6 +1831,7 @@ def derive_risk_test_matrix_evidence(
                     ),
                     claim_defect=claim_defect,
                     journal_failure=bool(unsuperseded_failures),
+                    budget=EVIDENCE_REASK_MAX_CHARS - len(diagnostics[last_inadmissible_index].message) - 1,
                 )
                 previous = diagnostics[last_inadmissible_index]
                 if sentence and len(previous.message) + 1 + len(sentence) <= EVIDENCE_REASK_MAX_CHARS:
@@ -2457,15 +2458,27 @@ def _same_command_alternatives(
     return alternatives
 
 
-def _render_selections(selections: Sequence[tuple[str, str]]) -> str:
+def _render_selections(selections: Sequence[tuple[str, str]], limit: int = _REMEDIATION_MAX_SELECTORS) -> str:
     shown = [
         f"`{_safe_label(ref, _REMEDIATION_LABEL_BYTES)}` (receipt "
         f"{_safe_label(receipt, _REMEDIATION_LABEL_BYTES)})"
-        for ref, receipt in selections[:_REMEDIATION_MAX_SELECTORS]
+        for ref, receipt in selections[:limit]
     ]
-    if len(selections) > _REMEDIATION_MAX_SELECTORS:
-        shown.append(f"and {len(selections) - _REMEDIATION_MAX_SELECTORS} more")
+    if len(selections) > limit:
+        shown.append(f"and {len(selections) - limit} more")
     return ", ".join(shown)
+
+
+def _render_refs(refs: Sequence[str], limit: int) -> str:
+    text = ", ".join(f"`{_safe_label(ref, _REMEDIATION_LABEL_BYTES)}`" for ref in refs[:limit])
+    if len(refs) > limit:
+        text += f" and {len(refs) - limit} more"
+    return text
+
+
+# Progressively smaller renderings tried against the diagnostic's text budget:
+# (items shown per list, whether optional same-command reruns are listed).
+_REMEDIATION_RENDERINGS = ((5, True), (5, False), (3, False), (1, False))
 
 
 def _inadmissible_remediation_sentence(
@@ -2476,6 +2489,7 @@ def _inadmissible_remediation_sentence(
     all_selected_accounted: bool,
     claim_defect: bool,
     journal_failure: bool,
+    budget: int | None = None,
 ) -> str:
     """The bounded remediation hint for a row's inadmissible selectors (#2215).
 
@@ -2484,51 +2498,76 @@ def _inadmissible_remediation_sentence(
     claim has no other defect, and the journal holds no unsuperseded failure:
     the same conjunctive predicate the row would then face.  Otherwise it only
     lists admissible alternatives.  Read-only; it never changes any status.
+
+    The sentence must fit ``budget`` characters.  Larger renderings degrade
+    first by omitting optional reruns, then by listing fewer items (with an
+    ``and N more`` count), so the coder keeps an actionable hint with at least
+    one receipt ID instead of losing it wholesale.  Only when even the most
+    compact list does not fit does a count-only sentence (or nothing) remain.
     """
     if not admissible_selections and not alternatives:
         return ""
-    failing = ", ".join(
-        f"`{_safe_label(ref, _REMEDIATION_LABEL_BYTES)}`"
-        for ref in receipt_only_refs[:_REMEDIATION_MAX_SELECTORS]
-    )
-    if len(receipt_only_refs) > _REMEDIATION_MAX_SELECTORS:
-        failing += f" and {len(receipt_only_refs) - _REMEDIATION_MAX_SELECTORS} more"
+    if budget is None:
+        budget = EVIDENCE_REASK_MAX_CHARS
     promise = bool(receipt_only_refs) and all_selected_accounted and not claim_defect and not journal_failure
-    if promise and admissible_selections:
-        sentence = (
-            f"Only selector(s) {failing} failed this row; dropping them and keeping the "
-            f"admissible selection(s) {_render_selections(admissible_selections)} would verify the row."
-        )
-        if alternatives:
-            sentence += (
-                " Admissible same-command rerun(s) also exist: "
-                f"{_render_selections(alternatives)}."
-            )
-        return sentence
-    if promise and alternatives:
-        return (
-            f"Only selector(s) {failing} failed this row; replacing them with the admissible "
-            f"same-command rerun(s) {_render_selections(alternatives)} would verify the row."
-        )
-    parts = []
-    if admissible_selections:
-        parts.append(f"selected {_render_selections(admissible_selections)}")
-    if alternatives:
-        parts.append(f"same-command rerun(s) {_render_selections(alternatives)}")
-    sentence = (
-        "Admissible alternatives: " + "; ".join(parts)
-        + ". Citing them alone would not verify the row"
-    )
     if journal_failure:
-        sentence += (
+        blocker = (
             ": an unsuperseded failed, timed-out or incomplete run remains in the test "
             "journal until a passing rerun supersedes it"
         )
     elif claim_defect:
-        sentence += ": the claim has another defect listed in these diagnostics"
+        blocker = ": the claim has another defect listed in these diagnostics"
     elif not all_selected_accounted or not receipt_only_refs:
-        sentence += ": a selected execution also failed another check listed in these diagnostics"
-    return sentence + "."
+        blocker = ": a selected execution also failed another check listed in these diagnostics"
+    else:
+        blocker = ""
+
+    def compose(limit: int, with_reruns: bool) -> str:
+        failing = _render_refs(receipt_only_refs, limit)
+        if promise and admissible_selections:
+            sentence = (
+                f"Only selector(s) {failing} failed this row; dropping them and keeping the "
+                f"admissible selection(s) {_render_selections(admissible_selections, limit)} "
+                "would verify the row."
+            )
+            if alternatives and with_reruns:
+                sentence += (
+                    " Admissible same-command rerun(s) also exist: "
+                    f"{_render_selections(alternatives, limit)}."
+                )
+            return sentence
+        if promise:
+            return (
+                f"Only selector(s) {failing} failed this row; replacing them with the admissible "
+                f"same-command rerun(s) {_render_selections(alternatives, limit)} would verify the row."
+            )
+        parts = []
+        if admissible_selections:
+            parts.append(f"selected {_render_selections(admissible_selections, limit)}")
+        if alternatives and (with_reruns or not admissible_selections):
+            parts.append(f"same-command rerun(s) {_render_selections(alternatives, limit)}")
+        return (
+            "Admissible alternatives: " + "; ".join(parts)
+            + ". Citing them alone would not verify the row" + blocker + "."
+        )
+
+    for limit, with_reruns in _REMEDIATION_RENDERINGS:
+        sentence = compose(limit, with_reruns)
+        if len(sentence) <= budget:
+            return sentence
+    if promise:
+        count = len(admissible_selections) or len(alternatives)
+        action = "dropping them" if admissible_selections else "replacing them with a same-command rerun"
+        sentence = (
+            f"Only {len(receipt_only_refs)} selector(s) failed this row; {action} would verify "
+            f"the row ({count} admissible receipt(s) available)."
+        )
+    else:
+        sentence = (
+            f"{len(admissible_selections) + len(alternatives)} admissible receipt(s) exist, but "
+            "citing them alone would not verify the row."
+        )
+    return sentence if len(sentence) <= budget else ""
 
 
 _LAUNCH_FAILURE_PHRASES: tuple[tuple[str, dict[str, str]], ...] = (

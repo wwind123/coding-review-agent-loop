@@ -4058,3 +4058,70 @@ def test_no_admissible_alternative_appends_only_the_reason_2215() -> None:
     [message] = _inadmissible_messages(result)
     assert message.endswith("(environment=different).")
     assert "alternatives" not in message and "would verify" not in message
+
+
+_NAMESPACE_2215 = "0a424508db354759a6a9cbba7e7ba6cee2eaf7fb8ffc441bb63e688851430fc4"
+
+
+def _production_ref(n):
+    return f"{_NAMESPACE_2215}:observation-{n}"
+
+
+def _production_receipt(n):
+    return hashlib.sha256(f"receipt-{n}".encode()).hexdigest()[:32]
+
+
+def test_production_length_remediation_survives_the_text_budget_2215() -> None:
+    """[item-1]: six selected refs plus five same-command reruns used to drop the whole hint."""
+    from coding_review_agent_loop.protocol_risk import EVIDENCE_REASK_MAX_CHARS
+
+    bad = _observation_2215(_production_ref(1), _production_receipt(1), environment_state="different")
+    selected = [
+        _observation_2215(
+            _production_ref(n), _production_receipt(n),
+            command=("python3", "-m", "pytest", f"tests/test_suite_{n}.py", "-q"),
+        )
+        for n in range(2, 7)
+    ]
+    reruns = [_observation_2215(_production_ref(n), _production_receipt(n)) for n in range(7, 12)]
+    refs = [_production_ref(n) for n in range(1, 7)]
+    result, row = _derive_2215(refs, [bad, *selected, *reruns])
+
+    assert row.status == "stale/unverified"
+    assert row.evidence_citations == ()
+    assert [item.code for item in result.diagnostics] == ["inadmissible-execution"]
+    [message] = _inadmissible_messages(result)
+    assert len(message) <= EVIDENCE_REASK_MAX_CHARS
+    assert f"Only selector(s) `{_production_ref(1)}` failed this row" in message
+    assert "would verify the row" in message
+    assert _production_receipt(2) in message
+    # Optional reruns are omitted before any admissible selection is.
+    assert _production_receipt(7) not in message
+
+
+@pytest.mark.parametrize(
+    ("budget", "expected_shown", "expect_reruns"),
+    [(10_000, 5, True), (1_200, 5, False), (800, 3, False), (400, 1, False), (150, 0, False), (20, None, False)],
+    ids=["full", "drop-reruns", "three-items", "one-item", "count-only", "nothing-fits"],
+)
+def test_remediation_sentence_degrades_stage_by_stage_within_its_budget_2215(budget, expected_shown, expect_reruns):
+    """Generalization of [item-1]: every rendering stage fits the budget, largest first."""
+    from coding_review_agent_loop.protocol_risk import _inadmissible_remediation_sentence
+
+    admissible = [(_production_ref(n), _production_receipt(n)) for n in range(2, 8)]
+    reruns = [(_production_ref(n), _production_receipt(n)) for n in range(8, 13)]
+    sentence = _inadmissible_remediation_sentence(
+        receipt_only_refs=[_production_ref(1)], admissible_selections=admissible,
+        alternatives=reruns, all_selected_accounted=True, claim_defect=False,
+        journal_failure=False, budget=budget,
+    )
+    assert len(sentence) <= budget
+    if expected_shown is None:
+        assert sentence == ""
+        return
+    assert "would verify the row" in sentence
+    shown = [receipt for _ref, receipt in admissible if receipt in sentence]
+    assert len(shown) == expected_shown
+    assert any(receipt in sentence for _ref, receipt in reruns) is expect_reruns
+    if expected_shown == 0:
+        assert "6 admissible receipt(s) available" in sentence
