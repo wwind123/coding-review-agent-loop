@@ -734,6 +734,22 @@
     },
     {
       "module": "execution_retirement",
+      "function": "_retired_direct_handoff_positions",
+      "call": "find_issue_pr_handoff_retirements(comments, issue_number=issue_number, repo=repo)",
+      "family": "handoff",
+      "provenance": "execution_retirement._retired_direct_handoff_positions: issue_pr_handoff requires github.AuthenticatedCommentView from complete REST history bound to invocation actor and issue surface, independently of the shared family projection. assess_execution_history passes the same admitted issue comments it authenticates with authenticate_canonical_issue_pr; retirement records are read through invocation-only record_body and matched against the prefix handoff lineage (#2213). Pure body/record codecs are offline only; live callers must preserve the named acquisition boundary.",
+      "occurrence": 1
+    },
+    {
+      "module": "execution_retirement",
+      "function": "_retired_direct_handoff_positions",
+      "call": "resolve_issue_pr_handoff_lineage(comments[:retirement_index], issue_number=issue_number, repo=repo)",
+      "family": "handoff",
+      "provenance": "execution_retirement._retired_direct_handoff_positions: issue_pr_handoff requires github.AuthenticatedCommentView from complete REST history bound to invocation actor and issue surface, independently of the shared family projection. assess_execution_history passes the same admitted issue comments it authenticates with authenticate_canonical_issue_pr; retirement records are read through invocation-only record_body and matched against the prefix handoff lineage (#2213). Pure body/record codecs are offline only; live callers must preserve the named acquisition boundary.",
+      "occurrence": 1
+    },
+    {
+      "module": "execution_retirement",
       "function": "assess_execution_history",
       "call": "d.recover_execution_recommendation(comments, expected_digest=active[-1].recommendation_digest)",
       "family": "decomposition",
@@ -2609,6 +2625,12 @@
       "function": "_records",
       "classification": "reader",
       "admission": "execution_retirement._authenticate_child_pr_history uses github.read_authenticated_protocol_comments for each child PR; assess_execution_history receives those independent invocation-bound views before retirement."
+    },
+    {
+      "module": "execution_retirement",
+      "function": "_retired_direct_handoff_positions",
+      "classification": "reader",
+      "admission": "execution_retirement._retired_direct_handoff_positions reads only the admitted issue comments assess_execution_history authenticates; handoff-retirement records (#2212) are read through invocation-only record_body and matched to the prefix handoff lineage (#2213)."
     },
     {
       "module": "execution_retirement",
