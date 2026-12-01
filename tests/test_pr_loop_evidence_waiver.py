@@ -93,7 +93,8 @@ def test_a_trusted_waiver_clears_only_the_evidence_blocker_and_the_pr_finishes(t
     prose = ""
     plan = _plan_context("row-a", "row-b")
     runner = FakeRunner(
-        claude_outputs=[_coder(1, 2)],
+        # item-1 of round 1: the coder classifies only the unwaived code finding.
+        claude_outputs=[_coder(2)],
         codex_outputs=[
             _review([_tagged(), CODE_FINDING]),
             _review(resolved=["item-2"], carried=["item-1"]),
@@ -119,6 +120,11 @@ def test_a_trusted_waiver_clears_only_the_evidence_blocker_and_the_pr_finishes(t
         assert f"`row-a`: {evidence_waiver.WAIVED_DISPLAY_STATUS} by `maintainer` at `{START_HEAD}`" in body
         assert "The route, Node and Playwright tests exist" in body
         assert ": verified" not in body
+    # The coder's published matrix shows the waived row as waived, never verified.
+    coder_comment = next(body for body in _bodies(runner) if "Risk-based mode and transition test matrix evidence" in body)
+    assert "**row-a** — `accepted by operator (waived); canonical status " in coder_comment
+    assert "**row-b** — `accepted by operator" not in coder_comment
+    assert "**row-a** — `verified`" not in coder_comment
     # The ledger item was never mutated or tombstoned by the waiver.
     item = next(i for r in _records(runner, config) for i in r.metadata.prior_items if i.item_id == "item-1")
     assert item.status == "blocking" and item.evidence_row_ids == ("row-a",)
@@ -292,3 +298,119 @@ def test_a_partial_waiver_keeps_a_frozen_pr_frozen_and_lists_the_waived_row(tmp_
     assert f"frozen at head {frozen_head}" in message
     assert "`row-a`: accepted by operator (waived) by `maintainer`" in message
     assert not [r for r in conversion_records(runner) if r.metadata.phase == "evidence-release"]
+
+
+# --- round-1 review fixes --------------------------------------------------------
+
+
+def test_coder_dispatch_excludes_the_waived_finding_from_the_required_partition(tmp_path):
+    """Waived evidence-only findings are neither rendered as coder work nor required."""
+    from coding_review_agent_loop.protocol import validate_structured_coder_followup
+    from coding_review_agent_loop.unresolved_items import (
+        _validate_structured_coder_followup_items,
+        excluded_coder_followup_item_ids,
+        format_coder_followup_context,
+        select_coder_followup_items,
+    )
+    from coding_review_agent_loop.protocol import UnresolvedReviewItem
+
+    waived = UnresolvedReviewItem(item_id="item-1", reviewer="Codex", source_round=1, text="evidence for row-a",
+                                  status="blocking", evidence_row_ids=("row-a",))
+    code = UnresolvedReviewItem(item_id="item-2", reviewer="Codex", source_round=1, text=CODE_FINDING,
+                                status="blocking")
+    evidence_waiver.activate(evidence_waiver.WaiverProjection(head=START_HEAD, waived_row_ids=frozenset({"row-a"})))
+    try:
+        assert [i.item_id for i in select_coder_followup_items([waived, code])] == ["item-2"]
+        assert excluded_coder_followup_item_ids([waived, code]) == ("item-1",)
+        assert "[item-1]" not in format_coder_followup_context([waived, code])
+        parsed = validate_structured_coder_followup(_coder(2))
+        accepted = _validate_structured_coder_followup_items(parsed, unresolved_items=[waived, code])
+        assert accepted.addressed_items == ("item-2",)
+    finally:
+        evidence_waiver.activate(evidence_waiver.EMPTY_PROJECTION)
+    # Without the waiver the evidence finding is ordinary coder work again.
+    assert [i.item_id for i in select_coder_followup_items([waived, code])] == ["item-1", "item-2"]
+
+
+def _stalled_code_with_waived_evidence(reviews):
+    from agent_loop_helpers import structured_coder_followup
+
+    return FakeRunner(
+        claude_outputs=[structured_coder_followup(remaining_items=["item-2"], addressed_items=[])
+                        for _ in range(reviews)],
+        codex_outputs=[_review([_tagged(), CODE_FINDING])]
+        + [_review(carried=["item-1", "item-2"]) for _ in range(reviews - 1)],
+        advance_pr_head_on_coder_followup=False,
+    )
+
+
+def test_no_progress_still_stops_on_a_stalled_code_finding_beside_a_waived_one(tmp_path):
+    """Durable and live blocking sets share the waiver view, at dispatch and on resume."""
+    plan = _plan_context("row-a", "row-b")
+    runner = _stalled_code_with_waived_evidence(3)
+    _post_waiver(runner, ack=["row-a"])
+    with pytest.raises(HumanDecisionRequiredError) as stopped:
+        run_pr_loop(runner, pr_number=77, config=_config(tmp_path, pr_evidence_stall_rounds=0),
+                    approved_plan_context=plan)
+    message = str(stopped.value)
+    assert "no progress across 3 consecutive completed round(s)" in message
+    assert "[item-2]" in message and "[item-1]" not in message.split("Unchanged blocking items:", 1)[1].split("\n\n", 1)[0]
+    # Resume after K completed rounds stops at round start, before any review.
+    resumed = _stalled_code_with_waived_evidence(3)
+    _post_waiver(resumed, ack=["row-a"])
+    with pytest.raises(Exception, match="scripted agent output exhausted"):
+        run_pr_loop(resumed, pr_number=77, approved_plan_context=plan,
+                    config=_config(tmp_path / "r", pr_evidence_stall_rounds=0, no_progress_rounds=4))
+    reviews_before = len(_prompts(resumed, "codex"))
+    with pytest.raises(HumanDecisionRequiredError, match="no progress across"):
+        run_pr_loop(resumed, pr_number=77, approved_plan_context=plan,
+                    config=_config(tmp_path / "r", pr_evidence_stall_rounds=0))
+    assert len(_prompts(resumed, "codex")) == reviews_before
+
+
+def _advisory_resume(tmp_path, monkeypatch, frozen, rows):
+    from test_pr_loop_evidence_conversion import _config as conversion_config
+    from test_pr_loop_evidence_conversion import _plan_context as conversion_plan
+
+    context = conversion_plan("row-a", "row-b")
+    runner, _ = frozen(tmp_path, monkeypatch, context)
+    if frozen.__name__ == "_two_rows_frozen":
+        runner.pr_payload["comments"].pop()  # no new signed answer
+    head = runner.pr_payload["headRefOid"]
+    if rows:
+        _post_waiver(runner, rows=rows, head=head)
+    config = conversion_config(tmp_path / "advisory", human_reviewer_trusted_actors=TRUSTED,
+                               pr_human_evidence="advisory", auto_merge=True)
+    return runner, config, context, head
+
+
+@pytest.mark.parametrize("waived", [True, False], ids=["waived", "not-waived"])
+def test_an_advisory_resume_does_not_hold_the_merge_on_a_waived_converted_row(tmp_path, monkeypatch, capsys, waived):
+    """Freeze to advisory transition: a waived converted check is not an effective human check."""
+    from test_pr_loop_evidence_conversion import _frozen_after_auto_conversion
+
+    runner, config, context, head = _advisory_resume(
+        tmp_path, monkeypatch, _frozen_after_auto_conversion, ("row-a",) if waived else ())
+    assert run_pr_loop(runner, pr_number=77, config=config, approved_plan_context=context) == 0
+    out = capsys.readouterr().out
+    held = [b for b in _bodies(runner) if b.startswith("## Human checks requested")]
+    if waived:
+        assert not held and "approved but not merged" not in out
+        assert f"`row-a`: accepted by operator (waived) by `maintainer` at `{head}`" in out
+    else:
+        assert held and "approved but not merged" in out
+
+
+def test_an_advisory_hold_carries_the_waiver_in_its_record_and_final_notice(tmp_path, monkeypatch, capsys):
+    """A held (not merged) terminal path still lists row, login, head and reason."""
+    from test_pr_loop_evidence_conversion import _two_rows_frozen
+
+    runner, config, context, head = _advisory_resume(tmp_path, monkeypatch, _two_rows_frozen, ("row-a",))
+    assert run_pr_loop(runner, pr_number=77, config=config, approved_plan_context=context) == 0
+    out = capsys.readouterr().out
+    [held] = [b for b in _bodies(runner) if b.startswith("## Human checks requested")]
+    line = f"`row-a`: accepted by operator (waived) by `maintainer` at `{head}`"
+    assert line in held and line in out
+    assert "approved but not merged" in out and "1 human check(s)" in out
+    assert "row-b" in held
+    assert not any(b.startswith("## Operator evidence waivers at the merged") for b in _bodies(runner))

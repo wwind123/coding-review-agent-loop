@@ -87,6 +87,8 @@ def select_coder_followup_items(
     retained future follow-ups: they are publication-only and never coder
     work on any handoff (#1389).
     """
+    from .evidence_waiver import is_waived_item
+
     return tuple(
         item
         for item in unresolved_items
@@ -96,6 +98,8 @@ def select_coder_followup_items(
         and item.status != "future"
         # A finding fully converted to operator evidence is inert (#1325).
         and not item.is_inert_ledger_record
+        # Evidence an operator waived at this head is not coder work (#2217).
+        and not is_waived_item(item)
     )
 
 
@@ -103,11 +107,14 @@ def excluded_coder_followup_item_ids(
     items: Sequence[UnresolvedReviewItem],
 ) -> tuple[str, ...]:
     """Trusted records owned by evidence, publication or provenance paths."""
+    from .evidence_waiver import is_waived_item
+
     return tuple(
         item.item_id for item in items
         if _is_evidence_obligation(item)
         or item.status == "future"
         or item.is_inert_ledger_record
+        or is_waived_item(item)
     )
 
 

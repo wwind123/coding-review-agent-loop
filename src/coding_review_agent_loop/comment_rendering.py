@@ -885,9 +885,11 @@ def _render_risk_test_matrix_evidence(
     *,
     render_decision: MatrixEvidenceRenderDecision | None = None,
     diagnostics: Sequence[object] = (),
+    head_sha: str | None = None,
 ) -> str | None:
     if evidence is None:
         return None
+    from .evidence_waiver import display_status_at
     safe = _matrix_evidence_display_text
     rows = sorted(evidence.rows, key=lambda row: (row.status == "verified", row.row_id))
     lines = [
@@ -931,7 +933,9 @@ def _render_risk_test_matrix_evidence(
         provenance = (
             " (operator-signed)" if row.evidence_source == "operator-signed" else ""
         )
-        lines.append(f"- **{safe(row.row_id)}** — `{safe(row.status)}`{provenance}")
+        # A row an operator waived at this head displays as waived, never verified (#2217).
+        status = display_status_at(row.row_id, row.status, head=head_sha, matrix_identity=evidence.matrix_identity)
+        lines.append(f"- **{safe(row.row_id)}** — `{safe(status)}`{provenance}")
         lines.append(f"  - Tests: {', '.join(safe(item) for item in row.test_identifiers) or 'none'}")
         lines.append(f"  - Locations: {', '.join(safe(item) for item in row.test_locations) or 'none'}")
         lines.append(f"  - Workflow path: {safe(row.workflow_path_claim)}")
@@ -1747,6 +1751,7 @@ def _render_public_coder_followup_comment(
     bound_level: int = 0,
     head_sha: str | None = None,
     evidence_heads: Sequence[str] = (),
+    evidence_bound_head: str | None = None,
 ) -> str:
     """Render the coder follow-up comment.
 
@@ -1931,6 +1936,7 @@ def _render_public_coder_followup_comment(
         parsed_followup.risk_test_matrix_evidence,
         render_decision=matrix_evidence_render_decision,
         diagnostics=parsed_followup.risk_test_matrix_diagnostics,
+        head_sha=evidence_bound_head,
     )
     if matrix_evidence and bound_level < 3:
         sections.append(matrix_evidence)
@@ -2719,6 +2725,7 @@ def render_public_agent_comment(
     bound_level: int = 0,
     head_sha: str | None = None,
     evidence_heads: Sequence[str] = (),
+    evidence_bound_head: str | None = None,
 ) -> str:
     """Render a parsed agent response and stamp the agent/model signature.
 
@@ -2769,6 +2776,7 @@ def render_public_agent_comment(
             bound_level=bound_level,
             head_sha=head_sha,
             evidence_heads=evidence_heads,
+            evidence_bound_head=evidence_bound_head,
         )
     if kind == "issue_implementation":
         if not isinstance(parsed, StructuredIssueImplementation):

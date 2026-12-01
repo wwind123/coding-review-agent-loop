@@ -9494,6 +9494,7 @@ def run_pr_loop(
                         matrix_evidence_render_decision=matrix_evidence_render_decision,
                         head_unchanged_sha=head_unchanged_sha,
                         coverage_assessment=followup_coverage_assessment,
+                        evidence_bound_head=followup_bound_head,  # waived-row display (#2217)
                     )
                     public_comment = render_public_agent_comment(**coder_render_kwargs)
                 elif head_unchanged_sha is not None:

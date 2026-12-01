@@ -523,6 +523,47 @@ def without_waived(items: Sequence[object], head: object = _ANY_HEAD) -> tuple[o
     return tuple(item for item in items if not is_waived_item(item, projection))
 
 
+def project_observations(observations: Sequence[object], open_items: Sequence[object], head: object) -> tuple:
+    """No-progress observations compared under the same waiver view as the live set.
+
+    Stored history is never rewritten: only observations at the waiver head
+    lose the IDs waived now, so durable and live sets stay comparable (#2217).
+    """
+    projection = active_projection()
+    if head is None or not projection.applies(head):
+        return tuple(observations)
+    waived = waived_item_ids(open_items, projection)
+    return tuple(
+        replace(o, blocking_ids=frozenset(o.blocking_ids) - waived)  # type: ignore[type-var,attr-defined]
+        if getattr(o, "subject", None) == projection.head else o
+        for o in observations
+    )
+
+
+def display_status_at(row_id: str, canonical_status: str, *, head: object, matrix_identity: object) -> str:
+    """The rendered row status for evidence bound to ``head`` and ``matrix_identity``."""
+    projection = active_projection()
+    if (
+        head is not None
+        and projection.applies(head)
+        and matrix_identity == projection.matrix_identity
+        and row_id in projection.waived_row_ids
+    ):
+        return f"{WAIVED_DISPLAY_STATUS}; canonical status {canonical_status}"
+    return canonical_status
+
+
+def is_waived_check(check: object, head: object) -> bool:
+    """Whether an advisory converted-row human check is waived at ``head``."""
+    projection = active_projection()
+    return (
+        head is not None
+        and projection.applies(head)
+        and getattr(check, "kind", None) == "converted"
+        and is_waived_item(getattr(check, "origin_item", None), projection)
+    )
+
+
 def waived_rows_at(head: object) -> frozenset[str]:
     """Rows waived at ``head`` by this round's projection (empty elsewhere)."""
     projection = active_projection()

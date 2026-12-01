@@ -5709,13 +5709,17 @@ Rules:
   verified. A converted-row obligation for it, and an evidence-tagged finding
   whose remaining rows are all waived, stop blocking for every reviewer. Code
   findings, findings that still name an unwaived row, other rows and CI keep
-  blocking, and reviewers still review the code. A PR stopped by the no-progress
+  blocking, and reviewers still review the code. The coder is not asked to
+  classify a waived finding, the coder's published matrix shows the row as
+  waived (with its canonical status), and under `--pr-human-evidence advisory`
+  a waived converted row is not a human check that holds the merge. A PR
+  stopped by the no-progress
   gate, or frozen on a fully waived converted row, resumes at the same head
   (the freeze releases with reason `operator-waived`).
 - **Visibility.** Each round posts an "Operator evidence waivers" record listing
   the applied waivers (row, login, head, reason, source) and any lapsed, rejected
-  or ignored ones; the reconciliation summary, a stop notice and the merged or
-  merge-ready record repeat it. Evidence-only no-progress and evidence-stall
+  or ignored ones; the reconciliation summary, a stop notice, the merged or
+  merge-ready record and an advisory "Human checks requested" hold repeat it. Evidence-only no-progress and evidence-stall
   stops print a pre-filled template with the blocking rows and the
   acknowledgement groups.
 

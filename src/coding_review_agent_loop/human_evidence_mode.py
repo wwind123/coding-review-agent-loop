@@ -605,7 +605,17 @@ class HumanEvidenceRun:
         """The finalization gate trigger, plus a pending advisory list (#2063)."""
         from .pr_loop_support import _evidence_gate_needed
 
-        return _evidence_gate_needed(items) or (self.advisory and bool(self.checks))
+        return _evidence_gate_needed(items) or (self.advisory and bool(self.effective_checks()))
+
+    def effective_checks(self, head_sha: str | None = None) -> tuple[HumanCheck, ...]:
+        """The advisory list minus converted rows an operator waived at this head (#2217).
+
+        ``self.checks`` keeps every entry, so a head change restores the row.
+        """
+        from .evidence_waiver import active_projection, is_waived_check
+
+        head = active_projection().head if head_sha is None else head_sha
+        return tuple(check for check in self.checks if not is_waived_check(check, head))
 
     def releases_freeze(self, items: Sequence[UnresolvedReviewItem]) -> bool:
         """A non-freeze resume releases a freeze unless screenshot items stay frozen."""
@@ -623,9 +633,14 @@ class HumanEvidenceRun:
         marks the ordinary-recovery hold (#2106), which returns before
         readiness: the PR stays a draft and the wording says so.
         """
-        if not self.advisory or not self.checks or not head_sha:
+        checks = self.effective_checks(head_sha)
+        if not self.advisory or not checks or not head_sha:
             return False
-        key = (head_sha, tuple(sorted(check.identity for check in self.checks)))
+        from .evidence_waiver import render_waiver_summary
+
+        # The hold is a terminal path: it carries the operator waivers too (#2217).
+        waivers = render_waiver_summary()
+        key = (head_sha, tuple(sorted(check.identity for check in checks)))
         if key not in self.posted:
             from .github import post_pr_comment
             from .round_metadata import PostedRoundMetadata, _attach_round_metadata
@@ -636,8 +651,8 @@ class HumanEvidenceRun:
                 pr_number=self.pr_number,
                 body=_attach_round_metadata(
                     render_human_checks_comment(
-                        self.checks, pr_number=self.pr_number, head_sha=head_sha, draft=draft
-                    ),
+                        checks, pr_number=self.pr_number, head_sha=head_sha, draft=draft
+                    ) + (f"\n\n{waivers}" if waivers else ""),
                     PostedRoundMetadata(
                         flow=HUMAN_CHECKS_FLOW, role="summary", agent="Orchestrator",
                         round_number=round_number, subject=head_sha, state="approved",
@@ -648,5 +663,7 @@ class HumanEvidenceRun:
             self.posted.add(key)
         if not merging:
             return False
-        print(notice_line(pr_number=self.pr_number, count=len(self.checks), head_sha=head_sha, draft=draft))
+        print(notice_line(pr_number=self.pr_number, count=len(checks), head_sha=head_sha, draft=draft))
+        if waivers:
+            print(waivers)
         return True

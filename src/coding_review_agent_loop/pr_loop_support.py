@@ -142,7 +142,7 @@ from .no_progress import (
     render_no_progress_message,
 )
 from .usage import RunUsageContext
-from .evidence_waiver import OPERATOR_WAIVED_RELEASE_MESSAGE, categories_from_record, hint_for_items, render_waiver_hint, waived_item_ids, waived_rows_at, without_waived
+from .evidence_waiver import OPERATOR_WAIVED_RELEASE_MESSAGE, categories_from_record, hint_for_items, project_observations, render_waiver_hint, waived_item_ids, waived_rows_at, without_waived
 from .workdirs import active_workdir
 from .workdir_guard import (
     read_workdir_head,
@@ -4428,9 +4428,8 @@ def _pr_dispatch_convergence(
         return PrStepBackDecision()
     if check_no_progress:
         decision = no_progress_decision(
-            pr_no_progress_observations(
-                fresh, current=NoProgressObservation(round_number, head_sha, current_ids)
-            ),
+            project_observations(pr_no_progress_observations(
+                fresh, current=NoProgressObservation(round_number, head_sha, current_ids)), open_items, head_sha),
             live_subject=fresh_context.metadata.head_sha,
             live_blocking_ids=current_ids,
             k=k,
@@ -4529,7 +4528,7 @@ def _pr_round_start_no_progress(
     except AgentLoopError:
         return
     decision = no_progress_decision(
-        pr_no_progress_observations(records),
+        project_observations(pr_no_progress_observations(records), open_items, head_sha),
         live_subject=head_sha,
         live_blocking_ids=current_ids,
         k=config.no_progress_rounds,
