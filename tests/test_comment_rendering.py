@@ -3575,3 +3575,53 @@ def test_plan_review_comment_without_notes_has_no_notes_section():
         parsed, reviewer="OpenAI Codex", prior_items=(), dispositions=(),
     )
     assert "Implementation notes" not in rendered
+
+
+def test_operator_evidence_waiver_summary_lists_row_login_head_and_reason_never_verified():
+    """#2217 `visibility` (rendering): applied and non-applied waivers, bounded and sanitized."""
+    from coding_review_agent_loop import evidence_waiver as ew
+
+    head = "6367c48dd193d56ea7b0baad25b19455e529f5ee"
+    older = ew.EvidenceWaiver(77, head, ("row-a",), (), "Older reason.", "first", 1, "url-1", created_at="2026-01-01T00:00:01Z")
+    newer = ew.EvidenceWaiver(77, head, ("row-a", "row-b"), ("row-b",), "Receipts `exist`.", "second", 2, "url-2",
+                              created_at="2026-01-01T00:00:02Z")
+    projection = ew.WaiverProjection(
+        head=head, waived_row_ids=frozenset({"row-a", "row-b"}), waivers=(older, newer),
+        outcomes=(ew.WaiverOutcome("applied", "url-1", "first"), ew.WaiverOutcome("applied", "url-2", "second"),
+                  ew.WaiverOutcome("lapsed", "url-3", "third", diagnostic="the waiver names head abc")),
+    )
+    summary = ew.render_waiver_summary(projection)
+    assert summary.startswith(f"Operator evidence waivers (head `{head}`):")
+    # The newest waiver naming a row supplies its login and reason.
+    assert f"- `row-a`: accepted by operator (waived) by `second` at `{head}`; reason: Receipts 'exist'." in summary
+    assert "- `row-b`: accepted by operator (waived) by `second`" in summary
+    assert "- lapsed: url-3 by `third`: the waiver names head abc" in summary
+    assert ": verified" not in summary and "operator-signed" not in summary
+    assert ew.render_waiver_summary(ew.EMPTY_PROJECTION) == ""
+
+
+def test_matrix_evidence_renders_a_waived_row_only_at_its_head_and_matrix():
+    """#2217 `visibility`: the real matrix renderer overlays the waiver display, head- and matrix-bound."""
+    from coding_review_agent_loop import evidence_waiver as ew
+    from coding_review_agent_loop.comment_rendering import _render_risk_test_matrix_evidence
+    from test_evidence_conversion import _claim, _derive, _matrix, _observation
+
+    matrix = _matrix("row-a", "row-b")
+    evidence = _derive(matrix, [_claim("row-a", "ref-1"), _claim("row-b", "ref-2")],
+                       [_observation("ref-1", outcome="passed"), _observation("ref-2")]).evidence
+    head = "6367c48dd193d56ea7b0baad25b19455e529f5ee"
+    ew.activate(ew.WaiverProjection(head=head, matrix_identity=evidence.matrix_identity,
+                                    waived_row_ids=frozenset({"row-a", "row-b"})))
+    try:
+        rendered = _render_risk_test_matrix_evidence(evidence, head_sha=head)
+        other_head = _render_risk_test_matrix_evidence(evidence, head_sha="a" * 40)
+        unbound = _render_risk_test_matrix_evidence(evidence)
+    finally:
+        ew.activate(ew.EMPTY_PROJECTION)
+    statuses = {row.row_id: row.status for row in evidence.rows}
+    for row_id, status in statuses.items():
+        assert f"**{row_id}** — `accepted by operator (waived); canonical status {status}`" in rendered
+        for text in (other_head, unbound):
+            assert f"**{row_id}** — `{status}`" in text
+    for text in (other_head, unbound):
+        assert "accepted by operator" not in text

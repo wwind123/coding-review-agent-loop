@@ -111,6 +111,7 @@ from .protocol import (
     EXECUTION_DISPOSITION_PLANNING,
 )
 from .evidence_stall import approved_matrix_row_ids
+from . import evidence_waiver
 from .evidence_conversion import capture_classification_payload
 from .pr_round_errors import PrRoundHistoryError
 from .errors import (
@@ -675,6 +676,7 @@ def _entry_plan_handoff_board(
     return None
 
 @claimed_run("pr", "pr_number")
+@evidence_waiver.scoped
 def run_pr_loop(
     runner: Runner,
     *,
@@ -2302,6 +2304,8 @@ def run_pr_loop(
         ) -> NoReturn:
             if post_merge_run.diagnostics:
                 exc = exc.with_context(post_merge_run.context())
+            if waiver_record := evidence_waiver.render_waiver_summary():  # stop record (#2217)
+                exc = exc.with_context(waiver_record)
             _stop_for_human_decision(
                 runner, config=config, pr_number=pr_number, exc=exc,
                 round_number=round_number, post_comment=post_pr_comment,
@@ -3218,6 +3222,19 @@ def run_pr_loop(
             if parent_issue_context is not None:
                 parent_issue_context_refreshed = True
             pr_comments = pr_context.comments
+            # Operator evidence waivers (#2217): re-derived from this admitted
+            # context before the round-start no-progress gate; never persisted.
+            round_waivers = evidence_waiver.round_projection(
+                config=config, pr_number=pr_number, context=pr_context,
+                approved_plan_context=approved_plan_context,
+            )
+            evidence_waiver.activate(round_waivers)
+            evidence_waiver.log_outcomes(log, config, round_number, round_waivers)
+            if (waiver_audit := evidence_waiver.render_waiver_summary(round_waivers)) and not any(
+                waiver_audit in (getattr(comment, "body", "") or "") for comment in pr_comments
+            ):
+                post_pr_comment(runner, config=config, pr_number=pr_number,
+                                body=f"## Operator evidence waivers (round {round_number})\n\n{waiver_audit}\n\n-- coding-review-agent-loop")
             # No progress (#2097): K durable completed rounds at this exact head
             # with the same blocking items stop before any review of it, so a
             # resumed run stops where a live run would.  A moved head is
@@ -3638,6 +3655,7 @@ def run_pr_loop(
                             _reviewer_requirement_identity_ids(human_requirements)
                         ) - set(freeze_payload.signed_requirement_ids_at_freeze)
                         coverage_released = not new_signed_ids and resume_scheduled(post_merge_run, config=config, head=pr_metadata.head_sha, items=unresolved_items, round_number=round_number, baseline=freeze_payload, collect_requirement_ids=collect_live_requirement_ids, clearances=evidence_clearances, references=current_signed_references())
+                        coverage_released = coverage_released or (not new_signed_ids and evidence_waiver.resume_waived(runner, config=config, pr=pr_number, head=pr_metadata.head_sha, items=unresolved_items, round_number=round_number, baseline=freeze_payload, collect_requirement_ids=collect_live_requirement_ids, clearances=evidence_clearances, references=current_signed_references()))
                         coverage_released = coverage_released or (not new_signed_ids and screenshot_coverage.resume_frozen(runner, config=config, pr=pr_number, head=pr_metadata.head_sha, items=unresolved_items, round_number=round_number, baseline=freeze_payload, clearances=evidence_clearances, references=current_signed_references(), collect_requirement_ids=collect_live_requirement_ids))
                         if screenshot_coverage.stage_transition(coverage_released,
                             refresh=lambda context: stage_same_head_evidence_pass(context, current_round=round_number),
@@ -5450,7 +5468,7 @@ def run_pr_loop(
                                 reviewer=reviewer,
                                 evidence_scope=capture_scopes.get(agent_display_name(reviewer)),
                                 screenshot_context=post_merge_run.context() + screenshot_coverage.prompt_context(runner, config=config, pr=pr_number, head=pr_metadata.head_sha, requester=agent_display_name(reviewer), items=prior_unresolved_items) if not capture_scopes else post_merge_run.context(),
-                                human_checks_context=human_evidence.prompt_context(),  # #2105
+                                human_checks_context=human_evidence.prompt_context() + evidence_waiver.prompt_context(),  # #2105, #2217
                                 pr_metadata=pr_metadata,
                                 pr_checks=shared_reviewer_pr_checks,
                                 memory=memory,
@@ -5805,7 +5823,7 @@ def run_pr_loop(
                                 reviewer=reviewer,
                                 evidence_scope=capture_scopes.get(agent_display_name(reviewer)),
                                 screenshot_context=post_merge_run.context() + screenshot_coverage.prompt_context(runner, config=config, pr=pr_number, head=pr_metadata.head_sha, requester=agent_display_name(reviewer), items=prior_unresolved_items) if not capture_scopes else post_merge_run.context(),
-                                human_checks_context=human_evidence.prompt_context(),  # #2105
+                                human_checks_context=human_evidence.prompt_context() + evidence_waiver.prompt_context(),  # #2105, #2217
                                 pr_metadata=pr_metadata,
                                 pr_checks=reviewer_pr_checks,
                                 memory=memory,
@@ -6133,7 +6151,8 @@ def run_pr_loop(
                         f"(source: {scheduler_recorded_force_full_source or 'none'})."
                         + (f" {same_model_note}." if same_model_note else "")
                         + (" " + describe_failed_seats(round_failed_seats, prior_items=prior_unresolved_items,
-                                                       frozen_item_ids=frozen_failed_item_ids) if round_failed_seats else ""),
+                                                       frozen_item_ids=frozen_failed_item_ids) if round_failed_seats else "")
+                        + ("\n\n" + evidence_waiver.render_waiver_summary() if evidence_waiver.active_projection().waivers else ""),
                         bound_pr_metadata(
                             failed_reviewer_seats=bound_failed_reviewer_seats(tuple(round_failed_seats)),
                             flow="pr", role="summary", agent="Orchestrator", round_number=round_number,
@@ -8968,8 +8987,10 @@ def run_pr_loop(
                 else ""
             )
 
-            same_pr_items = [item for item in unresolved_items if item.status == "same-pr"]
-            blocking_items = [item for item in unresolved_items if item.status == "blocking"]
+            # Items an operator waived at this head are not coder work (#2217).
+            dispatch_items = evidence_waiver.without_waived(unresolved_items, pr_metadata.head_sha)
+            same_pr_items = [item for item in dispatch_items if item.status == "same-pr"]
+            blocking_items = [item for item in dispatch_items if item.status == "blocking"]
             summary_context = (
                 "Latest reviewer summaries (review-level context):\n"
                 "These summaries supplement the item ledger; they do not create new item IDs "
@@ -9019,7 +9040,7 @@ def run_pr_loop(
                     item for item in unresolved_items if item.item_id != MERGE_CONFLICT_ITEM_ID
                 ]
                 coder_followup_items = select_coder_followup_items(other_items)
-                combined_review = summary_context + format_coder_followup_context(other_items, dispute_release.released)
+                combined_review = summary_context + format_coder_followup_context(other_items, dispute_release.released) + evidence_waiver.prompt_context(role="coder")
                 coder_human_requirements_context = render_coder_human_requirements_prompt_context(
                     coder_requirements
                 )
@@ -9060,7 +9081,7 @@ def run_pr_loop(
                 # the validator and repair pass on the exact same visible
                 # classifiable item set as the same-PR prompt.
                 coder_followup_items = select_coder_followup_items(same_pr_items)
-                combined_review = stall_context + summary_context + _format_same_pr_unresolved_items(same_pr_items, dispute_release.released)
+                combined_review = stall_context + summary_context + _format_same_pr_unresolved_items(same_pr_items, dispute_release.released) + evidence_waiver.prompt_context(role="coder")
                 coder_human_requirements_context = render_coder_human_requirements_prompt_context(
                     coder_requirements
                 )
@@ -9085,7 +9106,7 @@ def run_pr_loop(
             else:
                 # Prompt and validator share the selected work (#1389).
                 coder_followup_items = select_coder_followup_items(unresolved_items)
-                combined_review = stall_context + summary_context + format_coder_followup_context(unresolved_items, dispute_release.released)
+                combined_review = stall_context + summary_context + format_coder_followup_context(unresolved_items, dispute_release.released) + evidence_waiver.prompt_context(role="coder")
                 coder_human_requirements_context = render_coder_human_requirements_prompt_context(
                     coder_requirements
                 )
@@ -9475,6 +9496,7 @@ def run_pr_loop(
                         matrix_evidence_render_decision=matrix_evidence_render_decision,
                         head_unchanged_sha=head_unchanged_sha,
                         coverage_assessment=followup_coverage_assessment,
+                        evidence_bound_head=followup_bound_head,  # waived-row display (#2217)
                     )
                     public_comment = render_public_agent_comment(**coder_render_kwargs)
                 elif head_unchanged_sha is not None:

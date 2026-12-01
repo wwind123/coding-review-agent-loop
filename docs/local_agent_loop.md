@@ -5660,6 +5660,69 @@ progress that makes a reviewer resolve an item changes the item set and so
 restarts that window; the per-head evidence-progress grant of the retired
 unchanged-head limit (#1626) no longer exists.
 
+#### Operator evidence waivers
+
+When the only blocker is a risk-matrix evidence row the loop cannot verify
+(for example a row that stays `stale/unverified` with `inadmissible-execution`
+although the tests behind it exist and passed), a trusted human can accept that
+row's evidence at one exact head (#2217). Post a PR conversation comment that
+holds exactly one fenced code block whose info string is `evidence-waiver`, and
+end the comment with a standalone `-- Human Reviewer` line with nothing after
+it:
+
+````
+Accepting the evidence for estimate-ownership at this head.
+
+```evidence-waiver
+{"schema_version": 1, "pr_number": 2458, "head": "<full 40-character head SHA>",
+ "row_ids": ["estimate-ownership"], "reason": "<why the unverified evidence is acceptable>"}
+```
+
+-- Human Reviewer
+````
+
+Rules:
+
+- **Who.** Only an author live-verified against `--human-reviewer-trusted-actor`
+  (login and numeric ID) can waive. Without configured trusted identities every
+  waiver fails closed with a diagnostic. A PR review, an issue comment, an agent
+  response, an orchestrator notice, or a comment whose complete body carries an
+  agent signature, a protocol marker or anything after the human signature never
+  waives.
+- **Format.** Exactly the keys `schema_version` (1), `pr_number`, `head`,
+  `row_ids` (unique enforceable approved-matrix rows) and a non-empty `reason`
+  (no `<...>` placeholder), plus optional `acknowledged_failing_row_ids`. Any
+  defect (duplicate or unknown keys, a different PR, an unknown row, two blocks)
+  rejects the whole block, and the rows keep blocking.
+- **Failing rows need acknowledgement.** Read from the capture classification
+  of the coder record bound to the head, a row with a per-row authoritative
+  failure (failed or timed-out status, or a failed/timed-out selected receipt),
+  every row of a record whose test history holds an unsuperseded failed or
+  timed-out run (record-wide journal failure), and a row with no decodable
+  classification (unclassified) can be waived only when it is also listed in
+  `acknowledged_failing_row_ids`. Capture-limited rows need nothing.
+- **Head scope.** The waiver applies only at the named head; any new commit
+  lapses it and the row blocks again. Nothing is stored locally: every round,
+  including a resumed run, re-derives the waiver from the live comment, so a
+  deleted or edited comment changes the outcome.
+- **Effect.** The row is shown as `accepted by operator (waived)`, never as
+  verified. A converted-row obligation for it, and an evidence-tagged finding
+  whose remaining rows are all waived, stop blocking for every reviewer. Code
+  findings, findings that still name an unwaived row, other rows and CI keep
+  blocking, and reviewers still review the code. The coder is not asked to
+  classify a waived finding, the coder's published matrix shows the row as
+  waived (with its canonical status), and under `--pr-human-evidence advisory`
+  a waived converted row is not a human check that holds the merge. A PR
+  stopped by the no-progress
+  gate, or frozen on a fully waived converted row, resumes at the same head
+  (the freeze releases with reason `operator-waived`).
+- **Visibility.** Each round posts an "Operator evidence waivers" record listing
+  the applied waivers (row, login, head, reason, source) and any lapsed, rejected
+  or ignored ones; the reconciliation summary, a stop notice, the merged or
+  merge-ready record and an advisory "Human checks requested" hold repeat it. Evidence-only no-progress and evidence-stall
+  stops print a pre-filled template with the blocking rows and the
+  acknowledgement groups.
+
 #### Qualified panel evidence
 
 A qualified panel opening is derived from comment order: an operator-sourced

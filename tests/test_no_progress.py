@@ -1264,3 +1264,103 @@ def test_failed_receipt_names_the_likely_environment_cause_2215():
         "Likely environment cause: the failed or flagged receipts listed under "
         "'Latest coder turn evidence' below."
     )
+
+
+# --- #2217: evidence-only stops advertise the operator evidence waiver -------------
+
+
+def _assert_waiver_hint(message, *, head, rows):
+    import json as _json
+
+    assert "Operator evidence waiver: a trusted human reviewer" in message
+    block = message.split("```evidence-waiver\n", 1)[1].split("\n```", 1)[0]
+    payload = _json.loads(block)
+    assert payload["pr_number"] == 77 and payload["head"] == head and payload["row_ids"] == list(rows)
+    assert payload["reason"] == "<reason>"
+    # The signature is described inline; no notice line is a standalone signature.
+    assert not any(line.strip() == "-- Human Reviewer" for line in message.splitlines())
+    assert "end the comment with a line containing exactly `-- Human Reviewer`" in message
+    from coding_review_agent_loop.errors import parse_human_decision as _parse
+
+    assert _parse(message) is not None
+
+
+def test_evidence_only_no_progress_stop_carries_the_waiver_hint_2217(tmp_path):
+    """`stop-hint` (no-progress / #2215 human-decision notice)."""
+    from coding_review_agent_loop.cli import run_pr_loop
+    from coding_review_agent_loop.errors import HumanDecisionRequiredError
+    from test_pr_loop_evidence_stall import _config, _plan_context, _unchanged_evidence_runner
+
+    runner = _unchanged_evidence_runner(3, 2)
+    with pytest.raises(HumanDecisionRequiredError) as stopped:
+        run_pr_loop(runner, pr_number=77, config=_config(tmp_path, pr_evidence_stall_rounds=0),
+                    approved_plan_context=_plan_context("row-a"))
+    message = str(stopped.value)
+    assert "Remaining blockers are evidence only" in message
+    _assert_waiver_hint(message, head=runner.pr_payload["headRefOid"], rows=["row-a"])
+    posted = [c["body"] for c in runner.pr_payload["comments"] if "PR review scheduling diagnostic (" in c["body"]]
+    assert posted and "```evidence-waiver" in posted[-1]  # the posted human-decision notice
+
+
+def test_evidence_stall_decision_carries_the_waiver_hint_2217(tmp_path):
+    """`stop-hint` (evidence-stall decision, the primary stop in freeze mode)."""
+    from coding_review_agent_loop.cli import run_pr_loop
+    from coding_review_agent_loop.errors import HumanDecisionRequiredError
+    from agent_loop_helpers import FakeRunner
+    from test_pr_loop_evidence_stall import _coder, _config, _plan_context, _review, _tagged
+
+    runner = FakeRunner(
+        claude_outputs=[_coder(1), _coder(1)],
+        codex_outputs=[_review([_tagged()]), _review(carried=["item-1"]), _review(carried=["item-1"])],
+    )
+    with pytest.raises(HumanDecisionRequiredError) as stopped:
+        run_pr_loop(runner, pr_number=77, config=_config(tmp_path),
+                    approved_plan_context=_plan_context("row-a", "row-b"))
+    message = str(stopped.value)
+    assert "is stalled on evidence only" in message
+    _assert_waiver_hint(message, head=runner.pr_payload["headRefOid"], rows=["row-a", "row-b"])
+
+
+def test_stall_decision_hint_groups_failing_rows_and_lists_already_waived_rows_2217():
+    """`stop-hint`, `per-row-failure-ack`, `journal-failure-record-wide` (notice groups)."""
+    from coding_review_agent_loop import evidence_waiver as ew
+    from coding_review_agent_loop.pr_loop_support import render_evidence_stall_decision
+
+    head = "a" * 40
+    rows = {"r2": "canonical-status:stale/unverified", "r3": "canonical-status:incomplete",
+            "r4": "canonical-status:stale/unverified", "r5": "canonical-status:missing"}
+    categories = {"r2": ew.PER_ROW_FAILURE, "r3": ew.JOURNAL_FAILURE, "r5": ew.UNCLASSIFIED}
+    ew.activate(ew.WaiverProjection(head=head, waived_row_ids=frozenset({"r9"})))
+    try:
+        message = render_evidence_stall_decision(77, head, "f" * 64, rows, 2, waiver_categories=categories)
+    finally:
+        ew.activate(ew.EMPTY_PROJECTION)
+    _assert_waiver_hint(message, head=head, rows=["r2", "r3", "r4", "r5"])
+    lines = message.splitlines()
+    per_row = next(line for line in lines if line.startswith("- Per-row authoritative failures"))
+    journal = next(line for line in lines if line.startswith("- Rows flagged by a record-wide journal failure"))
+    unclassified = next(line for line in lines if line.startswith("- Unclassified rows"))
+    assert "`r2`" in per_row and "`r3`" not in per_row
+    assert "`r3`" in journal and "unsuperseded failed or timed-out run" in journal
+    assert "`r5`" in unclassified
+    assert not any("`r4`" in line for line in (per_row, journal, unclassified))
+    assert "Already waived at this head: `r9`" in message
+    assert '"acknowledged_failing_row_ids": []' in message
+
+
+def test_a_partial_waiver_keeps_the_evidence_only_section_and_hint_for_the_rest_2217():
+    """`mixed-finding`: with r1 waived the stop still renders for r2."""
+    from coding_review_agent_loop import evidence_waiver as ew
+    from coding_review_agent_loop.no_progress import evidence_only_ledger
+    from coding_review_agent_loop.protocol import UnresolvedReviewItem
+
+    head = "b" * 40
+    item = UnresolvedReviewItem(item_id="item-1", reviewer="Codex", source_round=1, text="evidence",
+                                status="blocking", evidence_row_ids=("r1", "r2"))
+    assert evidence_only_ledger([item], {"r2"}, {"r1"})
+    ew.activate(ew.WaiverProjection(head=head, waived_row_ids=frozenset({"r1"})))
+    try:
+        hint = ew.hint_for_items(77, head, [item], {"item-1"}, {})
+    finally:
+        ew.activate(ew.EMPTY_PROJECTION)
+    assert '"row_ids": ["r2"]' in hint and "Already waived at this head: `r1`" in hint

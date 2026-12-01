@@ -175,13 +175,17 @@ def classify_round(
     checks: CheckBoardSummary | None,
     freeze_active: bool,
     bound_attempt_round: int | None = None,
+    waived_row_ids: Iterable[str] = (),
 ) -> StallRoundSnapshot:
     """Classify one review round; it qualifies only when no reason applies.
 
     ``unsatisfied`` is ``None`` when no coder record is bound to the current
     head.  ``open_items`` is the reconciled ledger after CI reconciliation;
-    only blocking and same-PR items are mandatory.
+    only blocking and same-PR items are mandatory.  Rows operator-waived at
+    this head (#2217) leave each residual tag; a finding whose residual rows
+    are all waived is no longer an open evidence item.
     """
+    waived = frozenset(waived_row_ids)
     reasons: set[str] = set()
     row_ids: tuple[str, ...] = ()
     if approved_identity is None:
@@ -202,10 +206,12 @@ def classify_round(
             if item.obligation_kind != EVIDENCE_OBLIGATION_KIND:
                 reasons.add("machine-obligation-open")
             continue
-        reviewer_items += 1
         # The residual tag (#1325): rows converted out of a finding no longer
         # count, so a finding tagged A,B with only A converted demands B.
-        residual = item.residual_evidence_row_ids
+        if item.residual_evidence_row_ids and set(item.residual_evidence_row_ids) <= waived:
+            continue
+        reviewer_items += 1
+        residual = tuple(row for row in item.residual_evidence_row_ids if row not in waived)
         if not item.evidence_row_ids:
             reasons.add("untagged-finding")
         elif not residual or not set(residual) <= usable:

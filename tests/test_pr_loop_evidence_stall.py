@@ -1361,8 +1361,8 @@ def _spy_deferral(monkeypatch):
     seen = []
     real = _support_module.defers_to_evidence_stall
 
-    def spy(item_rows, rows):
-        decision = real(item_rows, rows)
+    def spy(item_rows, rows, *waived):
+        decision = real(item_rows, rows, *waived)
         seen.append(decision)
         return decision
 

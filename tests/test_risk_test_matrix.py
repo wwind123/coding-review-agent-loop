@@ -4125,3 +4125,18 @@ def test_remediation_sentence_degrades_stage_by_stage_within_its_budget_2215(bud
     assert any(receipt in sentence for _ref, receipt in reruns) is expect_reruns
     if expected_shown == 0:
         assert "6 admissible receipt(s) available" in sentence
+
+
+def test_a_coder_reported_waived_row_status_is_rejected_by_the_existing_status_set() -> None:
+    """#2217 `coder-waived-status`: only the orchestrator overlay displays a waiver."""
+    from coding_review_agent_loop.evidence_waiver import WAIVED_DISPLAY_STATUS
+    from coding_review_agent_loop.protocol_risk import RISK_MATRIX_EVIDENCE_STATUSES
+    from test_evidence_conversion import _claim, _derive, _matrix, _observation
+
+    matrix = _matrix("row-a")
+    payload = _derive(matrix, [_claim("row-a", "ref-1")], [_observation("ref-1")]).evidence.to_payload()
+    for status in ("waived", WAIVED_DISPLAY_STATUS):
+        assert status not in RISK_MATRIX_EVIDENCE_STATUSES
+        forged = {**payload, "rows": [{**payload["rows"][0], "status": status}]}
+        with pytest.raises(AgentLoopError):
+            parse_risk_test_matrix_evidence(forged, matrix=matrix)

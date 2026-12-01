@@ -142,6 +142,7 @@ from .no_progress import (
     render_no_progress_message,
 )
 from .usage import RunUsageContext
+from .evidence_waiver import OPERATOR_WAIVED_RELEASE_MESSAGE, categories_from_record, hint_for_items, project_observations, render_waiver_hint, waived_item_ids, waived_rows_at, without_waived
 from .workdirs import active_workdir
 from .workdir_guard import (
     read_workdir_head,
@@ -1095,7 +1096,7 @@ def _partition_unresolved_items(
     revalidation_candidates: list[UnresolvedReviewItem] = []
     finalization_blockers: list[UnresolvedReviewItem] = []
     evidence_obligations: list[UnresolvedReviewItem] = []
-    for item in items:
+    for item in without_waived(items, current_head_sha):  # operator-waived rows (#2217)
         if item.status not in {"blocking", "same-pr"}:
             continue
         finalization_blockers.append(item)
@@ -1869,25 +1870,16 @@ def _render_evidence_freeze_notice(
 
 _EVIDENCE_RELEASE_MESSAGES = {
     "post-merge-scheduled": "the admitted source is scheduled as required post-merge work. Its evidence remains unverified; all other gates remain active.",
+    "operator-waived": OPERATOR_WAIVED_RELEASE_MESSAGE,
     "screenshot-coverage": "the requesting reviewers explicitly accepted current-head screenshot coverage. The PR proceeds to final validation at the same head.",
-    "machine-gate": (
-        "a machine gate failed at the frozen head ({detail}). The requested evidence returns "
-        "to deferred; the failure is repaired first and the evidence is requested again at "
-        "the next clean head."
-    ),
-    "findings": (
-        "a reviewer raised new findings at the frozen head. The requested evidence returns "
-        "to deferred and is requested again at the next clean head; evidence for this head "
-        "does not carry forward."
-    ),
-    "evidence-cleared": (
-        "the requesting reviewer(s) accepted the supplied evidence or its withdrawal. The PR "
-        "proceeds to final validation at the same head."
-    ),
-    "refresh-clean": (
-        "a same-head refresh for new signed input found no findings. The PR proceeds to "
-        "final validation at the same head."
-    ),
+    "machine-gate": ("a machine gate failed at the frozen head ({detail}). The requested evidence returns "
+                     "to deferred; the failure is repaired first and the evidence is requested again at the next clean head."),
+    "findings": ("a reviewer raised new findings at the frozen head. The requested evidence returns to deferred "
+                 "and is requested again at the next clean head; evidence for this head does not carry forward."),
+    "evidence-cleared": ("the requesting reviewer(s) accepted the supplied evidence or its withdrawal. The PR "
+                         "proceeds to final validation at the same head."),
+    "refresh-clean": ("a same-head refresh for new signed input found no findings. The PR proceeds to "
+                      "final validation at the same head."),
     "advisory-mode": (
         "this run uses `--pr-human-evidence advisory` (or `off`). The human evidence requests "
         "moved to the non-blocking 'Human checks requested' list (dropped under `off`); the "
@@ -2188,8 +2180,7 @@ def _evidence_freeze_gate(
 def _evidence_gate_needed(items: Sequence[UnresolvedReviewItem]) -> bool:
     """Pending evidence, or a converted row whose tombstone must be rebound (#1325)."""
     return any(item.screenshot_request for item in items) or bool(_pending_evidence_obligations(items)) or any(
-        _is_row_converted_obligation(item) for item in items
-    )
+        _is_row_converted_obligation(item) for item in without_waived(items))
 
 
 def _refuse_dispatch_while_evidence_frozen(
@@ -4211,6 +4202,9 @@ def _pr_no_progress_error(
             runner, config, pr_number=pr_number, decision=decision, records=records,
             items=items, route=route, base_branch=base_branch,
         )
+    if evidence_only:  # the shared operator evidence waiver hint (#2217)
+        evidence_only += hint_for_items(pr_number, decision.subject, items, decision.blocking_ids,
+                                        categories_from_record(_head_bound_coder_record(records, decision.subject)))
     message = render_no_progress_message(**inputs, evidence_only=evidence_only)  # type: ignore[arg-type]
     return HumanDecisionRequiredError(message)
 
@@ -4252,11 +4246,12 @@ def _pr_evidence_only_section(
         )
         if unsatisfied is None or unsatisfied.reason is not None or not unsatisfied.rows:
             return None
-        if not evidence_only_ledger(open_items, unsatisfied.rows):
+        waived = waived_rows_at(head_sha)
+        if not evidence_only_ledger(open_items, unsatisfied.rows, waived):
             return None
         if pr_checks is None and read_checks is not None:
             pr_checks = read_checks(head_sha)
-        if not evidence_only_blockers(open_items, unsatisfied.rows, authoritative_clean_check_board(pr_checks)):
+        if not evidence_only_blockers(open_items, unsatisfied.rows, authoritative_clean_check_board(pr_checks), waived):
             return None
         bound = _head_bound_coder_record(records, head_sha)
         assert bound is not None
@@ -4296,7 +4291,7 @@ def _no_progress_defers_to_evidence_stall(
         for item in items
         if item.item_id in decision.blocking_ids
     }
-    return defers_to_evidence_stall(item_rows, unsatisfied_rows)
+    return defers_to_evidence_stall(item_rows, unsatisfied_rows, waived_rows_at(head_sha))
 
 
 def _non_array_citation_drops(degradations: Iterable[object]) -> list:
@@ -4400,7 +4395,7 @@ def _pr_dispatch_convergence(
     if not head_sha:
         return PrStepBackDecision()
     k = config.no_progress_rounds
-    current_ids = blocking_item_ids(open_items)
+    current_ids = blocking_item_ids(open_items) - waived_item_ids(open_items)
     try:
         snapshot = _extract_round_metadata_records(snapshot_comments, flow="pr")
     except PrRoundHistoryError:
@@ -4433,9 +4428,8 @@ def _pr_dispatch_convergence(
         return PrStepBackDecision()
     if check_no_progress:
         decision = no_progress_decision(
-            pr_no_progress_observations(
-                fresh, current=NoProgressObservation(round_number, head_sha, current_ids)
-            ),
+            project_observations(pr_no_progress_observations(
+                fresh, current=NoProgressObservation(round_number, head_sha, current_ids)), open_items, head_sha),
             live_subject=fresh_context.metadata.head_sha,
             live_blocking_ids=current_ids,
             k=k,
@@ -4524,7 +4518,7 @@ def _pr_round_start_no_progress(
     head never matches, so a new head is always reviewed first.  Windows the
     evidence stall may own are left to the dispatch site.
     """
-    current_ids = blocking_item_ids(open_items)
+    current_ids = blocking_item_ids(open_items) - waived_item_ids(open_items)  # waived at this head (#2217)
     if not head_sha or not current_ids or round_number < 2:
         return
     try:
@@ -4534,7 +4528,7 @@ def _pr_round_start_no_progress(
     except AgentLoopError:
         return
     decision = no_progress_decision(
-        pr_no_progress_observations(records),
+        project_observations(pr_no_progress_observations(records), open_items, head_sha),
         live_subject=head_sha,
         live_blocking_ids=current_ids,
         k=config.no_progress_rounds,
@@ -4650,6 +4644,7 @@ def render_evidence_stall_decision(
     rows: Mapping[str, str],
     k: int,
     evidence: object = None,
+    waiver_categories: Mapping[str, str] | None = None,
 ) -> str:
     """Human-decision text for an evidence-only stall (#1324).
 
@@ -4682,7 +4677,7 @@ def render_evidence_stall_decision(
         "operator evidence at the final exact-head freeze.\n"
         "3. Override with a signed human decision through the existing signed-requirement "
         "path, then rerun the same command."
-    )
+    ) + ("\n" + hint if (hint := render_waiver_hint(pr_number=pr_number, head=head_sha, blocking_row_ids=rows, categories=waiver_categories)) else "")
     return render_human_decision(
         what=what,
         clear="Rerun the same command with `--pr-convert-evidence-rows` naming the rows listed "
@@ -4733,7 +4728,7 @@ def _head_bound_unsatisfied_rows(
     if bound is None:
         return None
     from .post_merge_obligations import scheduled_rows
-    timing_rows = set(excluded_row_ids)
+    timing_rows = set(excluded_row_ids) | waived_rows_at(head_sha)  # operator-waived rows (#2217)
     for record in records:
         if record.metadata.post_merge_authenticated:
             timing_rows.update(scheduled_rows(record.metadata.post_merge_registry, approved_plan_context.risk_test_matrix_identity))
@@ -5255,6 +5250,7 @@ def _pr_evidence_stall_decision(
             for item in open_items
         ),
         bound_attempt_round=(bound.metadata.round_number if bound is not None else None),
+        waived_row_ids=waived_rows_at(head_sha),
     )
     prior = _prior_stall_snapshots(records)
     if (
@@ -5300,6 +5296,7 @@ def _pr_evidence_stall_decision(
             render_evidence_stall_decision(
                 pr_number, head_sha, identity, unsatisfied.rows, config.pr_evidence_stall_rounds,
                 evidence=(bound.metadata.local_test_evidence if bound is not None else None),
+                waiver_categories=categories_from_record(bound),
             )
         )
     return EvidenceStallOutcome(snapshot.to_payload())

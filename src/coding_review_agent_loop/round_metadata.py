@@ -1444,7 +1444,9 @@ EVIDENCE_CONVERSION_PHASE = "evidence-conversion"
 EVIDENCE_RELEASE_REASONS = frozenset(
     {"evidence-cleared", "findings", "machine-gate", "refresh-clean", "screenshot-coverage", "post-merge-scheduled",
      # #2063: a non-freeze --pr-human-evidence mode released a native freeze.
-     "advisory-mode"}
+     "advisory-mode",
+     # #2217: a trusted operator waived every remaining evidence row at this head.
+     "operator-waived"}
 )
 
 

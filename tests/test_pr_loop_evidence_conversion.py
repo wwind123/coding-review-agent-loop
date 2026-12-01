@@ -2475,8 +2475,8 @@ def test_an_evidence_conversion_that_owns_a_deferred_no_progress_window_posts_no
     deferrals = []
     real_defers = support_module.defers_to_evidence_stall
 
-    def spy(item_rows, rows):
-        decision = real_defers(item_rows, rows)
+    def spy(item_rows, rows, *waived):
+        decision = real_defers(item_rows, rows, *waived)
         deferrals.append(decision)
         return decision
 

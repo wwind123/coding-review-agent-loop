@@ -328,17 +328,27 @@ def plan_no_progress_observations(
 
 
 def defers_to_evidence_stall(
-    item_rows: Mapping[str, Sequence[str]], unsatisfied_rows: frozenset[str] | None
+    item_rows: Mapping[str, Sequence[str]],
+    unsatisfied_rows: frozenset[str] | None,
+    waived_row_ids: Iterable[str] = (),
 ) -> bool:
     """Whether the evidence-stall stop may own this window, so it decides first.
 
     True only when every repeated item is a finding tagged with rows that are
     all unsatisfied at the dispatch head.  Any untagged item, a tag naming a
     satisfied row, or no usable row set means the stall can never own it.
+    Rows operator-waived at this head (#2217) leave every tag first; an item
+    whose tags are all waived no longer counts.
     """
-    if not unsatisfied_rows or not item_rows:
+    waived = frozenset(waived_row_ids)
+    remaining = {
+        item_id: tuple(row for row in rows if row not in waived)
+        for item_id, rows in item_rows.items()
+        if not (rows and set(rows) <= waived)
+    }
+    if not unsatisfied_rows or not remaining:
         return False
-    return all(rows and set(rows) <= unsatisfied_rows for rows in item_rows.values())
+    return all(rows and set(rows) <= unsatisfied_rows for rows in remaining.values())
 
 
 # The ledger obligation kind that is itself evidence (mirrors
@@ -373,7 +383,9 @@ def authoritative_clean_check_board(pr_checks: object | None) -> bool | None:
 
 
 def evidence_only_ledger(
-    open_items: Iterable[object], unsatisfied_rows: Iterable[str] | None
+    open_items: Iterable[object],
+    unsatisfied_rows: Iterable[str] | None,
+    waived_row_ids: Iterable[str] = (),
 ) -> bool:
     """Conditions (a) and (b) of an evidence-only no-progress stop (#2215).
 
@@ -382,8 +394,12 @@ def evidence_only_ledger(
     subset of ``unsatisfied_rows``, and there is at least one such finding.
     (b) No mandatory machine or human obligation other than an evidence
     obligation is open.  Untagged findings are never inferred from prose.
+    Rows operator-waived at this head (#2217) leave each residual tag first: a
+    finding whose residual rows are all waived no longer counts, and a
+    finding tagged (waived, unwaived) is evidence-only on the unwaived rows.
     """
     usable = frozenset(unsatisfied_rows or ())
+    waived = frozenset(waived_row_ids)
     if not usable:
         return False
     findings = 0
@@ -396,7 +412,10 @@ def evidence_only_ledger(
             if getattr(item, "obligation_kind", None) != _EVIDENCE_OBLIGATION_KIND:
                 return False
             continue
-        residual = tuple(getattr(item, "residual_evidence_row_ids", ()) or ())
+        tagged = tuple(getattr(item, "residual_evidence_row_ids", ()) or ())
+        if tagged and set(tagged) <= waived:
+            continue
+        residual = tuple(row for row in tagged if row not in waived)
         if not residual or not set(residual) <= usable:
             return False
         findings += 1
@@ -404,7 +423,10 @@ def evidence_only_ledger(
 
 
 def evidence_only_blockers(
-    open_items: Iterable[object], unsatisfied_rows: Iterable[str] | None, checks: bool | None
+    open_items: Iterable[object],
+    unsatisfied_rows: Iterable[str] | None,
+    checks: bool | None,
+    waived_row_ids: Iterable[str] = (),
 ) -> bool:
     """Whether a no-progress stop's remaining blockers are evidence only (#2215).
 
@@ -413,7 +435,7 @@ def evidence_only_blockers(
     :func:`authoritative_clean_check_board`); ``False`` and ``None`` both fail.
     Independent of ``--pr-evidence-stall-rounds``.
     """
-    return checks is True and evidence_only_ledger(open_items, unsatisfied_rows)
+    return checks is True and evidence_only_ledger(open_items, unsatisfied_rows, waived_row_ids)
 
 
 def render_evidence_only_section(
