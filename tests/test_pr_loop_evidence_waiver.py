@@ -414,3 +414,49 @@ def test_an_advisory_hold_carries_the_waiver_in_its_record_and_final_notice(tmp_
     assert "approved but not merged" in out and "1 human check(s)" in out
     assert "row-b" in held
     assert not any(b.startswith("## Operator evidence waivers at the merged") for b in _bodies(runner))
+
+
+def _review_with_same_pr(blocking, same_pr):
+    payload = {
+        "schema_version": 1, "kind": "pr_review", "state": "blocking", "summary": "review",
+        "blocking_items": list(blocking), "same_pr_followups": list(same_pr), "future_followups": [],
+        "prior_item_dispositions": [],
+    }
+    return json.dumps(payload) + "\n<!-- AGENT_STATE: blocking -->\n-- OpenAI Codex"
+
+
+@pytest.mark.parametrize("branch", ["same-pr", "merge-conflict"])
+def test_every_coder_dispatch_branch_excludes_waived_work_and_carries_waiver_context(tmp_path, branch):
+    """Same-PR and merge-conflict coder prompts treat waived evidence like the ordinary branch."""
+    from agent_loop_helpers import structured_coder_followup
+
+    plan = _plan_context("row-a", "row-b")
+    if branch == "same-pr":
+        runner = FakeRunner(
+            claude_outputs=[_coder(2)],
+            codex_outputs=[
+                _review_with_same_pr([_tagged()], [CODE_FINDING]),
+                _review(resolved=["item-2"], carried=["item-1"]),
+            ],
+            advance_pr_head_on_coder_followup=False,
+        )
+    else:
+        runner = FakeRunner(
+            claude_outputs=[structured_coder_followup(addressed_items=[], summary="Resolved the conflict.")],
+            codex_outputs=[_review()],
+            advance_pr_head_on_coder_followup=False,
+            mergeability_payloads=[{
+                "mergeable": "CONFLICTING", "mergeStateStatus": "DIRTY",
+                "headRefOid": START_HEAD, "baseRefName": "main",
+            }],
+        )
+    _post_waiver(runner, ack=["row-a"])
+    assert run_pr_loop(runner, pr_number=77, config=_config(tmp_path), approved_plan_context=plan) == 0
+    [coder_prompt] = _prompts(runner, "claude")
+    assert WAIVER_CONTEXT in coder_prompt and "need no further evidence work" in coder_prompt
+    if branch == "same-pr":
+        # The waived blocking item no longer hides the same-PR dispatch branch.
+        assert "same-PR follow-up [item-2]" in coder_prompt
+        assert "unresolved blocking item [item-1]" not in coder_prompt
+    else:
+        assert "merge conflict" in coder_prompt.lower()

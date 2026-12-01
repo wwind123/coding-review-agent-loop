@@ -8987,8 +8987,10 @@ def run_pr_loop(
                 else ""
             )
 
-            same_pr_items = [item for item in unresolved_items if item.status == "same-pr"]
-            blocking_items = [item for item in unresolved_items if item.status == "blocking"]
+            # Items an operator waived at this head are not coder work (#2217).
+            dispatch_items = evidence_waiver.without_waived(unresolved_items, pr_metadata.head_sha)
+            same_pr_items = [item for item in dispatch_items if item.status == "same-pr"]
+            blocking_items = [item for item in dispatch_items if item.status == "blocking"]
             summary_context = (
                 "Latest reviewer summaries (review-level context):\n"
                 "These summaries supplement the item ledger; they do not create new item IDs "
@@ -9038,7 +9040,7 @@ def run_pr_loop(
                     item for item in unresolved_items if item.item_id != MERGE_CONFLICT_ITEM_ID
                 ]
                 coder_followup_items = select_coder_followup_items(other_items)
-                combined_review = summary_context + format_coder_followup_context(other_items, dispute_release.released)
+                combined_review = summary_context + format_coder_followup_context(other_items, dispute_release.released) + evidence_waiver.prompt_context(role="coder")
                 coder_human_requirements_context = render_coder_human_requirements_prompt_context(
                     coder_requirements
                 )
@@ -9079,7 +9081,7 @@ def run_pr_loop(
                 # the validator and repair pass on the exact same visible
                 # classifiable item set as the same-PR prompt.
                 coder_followup_items = select_coder_followup_items(same_pr_items)
-                combined_review = stall_context + summary_context + _format_same_pr_unresolved_items(same_pr_items, dispute_release.released)
+                combined_review = stall_context + summary_context + _format_same_pr_unresolved_items(same_pr_items, dispute_release.released) + evidence_waiver.prompt_context(role="coder")
                 coder_human_requirements_context = render_coder_human_requirements_prompt_context(
                     coder_requirements
                 )
