@@ -838,7 +838,7 @@ def approved_plan_reconciliation_guidance(
         )
     if plan_context.is_available and (text_rendered or plan_context.matrix_available):
         matrix_review_guidance = (
-            "When the approved context contains an applicable risk matrix, verify every delivered row against the actual workflow path and expected outcome. A helper or earlier guard is not evidence for an orchestration row; check forbidden side effects with suitable assertions, instrumentation, or shared guards, without requiring brittle line checks. Outstanding or caveated row evidence remains blocking/incomplete as appropriate, and defects outside the matrix remain reviewable.\n"
+            "When the approved context contains an applicable risk matrix, verify every delivered row against the actual workflow path and expected outcome. A helper or earlier guard is not evidence for an orchestration row; check forbidden side effects with suitable assertions, instrumentation, or shared guards, without requiring brittle line checks. Outstanding or caveated row evidence remains blocking/incomplete as appropriate, unless the row is operator-waived at this head (listed in an operator evidence waiver section), and defects outside the matrix remain reviewable.\n"
             + (
                 "When the coder comment carries a Risk-matrix coverage map, check coverage in one pass and dispute specific map entries rather than discovering gaps round by round; treat a declared gap's proposed correction as a reviewable claim. The map guarantees completeness only, not that a cited test exercises its row.\n"
                 if coverage_map_applies(plan_context) else ""

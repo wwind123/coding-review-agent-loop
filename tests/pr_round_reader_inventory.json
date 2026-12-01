@@ -2179,6 +2179,14 @@
       "family": "handoff",
       "provenance": "issue_pr_handoff.resolve_direct_canonical_pr_for_issue: issue_pr_handoff requires github.AuthenticatedCommentView from complete REST history bound to invocation actor and issue surface, independently of the shared family projection. The retirement reader selects invocation-only record_body from the same authenticated issue view as authenticate_canonical_issue_pr. Pure body/record codecs are offline only; live callers must preserve the named acquisition boundary.",
       "occurrence": 1
+    },
+    {
+      "module": "evidence_waiver",
+      "function": "round_projection",
+      "call": "_extract_round_metadata_records(comments, flow='pr')",
+      "family": "rounds",
+      "provenance": "evidence_waiver.round_projection: pr_round_ingestion.protocol_comments masks invocation-only PR, plan and discuss anchors and sidecars after github authenticated acquisition; managed_ci_authorization independently binds continuity history. Operator evidence waiver projection (#2217): pr_loop.run_pr_loop passes the round's admitted observed pr_context once per round; admitted round records only locate the head-bound coder record's evidence and classification and mark tool-owned comment locators, which can never become waivers. Waiver authority comes solely from github.verify_human_requirement_authors.",
+      "occurrence": 1
     }
   ],
   "boundaries": [
@@ -3747,6 +3755,18 @@
       "function": "find_issue_pr_handoff_retirements",
       "classification": "reader",
       "admission": "issue_pr_handoff requires github.AuthenticatedCommentView from complete REST history bound to invocation actor and issue surface, independently of the shared family projection. Handoff-retirement records (#2212) are read through invocation-only record_body only."
+    },
+    {
+      "module": "evidence_waiver",
+      "function": "build_projection",
+      "classification": "reader",
+      "admission": "evidence_waiver.build_projection (#2217) admits waivers only from requirements that github.verify_human_requirement_authors live-verified against the configured trusted human reviewer set; raw comment bodies are read only to report signed waiver-shaped comments that verification excluded, which never apply."
+    },
+    {
+      "module": "evidence_waiver",
+      "function": "unadmitted_waiver_outcomes",
+      "classification": "reader",
+      "admission": "evidence_waiver.unadmitted_waiver_outcomes (#2217) admits waivers only from requirements that github.verify_human_requirement_authors live-verified against the configured trusted human reviewer set; raw comment bodies are read only to report signed waiver-shaped comments that verification excluded, which never apply."
     }
   ]
 }

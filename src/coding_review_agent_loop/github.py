@@ -184,6 +184,9 @@ class HumanReviewRequirement:
     # GraphQL node ID of the source record.  gh's review projection has no
     # URL, so a PR review is located for REST verification by its node ID.
     node_id: str | None = None
+    # The complete live REST body, set only by verification (#2217); it lets
+    # evidence-waiver admission reject content hidden after the signature.
+    full_body: str | None = field(default=None, compare=False, repr=False)
 
     @property
     def requirement_id(self) -> str:
@@ -3066,6 +3069,7 @@ def verify_human_requirement_authors(
                         candidate,
                         author_id=record.user_id,
                         author_verification="verified",
+                        full_body=record.body,
                     )
                 )
                 continue

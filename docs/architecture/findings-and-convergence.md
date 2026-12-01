@@ -465,14 +465,12 @@ resume never reads it; a rerun that stops again posts one more. The body is
 `PR_HUMAN_DECISION_DIAGNOSTIC_LIMIT` (40,000 characters), otherwise the
 template, the first line and as many following whole lines as fit, then an
 omission note; the exception and CLI text stay complete. The post is
-best-effort: an `AgentLoopError` or `OSError` is logged as a warning and never
-changes the stop or exit 4. History export classifies the stop as
+best-effort and never changes the stop or exit 4. History export classifies the stop as
 `pr-no-progress` and still recognizes the retired stops' recorded comments
 (`pr-step-back-sibling`, `pr-non-convergence`,
 `pr-step-back-approach-alternative`) from the prefix constants kept in
 `review_step_back`; the legacy non-convergence match reads only the first line.
-Evidence-stall and evidence-freeze coverage is described below;
-disputed-items and finalization stops are unchanged.
+Evidence-stall and evidence-freeze coverage is described below.
 
 **Uniform human-decision stops** (#2069). Every human-decision stop raises
 `HumanDecisionRequiredError` (exit 4); a plain `AgentLoopError` never carries
@@ -598,9 +596,7 @@ warns and cannot resume work. Non-stopping gate actions remain unchanged.
 `history_export.py` recognizes the anchored first-line evidence openings as
 `pr-evidence-stall` and `pr-evidence-freeze`. Each stopped invocation counts,
 including repeated frozen reruns, without manufacturing review rounds. These
-comments carry no authoritative state, authorization or budget; only the freeze
-record restores the boundary. Failed posts and historical stderr-only stops
-cannot be recovered retroactively. Other human-decision families are unchanged.
+comments carry no authoritative state; only the freeze record restores the boundary.
 
 **Evidence conversion** (`--pr-evidence-capture-attempts` N, default 2, `0`
 disables; `--pr-convert-evidence-rows`). `protocol.derive_risk_test_matrix_evidence`
@@ -642,6 +638,11 @@ The evidence-response pass mints `SignedEvidenceReference`s for cleared converte
 (`mint_signed_evidence_references`), keeps a durable tombstone, and threads the
 cumulative set onto every terminal record. `reconcile_converted_obligations` runs after
 the round-start ledger assignment and inside `_evidence_freeze_gate`.
+
+**Operator evidence waivers** (#2217, `evidence_waiver.py`,
+[CLI guide](../local_agent_loop.md#operator-evidence-waivers)): a verified trusted
+signed PR comment accepts rows at one head, re-derived each round before the
+no-progress gate and never persisted.
 
 After an external push breaks a converted-row freeze, `converted_capture.py`
 derives one bounded capture opportunity from the admitted source freeze,

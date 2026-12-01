@@ -1007,11 +1007,15 @@ def _build_requirements_context(
     pr_context: PullRequestReviewContext,
     parent_issue_context: IssueContext | None = None,
 ) -> RequirementsContext:
-    effective = _merge_human_requirements(
+    from .evidence_waiver import project_signed_requirements
+
+    # Every consumer of the effective set sees one projection (#2217): waiver
+    # blocks are stripped by body shape after author verification.
+    effective = project_signed_requirements(_merge_human_requirements(
         target_issue_context,
         pr_context,
         parent_issue_context=parent_issue_context,
-    )
+    ))
     return RequirementsContext(
         target_child=target_issue_context,
         primary_issue=target_issue_context,

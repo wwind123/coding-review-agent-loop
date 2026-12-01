@@ -3575,3 +3575,26 @@ def test_plan_review_comment_without_notes_has_no_notes_section():
         parsed, reviewer="OpenAI Codex", prior_items=(), dispositions=(),
     )
     assert "Implementation notes" not in rendered
+
+
+def test_operator_evidence_waiver_summary_lists_row_login_head_and_reason_never_verified():
+    """#2217 `visibility` (rendering): applied and non-applied waivers, bounded and sanitized."""
+    from coding_review_agent_loop import evidence_waiver as ew
+
+    head = "6367c48dd193d56ea7b0baad25b19455e529f5ee"
+    older = ew.EvidenceWaiver(77, head, ("row-a",), (), "Older reason.", "first", 1, "url-1", created_at="2026-01-01T00:00:01Z")
+    newer = ew.EvidenceWaiver(77, head, ("row-a", "row-b"), ("row-b",), "Receipts `exist`.", "second", 2, "url-2",
+                              created_at="2026-01-01T00:00:02Z")
+    projection = ew.WaiverProjection(
+        head=head, waived_row_ids=frozenset({"row-a", "row-b"}), waivers=(older, newer),
+        outcomes=(ew.WaiverOutcome("applied", "url-1", "first"), ew.WaiverOutcome("applied", "url-2", "second"),
+                  ew.WaiverOutcome("lapsed", "url-3", "third", diagnostic="the waiver names head abc")),
+    )
+    summary = ew.render_waiver_summary(projection)
+    assert summary.startswith(f"Operator evidence waivers (head `{head}`):")
+    # The newest waiver naming a row supplies its login and reason.
+    assert f"- `row-a`: accepted by operator (waived) by `second` at `{head}`; reason: Receipts 'exist'." in summary
+    assert "- `row-b`: accepted by operator (waived) by `second`" in summary
+    assert "- lapsed: url-3 by `third`: the waiver names head abc" in summary
+    assert ": verified" not in summary and "operator-signed" not in summary
+    assert ew.render_waiver_summary(ew.EMPTY_PROJECTION) == ""

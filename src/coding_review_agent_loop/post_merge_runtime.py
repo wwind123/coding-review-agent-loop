@@ -339,6 +339,8 @@ def reconcile(runner, config, pr, *, registry=None, required_identities=()):
 
 def complete_merge(runner, config, pr):
     """Completion I/O runs after, and outside, the final head-guarded merge."""
+    from .evidence_waiver import final_record
+    final_record(runner, config, pr, merged=True)  # operator evidence waivers (#2217)
     run = getattr(runner, '_post_merge_run', None)
     if run is None or not run.registry:
         return
@@ -394,6 +396,8 @@ def scheduling_guidance(items):
 
 
 def manual_pending(run):
+    from .evidence_waiver import final_record
+    final_record(run.runner, run.config, run.pr, merged=False)  # operator evidence waivers (#2217)
     if run.registry:
         print(run.context() + '\nAfter confirmed manual merge, run `' + recovery_command(run.pr) + '`. Tracking publication has not occurred.')
 

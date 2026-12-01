@@ -259,13 +259,19 @@ def _is_evidence_obligation(item: UnresolvedReviewItem) -> bool:
 
 def _pending_evidence_obligations(
     unresolved_items: Sequence[UnresolvedReviewItem],
+    *,
+    include_waived: bool = False,
 ) -> tuple[UnresolvedReviewItem, ...]:
+    """Pending exact-head evidence; rows operator-waived at this head are excluded (#2217)."""
+    from .evidence_waiver import is_waived_item
+
     return tuple(
         item
         for item in unresolved_items
         if _is_evidence_obligation(item)
         and item.status in {"blocking", "same-pr"}
         and item.lifecycle in {"evidence_deferred", "evidence_frozen"}
+        and (include_waived or not is_waived_item(item))
     )
 
 
