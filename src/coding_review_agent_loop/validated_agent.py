@@ -1691,6 +1691,7 @@ def _run_validated_agent_in_scope(
         containment = result.containment
         target_exec_retryable = False
         target_exec_command = ""
+        capture_failed = bool(result.command_result and result.command_result.capture_diagnostics)
         if (
             containment is not None
             and result.returncode is not None
@@ -2071,10 +2072,15 @@ def _run_validated_agent_in_scope(
             if usage_record is not None:
                 usage_record.validation_status = "invalid"
             log(config, f"{agent_name}: {diagnostic}; no repair (format failure)")
-        elif backend_agent == "antigravity" and _antigravity_denial_only(result):
+        elif (
+            backend_agent == "antigravity"
+            and not capture_failed
+            and _antigravity_denial_only(result)
+        ):
             # Zero exit, agy refused a tool and the turn has no answer channel
-            # (#2220).  Capacity and auth evidence keep the empty-response
-            # route; otherwise the refusal is model disobedience of the
+            # (#2220).  Capture diagnostics, capacity and auth evidence keep
+            # the empty-response route (the same precedence as the nonzero
+            # branch); otherwise the refusal is model disobedience of the
             # command rule: a format failure with no re-ask and no repair.
             classification_text, provider_verdict = _agent_failure_classification(
                 result, phase="empty"
@@ -2111,6 +2117,10 @@ def _run_validated_agent_in_scope(
             classification_text, provider_verdict = _agent_failure_classification(
                 result, phase="empty"
             )
+            if capture_failed:
+                # Incomplete capture may have lost the answer: a retryable
+                # tooling failure, as in the nonzero branch (#2220).
+                classification_text += "\nsubprocess capture unavailable; retryable tooling failure"
             last_classification_text = classification_text
             structured_verdict = (
                 provider_verdict
@@ -2119,7 +2129,7 @@ def _run_validated_agent_in_scope(
             )
             if structured_verdict is not None:
                 reset_evidence_text = structured_verdict.authoritative_text
-            should_retry = replacement_stability_failed or (
+            should_retry = replacement_stability_failed or capture_failed or (
                 structured_verdict.category == "transient"
                 if structured_verdict is not None
                 else _is_transient_agent_output(classification_text)
@@ -2127,6 +2137,8 @@ def _run_validated_agent_in_scope(
             last_failure_category = _failure_category(
                 classification_text, provider_verdict=structured_verdict
             )
+            if capture_failed:
+                last_failure_category = "transient"
             capacity = classify_antigravity_capacity(
                 classification_text,
                 returncode=result.returncode,
@@ -2141,6 +2153,7 @@ def _run_validated_agent_in_scope(
                 capacity is not None
                 and capacity.auth_failure
                 and not replacement_stability_failed
+                and not capture_failed
             ):
                 should_retry = False
                 last_failure_category = "non-retryable"

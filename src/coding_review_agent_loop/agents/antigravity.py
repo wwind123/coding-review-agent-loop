@@ -67,17 +67,24 @@ from .antigravity_structured import (
 )
 from .replacement import classify_provider_executable_replacement_interruption
 from .antigravity_policy import (
+    ISOLATED_PER_RUN_POLICY,
     REPAIR_POLICY,
     describe_denied_actions,
     denied_actions_from_text,
     effective_reviewer_args,
+    is_denial_diagnostic_line,
     merge_denied_actions,
     reviewer_policy,
 )
 from .antigravity_turn_registry import TurnRegistration, register_turn, registry_dir_for
 from ..review_git_readonly import install_review_git_launcher
 from ..worktree_hints import dependency_hint_environment
-from ..errors import AgentLoopError, AgentSettingsLockWaitTimeout, CheckoutVerificationError
+from ..errors import (
+    AgentLoopError,
+    AgentSettingsLockWaitTimeout,
+    AntigravityReviewerSetupError,
+    CheckoutVerificationError,
+)
 from ..logging import agent_log_path, log
 from ..protocol_common import (
     PUBLIC_RESPONSE_MARKER,
@@ -1255,7 +1262,10 @@ def is_silent_antigravity_attempt(
 
     A timeout (returncode None) is never silent: it stays a timeout.  In JSON
     output mode an envelope with no prose, no structured output and no error
-    text is silent too, so the agy-log lookup still runs (#2029).
+    text is silent too, so the agy-log lookup still runs (#2029).  agy's own
+    tool-denial diagnostic lines (and an envelope's ``denied_actions``) are
+    not an answer either: a denial-only attempt still reads its agy log, so a
+    429 behind the refusal keeps the quota path (#2220).
     """
     if result.returncode is None or response_file_text is not None:
         return False
@@ -1268,7 +1278,7 @@ def is_silent_antigravity_attempt(
             stdout = envelope.remainder
     for raw_line in strip_ansi(stdout).replace("\r", "\n").splitlines():
         line = raw_line.strip()
-        if line and not _AGY_SILENT_WARNING_RE.match(line):
+        if line and not _AGY_SILENT_WARNING_RE.match(line) and not is_denial_diagnostic_line(line):
             return False
     return True
 
@@ -1722,23 +1732,31 @@ class AntigravityBackend:
             "--print-timeout",
             f"{config.antigravity_print_timeout_seconds}s",
         ]
-        # Reviewer policy (#2220): passed per run as one effective --settings
-        # object when agy advertises the flag; otherwise injected into the
-        # shared settings file under its lock (the fallback below).
+        # Reviewer and isolated-role policies (#2220): passed per run as one
+        # effective --settings object when agy advertises the flag; otherwise
+        # injected into the shared settings file under its lock (the fallback
+        # below).  On an agy with --settings agent-loop therefore never
+        # rewrites the shared file, so no locked rewrite can race agy's own
+        # start-up normalization of that file in a lock-free turn.
         reviewer_settings: dict[str, object] | None = None
-        reviewer_settings_json: str | None = None
+        per_run_settings_json: str | None = None
         review_git_dir: Path | None = None
         if reviewer_role:
             try:
                 review_git_dir = install_review_git_launcher()
             except OSError as exc:
-                log(config, f"Antigravity reviewer read-only git wrapper not installed: {exc}")
+                # Fail closed before launch: a reviewer without the wrapper
+                # would have no git route at all, and the policy must never
+                # be built from a half-installed helper.
+                raise AntigravityReviewerSetupError(
+                    f"Antigravity reviewer read-only git wrapper could not be installed: {exc}"
+                ) from exc
             reviewer_settings = reviewer_policy(
                 config.antigravity_dir,
                 review_git_dir,
                 response_root=response_path.parent.parent,
             )
-            reviewer_args, reviewer_settings_json, notes = effective_reviewer_args(
+            reviewer_args, per_run_settings_json, notes = effective_reviewer_args(
                 config.antigravity_args,
                 reviewer_settings,
                 settings_supported=antigravity_settings_flag_supported(runner, config),
@@ -1747,20 +1765,30 @@ class AntigravityBackend:
                 log(config, f"Antigravity reviewer: {note}")
             args += reviewer_args
         elif isolated_role:
-            args += [a for a in config.antigravity_args if a != "--dangerously-skip-permissions"]
+            isolated_args = [a for a in config.antigravity_args if a != "--dangerously-skip-permissions"]
+            if antigravity_settings_flag_supported(runner, config):
+                try:
+                    isolated_args, per_run_settings_json, _notes = effective_reviewer_args(
+                        config.antigravity_args, ISOLATED_PER_RUN_POLICY, settings_supported=True
+                    )
+                except AgentLoopError as exc:
+                    # An operator --settings that cannot be merged keeps the
+                    # pre-#2220 locked shared-file injection for this role.
+                    log(config, f"Antigravity {role}: per-run settings unavailable ({exc}); using the locked shared-file policy")
+            args += isolated_args
         else:
             args += list(config.antigravity_args)
         # The shared settings lock now protects only the settings-file
-        # content: coder, isolated and fallback reviewer turns take it; a
-        # reviewer passing --settings never opens the file or its lock.
-        use_settings_lock = reviewer_settings_json is None
+        # content: coder and fallback reviewer/isolated turns take it; a turn
+        # passing --settings never opens the file or its lock.
+        use_settings_lock = per_run_settings_json is None
         # agy resumes by conversation id (not gemini's --resume). agy --print does
         # not surface a conversation id in plain output, so in practice session_id
         # is None and turns are single-shot; honor it if a caller ever supplies one.
         if session_id:
             args += ["--conversation", session_id]
-        if reviewer_settings_json is not None:
-            args += [SETTINGS_FLAG, reviewer_settings_json]
+        if per_run_settings_json is not None:
+            args += [SETTINGS_FLAG, per_run_settings_json]
         if structured_kind is not None:
             # JSON envelope only: no request schema, because agy's
             # structured_output keeps only declared schema keys (#2049).

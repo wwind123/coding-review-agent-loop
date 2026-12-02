@@ -55,6 +55,14 @@ REPAIR_POLICY: dict[str, object] = {
     "toolPermission": "strict",
     "permissions": {"allow": []},
 }
+# The isolated no-tool role's per-run --settings object.  agy replaces the
+# shared file's values under --settings (live probe), so every owned key is
+# pinned rather than left to agy's headless defaults.
+ISOLATED_PER_RUN_POLICY: dict[str, object] = {
+    **REPAIR_POLICY,
+    "agentMode": REVIEWER_AGENT_MODE,
+    "allowNonWorkspaceAccess": False,
+}
 
 MODE_FLAG = "--mode"
 SKIP_PERMISSIONS_FLAG = "--dangerously-skip-permissions"
@@ -255,6 +263,24 @@ _DENIAL_TEXT_RE = re.compile(
     r'a tool required the ["“]([^"”\n]{1,200})["”] permission[^\n]*?auto-denied',
     re.IGNORECASE,
 )
+
+
+# One whole line of agy's headless denial diagnostic, with its optional
+# ``<component>: no output produced`` lead-in (agy 1.5.x prefixes "jetski:").
+_DENIAL_LINE_RE = re.compile(
+    r'^(?:[\w.-]{1,40}:\s*)?(?:no output produced\s*[—–-]+\s*)?a tool required the '
+    r'["“][^"”\n]{1,200}["”] permission\b.*auto-denied\b',
+    re.IGNORECASE,
+)
+
+
+def is_denial_diagnostic_line(line: str) -> bool:
+    """True when a stripped stdout line is only agy's tool-denial diagnostic.
+
+    Tool-authored, not an answer: a turn that printed only such lines is
+    still silent for the agy-log quota lookup (#2220).
+    """
+    return bool(_DENIAL_LINE_RE.match(line.strip()))
 
 
 def denied_actions_from_text(text: str | None) -> tuple[DeniedAction, ...]:

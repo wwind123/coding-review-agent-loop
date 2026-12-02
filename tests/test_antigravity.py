@@ -2147,6 +2147,15 @@ def _active_agy_module():
 _AGY_429_LOG = AGY_LOG_STARTUP_LINES + AGY_LOG_429_LINE + "\n"
 
 
+# agy 1.5.20 headless denial diagnostic (2026-12-02 probe, #2220).
+_AGY_DENIAL_LINE = (
+    'jetski: no output produced — a tool required the "command" permission that headless '
+    "mode cannot prompt for, so it was auto-denied. Add an allow-rule under permissions.allow "
+    "in settings.json (e.g. command(<target>)). Alternatively, re-run with "
+    "--dangerously-skip-permissions to auto-approve all tools."
+)
+
+
 def _cmd_result(stdout, returncode=0):
     return _CommandResult(["agy"], Path("."), stdout, "", returncode)
 
@@ -2161,8 +2170,14 @@ def _cmd_result(stdout, returncode=0):
         ("some review text\n", 0, None, False),
         ("", None, None, False),
         ("", 0, "response file text", False),
+        (_AGY_DENIAL_LINE + "\n", 0, None, True),
+        (AGY_SILENT_WARNING + "\n" + _AGY_DENIAL_LINE + "\n", 1, None, True),
+        (_AGY_DENIAL_LINE + "\nthe review\n", 0, None, False),
     ],
-    ids=["empty", "warning", "ansi-warning", "warning-plus-text", "other-text", "timeout", "response-file"],
+    ids=[
+        "empty", "warning", "ansi-warning", "warning-plus-text", "other-text", "timeout", "response-file",
+        "denial-only", "warning-plus-denial", "denial-plus-text",
+    ],
 )
 def test_silent_antigravity_attempt_detector(stdout, returncode, response_file, expected):
     assert _agy.is_silent_antigravity_attempt(_cmd_result(stdout, returncode), response_file) is expected

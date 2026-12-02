@@ -216,6 +216,7 @@ _FAILURE_CATEGORY_MAP = {
     # agy turn that could not join the host-wide turn registry.
     "antigravity_tool_denied": "agent-tool-denied",
     "antigravity_turn_registry_unavailable": "settings-lock",
+    "antigravity_reviewer_setup_failed": "agent-unavailable",
 }
 
 

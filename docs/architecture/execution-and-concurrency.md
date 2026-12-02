@@ -512,9 +512,9 @@ provider error frame in raw unstripped lines (never the whole
 transcript); capacity wording takes precedence. Auth is a typed non-retryable
 `auth_failure`; billing wording counts only in a correlated retryable `429`
 frame (see the [CLI guide](../local_agent_loop.md#quota-groups-and-fallback)). For a silent agy turn (no response file; stdout empty
-or only agy's no-output warning) `AntigravityBackend.run` reads the one agy CLI
+or only agy's no-output or tool-denial text) `AntigravityBackend.run` reads the agy CLI
 log this attempt created, proven new by a pre-spawn inventory, narrowed by
-name-stamp and mtime windows, and claimed only by a turn alone in the host-wide
+name-stamp and mtime windows, and claimed only by a turn alone in the
 turn registry (#2220). Its
 executor `RESOURCE_EXHAUSTED` `429` line becomes typed
 `AntigravityLogQuotaEvidence`, which `validated_agent.py` routes into the quota

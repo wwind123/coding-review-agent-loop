@@ -22,6 +22,7 @@ import coding_review_agent_loop.validated_agent as validated_agent
 from coding_review_agent_loop import workdir_claims
 from coding_review_agent_loop.agents import antigravity_structured
 from coding_review_agent_loop.agents.antigravity_policy import (
+    ISOLATED_PER_RUN_POLICY,
     REPAIR_POLICY,
     REVIEWER_ALLOWED_COMMANDS,
     REVIEWER_DENIED_WRITE_TOOLS,
@@ -204,6 +205,30 @@ def test_backend_refuses_unmergeable_operator_settings_without_launching(tmp_pat
     assert not settings_path.with_suffix(".json.lock").exists()
 
 
+@pytest.mark.parametrize("settings_flag", [True, False], ids=["settings-flag", "shared-file-fallback"])
+def test_wrapper_installation_failure_refuses_the_reviewer_before_launch(tmp_path, monkeypatch, settings_flag):
+    """A reviewer whose read-only git wrapper cannot be installed is never spawned."""
+    from coding_review_agent_loop.errors import AntigravityReviewerSetupError
+
+    _settings_supported(monkeypatch, HELP_WITH_SETTINGS if settings_flag else "Usage: agy\n  --print\n")
+    agy, settings_path, original, agy_dir = _settings_path_setup(tmp_path)
+
+    def broken_install(root=None):
+        raise PermissionError(13, "Permission denied", str(tmp_path / "review-git"))
+
+    monkeypatch.setattr(agy, "install_review_git_launcher", broken_install)
+    config = make_config(tmp_path, antigravity_dir=agy_dir)
+    runner = FakeRunner(antigravity_outputs=[(f"{PUBLIC_RESPONSE_MARKER}\nreview", 0)])
+    with pytest.raises(AntigravityReviewerSetupError) as caught:
+        agy.AntigravityBackend().run(runner, config, "Review PR.", role="reviewer")
+    assert caught.value.failure_category == "antigravity_reviewer_setup_failed"
+    assert "read-only git wrapper could not be installed" in str(caught.value)
+    assert not [cmd for cmd, _cwd in runner.commands if cmd[:1] == ["agy"]]
+    # Nothing was injected, so the shared file and its lock are untouched.
+    assert settings_path.read_text(encoding="utf-8") == original
+    assert not settings_path.with_suffix(".json.lock").exists()
+
+
 def test_backend_passes_exactly_one_effective_settings_overriding_the_operator(tmp_path, monkeypatch):
     _settings_supported(monkeypatch)
     agy_dir = tmp_path / "agy"
@@ -350,6 +375,86 @@ def test_settings_reviewer_proceeds_while_another_holder_keeps_the_lock(tmp_path
         holder.close()
     assert errors == []
     assert sorted(r.text for r in results) == ["review 1", "review 2"]
+    assert settings_path.read_text(encoding="utf-8") == original
+
+
+def _isolated_dedupe_turn(tmp_path, agy, agy_dir, *, antigravity_args=("--dangerously-skip-permissions",), runner_cls=FakeRunner):
+    workdir = agy_dir / "isolated"
+    workdir.mkdir(parents=True, exist_ok=True)
+    config = make_config(tmp_path, antigravity_dir=workdir, antigravity_args=antigravity_args)
+    answer = '{"duplicate_of": null, "confidence": "low", "reason": "distinct"}'
+    runner = runner_cls(antigravity_outputs=[(f"{PUBLIC_RESPONSE_MARKER}\n{answer}\n", 0)])
+    result = agy.AntigravityBackend().run(
+        runner, config, "Classify.", role="semantic-dedupe", label="dedupe", timeout_seconds=60.0,
+    )
+    return runner, result
+
+
+def test_isolated_role_passes_strict_policy_per_run_and_never_rewrites_the_shared_file(tmp_path, monkeypatch):
+    """On an agy with --settings no agent-loop turn rewrites the shared file,
+    so a locked rewrite can never race a lock-free agy start-up (#2220)."""
+    _settings_supported(monkeypatch)
+    agy, settings_path, original, agy_dir = _settings_path_setup(tmp_path)
+    before = settings_path.stat()
+    lock_path = settings_path.with_suffix(".json.lock")
+    seen_during: list[str] = []
+
+    class Capturing(FakeRunner):
+        def run_with_log(self, args, **kwargs):
+            if list(args[:1]) == ["agy"]:
+                seen_during.append(settings_path.read_text(encoding="utf-8"))
+                assert not lock_path.exists()
+            return super().run_with_log(args, **kwargs)
+
+    runner, result = _isolated_dedupe_turn(tmp_path, agy, agy_dir, runner_cls=Capturing)
+    cmd = runner.commands[-1][0]
+    effective = _settings_arg(cmd)
+    assert effective == ISOLATED_PER_RUN_POLICY
+    assert effective["toolPermission"] == "strict" and effective["permissions"] == {"allow": []}
+    assert "--dangerously-skip-permissions" not in cmd
+    assert seen_during == [original]
+    after = settings_path.stat()
+    assert settings_path.read_text(encoding="utf-8") == original
+    assert (after.st_mtime_ns, after.st_size) == (before.st_mtime_ns, before.st_size)
+    assert not lock_path.exists()
+    assert '"duplicate_of": null' in result.text
+
+
+def test_isolated_role_keeps_the_locked_shared_file_policy_without_the_flag(tmp_path, monkeypatch):
+    _settings_supported(monkeypatch, "Usage: agy\n  --print\n")
+    agy, settings_path, original, agy_dir = _settings_path_setup(tmp_path)
+    seen: list[dict] = []
+
+    class Capturing(FakeRunner):
+        def run_with_log(self, args, **kwargs):
+            if list(args[:1]) == ["agy"]:
+                seen.append(json.loads(settings_path.read_text(encoding="utf-8")))
+            return super().run_with_log(args, **kwargs)
+
+    runner, _result = _isolated_dedupe_turn(tmp_path, agy, agy_dir, runner_cls=Capturing)
+    assert "--settings" not in runner.commands[-1][0]
+    assert seen and seen[0]["toolPermission"] == "strict"
+    assert settings_path.read_text(encoding="utf-8") == original
+
+
+def test_isolated_role_with_unmergeable_operator_settings_falls_back_to_the_locked_file(tmp_path, monkeypatch):
+    _settings_supported(monkeypatch)
+    agy, settings_path, original, agy_dir = _settings_path_setup(tmp_path)
+    seen: list[dict] = []
+
+    class Capturing(FakeRunner):
+        def run_with_log(self, args, **kwargs):
+            if list(args[:1]) == ["agy"]:
+                seen.append(json.loads(settings_path.read_text(encoding="utf-8")))
+            return super().run_with_log(args, **kwargs)
+
+    runner, _result = _isolated_dedupe_turn(
+        tmp_path, agy, agy_dir, antigravity_args=("--settings", "/etc/x.json"), runner_cls=Capturing,
+    )
+    cmd = runner.commands[-1][0]
+    # The operator's own value passes through unchanged, as before #2220.
+    assert cmd[cmd.index("--settings") + 1] == "/etc/x.json"
+    assert seen and seen[0]["toolPermission"] == "strict"
     assert settings_path.read_text(encoding="utf-8") == original
 
 
@@ -595,18 +700,23 @@ def test_auth_evidence_keeps_its_route_over_a_denial(tmp_path, returncode):
     assert dispatched == [GEM]
 
 
-def test_capture_diagnostics_keep_the_tooling_route_over_a_denial(tmp_path):
+@pytest.mark.parametrize("returncode", [0, 1], ids=["exit-0", "exit-1"])
+@pytest.mark.parametrize("mode", ["envelope", "plain"])
+def test_capture_diagnostics_keep_the_tooling_route_over_a_denial(tmp_path, returncode, mode):
     def capture_failed(model):
-        result = _denied_result(model, 1, mode="plain")
-        command = CommandResult(["agy"], Path("."), AGY_DENIAL_TEXT, "", 1,
+        result = _denied_result(model, returncode, mode=mode)
+        command = CommandResult(["agy"], Path("."), AGY_DENIAL_TEXT, "", returncode,
                                 capture_diagnostics=("capture_read_failed:OSError: injected",))
         return AgentResult(**{**result.__dict__, "command_result": command, "containment": None})
 
     results = [capture_failed, lambda m: _answer_result(m)]
-    response, error, _dispatched, transitions, logs = _routed_turn(tmp_path, results)
+    response, error, dispatched, transitions, logs = _routed_turn(tmp_path, results)
     assert error is None
     assert not any("antigravity_tool_denied" in line for line in logs)
+    # A retryable tooling failure: same-model retry, no format accounting.
+    assert dispatched == [GEM, GEM]
     assert transitions and transitions[0]["format_failure"] is False
+    assert transitions[0]["retryable"] is True
 
 
 def test_plain_empty_response_without_denials_keeps_its_behaviour(tmp_path):
@@ -648,3 +758,5 @@ def test_new_categories_render_in_history_and_suggestions():
     assert classify_failure_category("antigravity_turn_registry_unavailable") == "settings-lock"
     assert "refused a tool" in _failure_suggestion("antigravity_tool_denied", "", "Antigravity")
     assert "turn registry" in _failure_suggestion("antigravity_turn_registry_unavailable", "", "Antigravity")
+    assert classify_failure_category("antigravity_reviewer_setup_failed") == "agent-unavailable"
+    assert "read-only git wrapper" in _failure_suggestion("antigravity_reviewer_setup_failed", "", "Antigravity")

@@ -1110,6 +1110,11 @@ def _failure_suggestion(
             "Suggestion: check that the agy turn registry beside "
             "~/.gemini/antigravity-cli/settings.json is writable, then re-run the same command."
         )
+    if category == "antigravity_reviewer_setup_failed":
+        return (
+            "Suggestion: check that the agent-loop scratch directory is writable (the "
+            "read-only git wrapper is installed there), then re-run the same command."
+        )
     if category == "self-update-interruption":
         if agent_name.lower() == "claude":
             return "Suggestion: wait for the Claude Code self-update to finish, then re-run."
@@ -1264,6 +1269,11 @@ def _format_invalid_agent_response_error(
         category_hint = (
             " Failure category: antigravity_turn_registry_unavailable (the agy turn could not "
             "join the host-wide turn registry, so agy was not launched; rerun may succeed)."
+        )
+    elif category == "antigravity_reviewer_setup_failed":
+        category_hint = (
+            " Failure category: antigravity_reviewer_setup_failed (the restricted reviewer turn "
+            "could not be set up, so agy was not launched)."
         )
     elif category == "unsupported_effort":
         category_hint = (

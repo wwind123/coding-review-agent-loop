@@ -1282,18 +1282,29 @@ empty-allowlist policy.
 
 - **Per-run settings.** When `agy --help` advertises `--settings` (probed once,
   sharing the structured-output help cache), the policy is passed as one inline
-  `--settings` JSON object and the shared `settings.json` is never written, so
-  a reviewer takes neither the host-wide settings lock nor the
-  `settings.json` rewrite. An operator `--antigravity-arg=--settings` must be a
+  `--settings` JSON object, so a reviewer takes neither the host-wide settings
+  lock nor a `settings.json` rewrite. `semantic-dedupe` passes its strict
+  policy the same way on such an agy (falling back to the locked rewrite only
+  when an operator `--settings` value cannot be merged), so agent-loop never
+  writes the shared file there and no locked rewrite can race a lock-free
+  turn. agy itself may still rewrite the operator's file at start-up: the
+  1.5.20 probe left a well-formed file byte- and mtime-identical but rewrote
+  one holding a value agy drops (`agentMode: "auto"`). That rewrite is agy
+  normalizing the operator's own content, never the per-run policy. An
+  operator `--antigravity-arg=--settings` must be a
   single inline JSON object: it is merged underneath the policy, with
   `toolPermission`, `agentMode`, `allowNonWorkspaceAccess` and `permissions`
   replaced whole (logged). A file path, non-JSON, non-object or repeated value,
   or any operator `--settings` on an agy without the flag, refuses the turn
   before launch. Operator `--mode` and `--dangerously-skip-permissions` are
   removed from reviewer argv.
-- **Fallback.** On an agy without `--settings`, the policy is merged into the
-  shared `settings.json` under the exclusive settings lock and the original is
-  restored (or the file removed when it did not exist) in a `finally` path.
+- **Fallback.** On an agy without `--settings`, the reviewer or
+  `semantic-dedupe` policy is merged into the shared `settings.json` under the
+  exclusive settings lock and the original is restored (or the file removed
+  when it did not exist) in a `finally` path.
+- **Setup failure.** When the read-only git wrapper cannot be installed, the
+  reviewer turn fails before agy starts with the non-retried category
+  `antigravity_reviewer_setup_failed`; no policy without the wrapper is built.
 - **Git reads.** Reviewers read diffs through `agent-loop-review-git`, a
   content-addressed launcher outside the checkout that runs the tool's own
   module with `python -I`. It accepts only `diff`, `show`, `log` and `status`
@@ -1310,8 +1321,10 @@ empty-allowlist policy.
   fails with category `antigravity_tool_denied`. Unlike an empty response it is
   a format failure: it retries the same model, then moves along the chain
   through the [format fallback](#quota-groups-and-fallback), with no re-ask
-  and no repair. Timeout, quota, capacity, auth and runner retry signals take
-  precedence.
+  and no repair. Timeout, quota, capacity, auth and runner retry signals
+  (including capture diagnostics, at any exit status) take precedence. agy's
+  denial text is not an answer, so a denial-only attempt still reads its own
+  agy log, and an executor `429` there takes the quota path.
 - **Turn registry and log attribution.** Every agy turn registers in a
   host-wide `settings.json.turns.d/` directory before spawn and leaves it
   after exit. The silent-quota log lookup claims a log only for a turn that
@@ -1319,11 +1332,17 @@ empty-allowlist policy.
   is logged as `unattributable: overlapping agy turn` and keeps the ordinary
   path. A failed registration (`antigravity_turn_registry_unavailable`)
   prevents launch and is retried once in place.
-- **Probe.** `scripts/agy_reviewer_policy_probe.py` runs the policy against the
-  installed agy in an isolated `HOME` (clean and with a permissive shared
-  settings file) and records reads that must succeed and writes, deletes,
-  helpers and chained shell forms that must be refused, in
-  `tests/fixtures/agy_policy_probe/probe.json`. Rerun it after an agy upgrade.
+- **Probe.** `scripts/agy_reviewer_policy_probe.py` runs the reviewer and
+  `semantic-dedupe` policies against the installed agy in an isolated `HOME`
+  (clean, with a permissive shared settings file, and with an operator-shaped
+  one whose bytes and mtime are compared) and records reads that must succeed
+  and writes, deletes, helpers and chained shell forms that must be refused,
+  in `tests/fixtures/agy_policy_probe/probe.json`. A refused case passes only
+  with tool-authored proof that the operation was attempted and refused
+  (agy's `denied_actions` beside a recorded tool call, a permission-check
+  error in agy's own transcript, or the wrapper's refusal), after a clean
+  start (exit 0, `SUCCESS` envelope); otherwise it is `inconclusive` and the
+  probe exits nonzero. Rerun it after an agy upgrade.
 
 ## Architecture
 
