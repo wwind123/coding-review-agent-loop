@@ -1371,3 +1371,47 @@ def test_json_mode_silent_envelope_still_reads_the_agy_log(tmp_path, monkeypatch
     assert repairs == []
     assert any("treating as quota exhaustion" in line for line in logs)
     assert not any("no recoverable structured payload" in line for line in logs)
+
+
+# --- Lock-free --settings reviewer keeps silent-quota evidence (#2220) ------
+
+_HELP_WITH_SETTINGS = "--output-format string\n--json-schema string\n--settings string\n"
+
+
+@pytest.mark.parametrize("json_mode", [True, False], ids=["json-envelope", "plain-warning"])
+def test_lone_settings_reviewer_keeps_silent_quota_evidence(
+    tmp_path, monkeypatch, _isolated_agy_log_dir, json_mode
+):
+    """`silent-quota-lockfree-alone`: a reviewer passing --settings takes no
+    settings lock, yet with no overlapping registered agy turn its silent
+    attempt still reads the agy-log 429 and takes the quota path."""
+    from coding_review_agent_loop.agents import antigravity_structured
+
+    antigravity_structured.reset_structured_output_capability_cache()
+    help_text = _HELP_WITH_SETTINGS if json_mode else "--settings string\n"
+    monkeypatch.setattr(antigravity_structured, "_probe_agy_help", lambda runner, config: help_text)
+    if json_mode:
+        silent = _json_envelope(AGY_SILENT_WARNING, status="ERROR", response="")
+        success = _json_envelope(status="SUCCESS", response=structured_pr_review())
+    else:
+        silent = AGY_SILENT_WARNING
+        success = f"{PUBLIC_RESPONSE_MARKER}\n{structured_pr_review()}"
+    runner = AgyLogRunner(
+        antigravity_outputs=[(silent, 0), (success, 0)], log_dir=_isolated_agy_log_dir,
+        agy_logs=[AGY_429_LOG, None],
+    )
+    settings_path = _live_agy()._antigravity_settings_path()
+    with workdir_claims.workdir_claim_scope():
+        response, error, models, logs, repairs = _review_turn(
+            tmp_path, [], models=(GEM1, OPUS), runner=runner,
+        )
+        assert _gemini_marked()
+    assert error is None and response.model_used == OPUS
+    assert models == [GEM1, OPUS]
+    assert repairs == []
+    assert any("treating as quota exhaustion" in line for line in logs)
+    cmds = [c for c, _cwd in runner.commands if c[:1] == ["agy"]]
+    assert cmds and all("--settings" in c for c in cmds)
+    # The lock-free path never created or flocked the shared settings lock.
+    assert not settings_path.with_suffix(".json.lock").exists()
+    assert not settings_path.exists()

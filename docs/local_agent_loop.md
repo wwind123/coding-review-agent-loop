@@ -1266,6 +1266,65 @@ overrides `agy`'s own five-minute print-mode default so long turns are not
 cut short. Override it per run, e.g. `--antigravity-print-timeout-seconds
 1800`.
 
+### Restricted reviewer turns
+
+Antigravity reviewer turns run on a stock `agy` under a restricted per-turn
+policy (#2220). The reviewer gets `toolPermission: request-review`, the
+Default agent mode (`agentMode: ""`; headless agy otherwise runs Auto mode),
+`allowNonWorkspaceAccess: false`, a shell allow list of `ls`, `cat`, `head`
+and `agent-loop-review-git`, and `write_file`/`edit_file` deny rules for every
+root a reviewer could reach: `/`, `/tmp`, the temp directory, `HOME`, the
+checkout (configured and resolved), its git common directory, the response
+root and the wrapper's launcher directory. Strict mode is not used for
+reviewers because it refuses native file reads. Coder turns get no policy and
+keep `--dangerously-skip-permissions`; `semantic-dedupe` keeps the strict
+empty-allowlist policy.
+
+- **Per-run settings.** When `agy --help` advertises `--settings` (probed once,
+  sharing the structured-output help cache), the policy is passed as one inline
+  `--settings` JSON object and the shared `settings.json` is never written, so
+  a reviewer takes neither the host-wide settings lock nor the
+  `settings.json` rewrite. An operator `--antigravity-arg=--settings` must be a
+  single inline JSON object: it is merged underneath the policy, with
+  `toolPermission`, `agentMode`, `allowNonWorkspaceAccess` and `permissions`
+  replaced whole (logged). A file path, non-JSON, non-object or repeated value,
+  or any operator `--settings` on an agy without the flag, refuses the turn
+  before launch. Operator `--mode` and `--dangerously-skip-permissions` are
+  removed from reviewer argv.
+- **Fallback.** On an agy without `--settings`, the policy is merged into the
+  shared `settings.json` under the exclusive settings lock and the original is
+  restored (or the file removed when it did not exist) in a `finally` path.
+- **Git reads.** Reviewers read diffs through `agent-loop-review-git`, a
+  content-addressed launcher outside the checkout that runs the tool's own
+  module with `python -I`. It accepts only `diff`, `show`, `log` and `status`
+  with a fixed option set (no `--output`, external diff, textconv, signature
+  or `-c`/`--git-dir`/`-C` forms) and runs git through the confined local git
+  runner with `--no-optional-locks`. Anything else exits 2 with the allowed
+  forms. The reviewer prompt names `agent-loop-review-git diff
+  origin/<base>...HEAD`, the native file read tool, `ls`, `cat` and `head`.
+- **Answer channel.** A reviewer has no response file (every write is
+  denied); it answers on stdout after the response marker, or in the
+  structured envelope.
+- **Denied actions.** When agy refuses a tool (envelope `denied_actions`, or
+  its headless "auto-denied" text) and the turn produced no answer, the turn
+  fails with category `antigravity_tool_denied`. Unlike an empty response it is
+  a format failure: it retries the same model, then moves along the chain
+  through the [format fallback](#quota-groups-and-fallback), with no re-ask
+  and no repair. Timeout, quota, capacity, auth and runner retry signals take
+  precedence.
+- **Turn registry and log attribution.** Every agy turn registers in a
+  host-wide `settings.json.turns.d/` directory before spawn and leaves it
+  after exit. The silent-quota log lookup claims a log only for a turn that
+  was alone at registration and saw no other turn by exit; an overlapping turn
+  is logged as `unattributable: overlapping agy turn` and keeps the ordinary
+  path. A failed registration (`antigravity_turn_registry_unavailable`)
+  prevents launch and is retried once in place.
+- **Probe.** `scripts/agy_reviewer_policy_probe.py` runs the policy against the
+  installed agy in an isolated `HOME` (clean and with a permissive shared
+  settings file) and records reads that must succeed and writes, deletes,
+  helpers and chained shell forms that must be refused, in
+  `tests/fixtures/agy_policy_probe/probe.json`. Rerun it after an agy upgrade.
+
 ## Architecture
 
 The canonical [architecture overview](../ARCHITECTURE.md) describes component

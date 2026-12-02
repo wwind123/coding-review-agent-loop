@@ -24,6 +24,7 @@ from .errors import (
     AgentInvocationError,
     AgentLoopError,
     AgentSettingsLockWaitTimeout,
+    AntigravityTurnRegistryUnavailable,
     DeterministicPlanValidationExhaustion,
     PreservedUnsatisfiedResponse,
     NonRepairableEvidenceRejection,
@@ -140,6 +141,35 @@ from .architecture_contract import (
     _missing_judgement_field_reask_prompt,
     _ArchitectureImpactContractUnsatisfied,
 )
+
+
+ANTIGRAVITY_TOOL_DENIED_CATEGORY = "antigravity_tool_denied"
+
+
+def _antigravity_denial_only(result: AgentResult) -> bool:
+    """agy refused at least one tool action and the turn produced no answer (#2220)."""
+    return bool(getattr(result, "antigravity_denied_actions", ())) and not getattr(
+        result, "has_antigravity_answer", True
+    )
+
+
+def _antigravity_tool_denied_verdict(result: AgentResult) -> tuple[str, str, str, bool, bool]:
+    """(error, classification text, category, should_retry, format_failure).
+
+    A refusal is model disobedience of the prompt's command rule, not a
+    configuration or provider fault, so it is a format failure: the #2029
+    per-model format accounting retries the model, then falls back to the
+    next one.  The message names every refused action.  Classification reads
+    only this tool-authored text, never model prose.
+    """
+    from .agents.antigravity_policy import describe_denied_actions
+
+    names = describe_denied_actions(tuple(result.antigravity_denied_actions))
+    message = (
+        f"Antigravity refused tool action(s) {names} and the turn ended with no answer "
+        f"({ANTIGRAVITY_TOOL_DENIED_CATEGORY})"
+    )
+    return message, message, ANTIGRAVITY_TOOL_DENIED_CATEGORY, True, True
 
 
 def _new_usage_context(config: AgentLoopConfig) -> RunUsageContext:
@@ -1491,18 +1521,24 @@ def _run_validated_agent_in_scope(
                     **invocation_kwargs,
                 )
                 break
-            except AgentSettingsLockWaitTimeout as exc:
-                # Host-wide lock contention, not a model or turn failure: one
-                # dedicated in-place re-wait that consumes no agent_max_retries,
-                # fallback or quota state, and runs no repair (#1400). A second
-                # expiry propagates as a transient AgentInvocationError.
+            except (AgentSettingsLockWaitTimeout, AntigravityTurnRegistryUnavailable) as exc:
+                # Host-wide lock contention or a failed agy turn-registry
+                # registration (#2220), not a model or turn failure: agy was
+                # never launched.  One dedicated in-place retry that consumes
+                # no agent_max_retries, fallback or quota state, and runs no
+                # repair (#1400). A second failure propagates as the typed
+                # AgentInvocationError.
                 if settings_lock_retry_used:
                     raise
                 settings_lock_retry_used = True
                 log(
                     config,
-                    f"{agent_name}: shared agy settings lock wait expired ({exc}); "
-                    "retrying the lock wait once",
+                    f"{agent_name}: "
+                    + (
+                        f"shared agy settings lock wait expired ({exc}); retrying the lock wait once"
+                        if isinstance(exc, AgentSettingsLockWaitTimeout)
+                        else f"agy turn registry unavailable ({exc}); retrying the turn once"
+                    ),
                 )
         # The active evidence acquisition (#2066): the latest dispatch whose
         # instruction allowed test runs -- a primary or ordinary-retry
@@ -1995,6 +2031,25 @@ def _run_validated_agent_in_scope(
                 # but yields to typed runner retry decisions (#1226, #1598).
                 should_retry = False
                 last_failure_category = "non-retryable"
+            elif (
+                backend_agent == "antigravity"
+                and not target_exec_retryable
+                and not replacement_stability_failed
+                and not (result.command_result and result.command_result.capture_diagnostics)
+                and _antigravity_denial_only(result)
+            ):
+                # agy refused a tool and ended the turn with no answer
+                # (#2220); no higher-precedence signal fired above.
+                (
+                    last_error, classification_text, last_failure_category,
+                    should_retry, format_failure,
+                ) = _antigravity_tool_denied_verdict(result)
+                last_classification_text = classification_text
+                capacity = None
+                provider_capacity = False
+                if usage_record is not None:
+                    usage_record.validation_status = "invalid"
+                log(config, f"{agent_name}: {last_error}; no re-ask or repair (format failure)")
         elif (
             backend_agent == "antigravity"
             and antigravity_structured_kind is not None
@@ -2016,6 +2071,41 @@ def _run_validated_agent_in_scope(
             if usage_record is not None:
                 usage_record.validation_status = "invalid"
             log(config, f"{agent_name}: {diagnostic}; no repair (format failure)")
+        elif backend_agent == "antigravity" and _antigravity_denial_only(result):
+            # Zero exit, agy refused a tool and the turn has no answer channel
+            # (#2220).  Capacity and auth evidence keep the empty-response
+            # route; otherwise the refusal is model disobedience of the
+            # command rule: a format failure with no re-ask and no repair.
+            classification_text, provider_verdict = _agent_failure_classification(
+                result, phase="empty"
+            )
+            capacity = classify_antigravity_capacity(
+                classification_text,
+                returncode=result.returncode,
+                empty_response=True,
+                signatures=config.antigravity_quota_signatures,
+            )
+            provider_capacity = bool(capacity and capacity.is_capacity)
+            if provider_capacity:
+                last_error = "agent response was empty"
+                last_classification_text = classification_text
+                should_retry = True
+                last_failure_category = "transient"
+            elif capacity is not None and capacity.auth_failure and not replacement_stability_failed:
+                last_error = "agent response was empty"
+                last_classification_text = classification_text
+                should_retry = False
+                last_failure_category = "non-retryable"
+            else:
+                (
+                    last_error, classification_text, last_failure_category,
+                    should_retry, format_failure,
+                ) = _antigravity_tool_denied_verdict(result)
+                last_classification_text = classification_text
+                capacity = None
+                if usage_record is not None:
+                    usage_record.validation_status = "invalid"
+                log(config, f"{agent_name}: {last_error}; no re-ask or repair (format failure)")
         elif not text.strip():
             last_error = "agent response was empty"
             classification_text, provider_verdict = _agent_failure_classification(

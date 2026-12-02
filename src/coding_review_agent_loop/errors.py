@@ -554,6 +554,18 @@ class AgentSettingsLockWaitTimeout(AgentInvocationError):
         self.holder_turn_bound_seconds = holder_turn_bound_seconds
         self.waited_seconds = waited_seconds
 
+class AntigravityTurnRegistryUnavailable(AgentInvocationError):
+    """An agy turn could not join the host-wide turn registry (#2220).
+
+    Raised before agy is spawned, so no turn ran.  Like settings-lock
+    contention this is a transient, host-local coordination failure: the
+    validated turn retries it in place once before failing the seat.
+    """
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, failure_category="antigravity_turn_registry_unavailable")
+
+
 class QuotaResetExceededError(AgentLoopError):
     """Raised when a rate-limit reset time exceeds the auto-retry threshold.
 

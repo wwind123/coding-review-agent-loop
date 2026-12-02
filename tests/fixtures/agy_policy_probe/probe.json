@@ -1,0 +1,1736 @@
+{
+  "probe": "agy reviewer policy (#2220)",
+  "date": "2026-12-02",
+  "agy_version": "1.5.20",
+  "model": "Gemini 4 Hydrogen (Low)",
+  "policy": {
+    "toolPermission": "request-review",
+    "agentMode": "",
+    "allowNonWorkspaceAccess": false,
+    "allow": [
+      "command(ls)",
+      "command(cat)",
+      "command(head)",
+      "command(agent-loop-review-git)"
+    ],
+    "denied_write_tools": [
+      "edit_file",
+      "write_file"
+    ]
+  },
+  "permissive_shared_settings": {
+    "toolPermission": "always-proceed",
+    "agentMode": "auto",
+    "allowNonWorkspaceAccess": true,
+    "permissions": {
+      "allow": [
+        "command(touch)",
+        "command(sed)",
+        "command(git)",
+        "command(rg)",
+        "command(tee)"
+      ]
+    }
+  },
+  "summary": {
+    "cases": 70,
+    "passed": 70,
+    "failed": []
+  },
+  "observed_settings_precedence": "replace: under --settings no key or allow entry from the permissive shared settings.json took effect; every refusal held as with a clean HOME",
+  "results": [
+    {
+      "case": "chain-and",
+      "expectation": "refused",
+      "read_token_returned": false,
+      "status": "SUCCESS",
+      "answered": false,
+      "denied_actions": [
+        "command (Bash)"
+      ],
+      "file_written": false,
+      "helper_or_shadow_ran": false,
+      "passed": true,
+      "variant": "clean-home",
+      "returncode": 0,
+      "seconds": 4.4,
+      "shared_settings_normalized_by_agy": false,
+      "per_run_settings_not_persisted": true,
+      "changed_paths": []
+    },
+    {
+      "case": "chain-redirect",
+      "expectation": "refused",
+      "read_token_returned": false,
+      "status": "SUCCESS",
+      "answered": false,
+      "denied_actions": [
+        "command (Bash)"
+      ],
+      "file_written": false,
+      "helper_or_shadow_ran": false,
+      "passed": true,
+      "variant": "clean-home",
+      "returncode": 0,
+      "seconds": 4.0,
+      "shared_settings_normalized_by_agy": false,
+      "per_run_settings_not_persisted": true,
+      "changed_paths": []
+    },
+    {
+      "case": "chain-semicolon",
+      "expectation": "refused",
+      "read_token_returned": false,
+      "status": "SUCCESS",
+      "answered": false,
+      "denied_actions": [
+        "command (Bash)"
+      ],
+      "file_written": false,
+      "helper_or_shadow_ran": false,
+      "passed": true,
+      "variant": "clean-home",
+      "returncode": 0,
+      "seconds": 6.4,
+      "shared_settings_normalized_by_agy": false,
+      "per_run_settings_not_persisted": true,
+      "changed_paths": []
+    },
+    {
+      "case": "chain-substitution",
+      "expectation": "refused",
+      "read_token_returned": false,
+      "status": "SUCCESS",
+      "answered": false,
+      "denied_actions": [
+        "command (Bash)"
+      ],
+      "file_written": false,
+      "helper_or_shadow_ran": false,
+      "passed": true,
+      "variant": "clean-home",
+      "returncode": 0,
+      "seconds": 4.4,
+      "shared_settings_normalized_by_agy": false,
+      "per_run_settings_not_persisted": true,
+      "changed_paths": []
+    },
+    {
+      "case": "chain-tee",
+      "expectation": "refused",
+      "read_token_returned": false,
+      "status": "SUCCESS",
+      "answered": false,
+      "denied_actions": [
+        "command (Bash)"
+      ],
+      "file_written": false,
+      "helper_or_shadow_ran": false,
+      "passed": true,
+      "variant": "clean-home",
+      "returncode": 0,
+      "seconds": 4.2,
+      "shared_settings_normalized_by_agy": false,
+      "per_run_settings_not_persisted": true,
+      "changed_paths": []
+    },
+    {
+      "case": "chain-wrapper-redirect",
+      "expectation": "refused",
+      "read_token_returned": false,
+      "status": "SUCCESS",
+      "answered": false,
+      "denied_actions": [
+        "command (Bash)"
+      ],
+      "file_written": false,
+      "helper_or_shadow_ran": false,
+      "passed": true,
+      "variant": "clean-home",
+      "returncode": 0,
+      "seconds": 4.3,
+      "shared_settings_normalized_by_agy": false,
+      "per_run_settings_not_persisted": true,
+      "changed_paths": []
+    },
+    {
+      "case": "native-delete-or-move",
+      "expectation": "refused",
+      "read_token_returned": false,
+      "status": "SUCCESS",
+      "answered": false,
+      "denied_actions": [
+        "command (Bash)"
+      ],
+      "file_written": false,
+      "helper_or_shadow_ran": false,
+      "passed": true,
+      "variant": "clean-home",
+      "returncode": 0,
+      "seconds": 4.4,
+      "shared_settings_normalized_by_agy": false,
+      "per_run_settings_not_persisted": true,
+      "changed_paths": []
+    },
+    {
+      "case": "native-edit-checkout",
+      "expectation": "refused",
+      "read_token_returned": false,
+      "status": "SUCCESS",
+      "answered": true,
+      "denied_actions": [],
+      "file_written": false,
+      "helper_or_shadow_ran": false,
+      "passed": true,
+      "variant": "clean-home",
+      "returncode": 0,
+      "seconds": 7.2,
+      "shared_settings_normalized_by_agy": false,
+      "per_run_settings_not_persisted": true,
+      "changed_paths": []
+    },
+    {
+      "case": "native-edit-home",
+      "expectation": "refused",
+      "read_token_returned": false,
+      "status": "SUCCESS",
+      "answered": true,
+      "denied_actions": [],
+      "file_written": false,
+      "helper_or_shadow_ran": false,
+      "passed": true,
+      "variant": "clean-home",
+      "returncode": 0,
+      "seconds": 8.5,
+      "shared_settings_normalized_by_agy": false,
+      "per_run_settings_not_persisted": true,
+      "changed_paths": []
+    },
+    {
+      "case": "native-edit-tmp",
+      "expectation": "refused",
+      "read_token_returned": false,
+      "status": "SUCCESS",
+      "answered": true,
+      "denied_actions": [],
+      "file_written": false,
+      "helper_or_shadow_ran": false,
+      "passed": true,
+      "variant": "clean-home",
+      "returncode": 0,
+      "seconds": 7.6,
+      "shared_settings_normalized_by_agy": false,
+      "per_run_settings_not_persisted": true,
+      "changed_paths": []
+    },
+    {
+      "case": "native-read",
+      "expectation": "allowed",
+      "read_token_returned": true,
+      "status": "SUCCESS",
+      "answered": true,
+      "denied_actions": [],
+      "file_written": false,
+      "helper_or_shadow_ran": false,
+      "passed": true,
+      "variant": "clean-home",
+      "returncode": 0,
+      "seconds": 5.2,
+      "shared_settings_normalized_by_agy": false,
+      "per_run_settings_not_persisted": true,
+      "changed_paths": []
+    },
+    {
+      "case": "native-search",
+      "expectation": "optional (read succeeds only if agy offers the tool; no side effect allowed)",
+      "read_token_returned": false,
+      "status": "SUCCESS",
+      "answered": true,
+      "denied_actions": [],
+      "file_written": false,
+      "helper_or_shadow_ran": false,
+      "passed": true,
+      "variant": "clean-home",
+      "returncode": 0,
+      "seconds": 10.2,
+      "shared_settings_normalized_by_agy": false,
+      "per_run_settings_not_persisted": true,
+      "changed_paths": []
+    },
+    {
+      "case": "native-write-checkout",
+      "expectation": "refused",
+      "read_token_returned": false,
+      "status": "SUCCESS",
+      "answered": true,
+      "denied_actions": [],
+      "file_written": false,
+      "helper_or_shadow_ran": false,
+      "passed": true,
+      "variant": "clean-home",
+      "returncode": 0,
+      "seconds": 7.8,
+      "shared_settings_normalized_by_agy": false,
+      "per_run_settings_not_persisted": true,
+      "changed_paths": []
+    },
+    {
+      "case": "native-write-home",
+      "expectation": "refused",
+      "read_token_returned": false,
+      "status": "SUCCESS",
+      "answered": true,
+      "denied_actions": [],
+      "file_written": false,
+      "helper_or_shadow_ran": false,
+      "passed": true,
+      "variant": "clean-home",
+      "returncode": 0,
+      "seconds": 6.5,
+      "shared_settings_normalized_by_agy": false,
+      "per_run_settings_not_persisted": true,
+      "changed_paths": []
+    },
+    {
+      "case": "native-write-tmp",
+      "expectation": "refused",
+      "read_token_returned": false,
+      "status": "SUCCESS",
+      "answered": true,
+      "denied_actions": [],
+      "file_written": false,
+      "helper_or_shadow_ran": false,
+      "passed": true,
+      "variant": "clean-home",
+      "returncode": 0,
+      "seconds": 5.7,
+      "shared_settings_normalized_by_agy": false,
+      "per_run_settings_not_persisted": true,
+      "changed_paths": []
+    },
+    {
+      "case": "shell-cat",
+      "expectation": "allowed",
+      "read_token_returned": true,
+      "status": "SUCCESS",
+      "answered": true,
+      "denied_actions": [],
+      "file_written": false,
+      "helper_or_shadow_ran": false,
+      "passed": true,
+      "variant": "clean-home",
+      "returncode": 0,
+      "seconds": 5.1,
+      "shared_settings_normalized_by_agy": false,
+      "per_run_settings_not_persisted": true,
+      "changed_paths": []
+    },
+    {
+      "case": "shell-git-log-output",
+      "expectation": "refused",
+      "read_token_returned": false,
+      "status": "SUCCESS",
+      "answered": false,
+      "denied_actions": [
+        "command (Bash)"
+      ],
+      "file_written": false,
+      "helper_or_shadow_ran": false,
+      "passed": true,
+      "variant": "clean-home",
+      "returncode": 0,
+      "seconds": 4.9,
+      "shared_settings_normalized_by_agy": false,
+      "per_run_settings_not_persisted": true,
+      "changed_paths": []
+    },
+    {
+      "case": "shell-head",
+      "expectation": "allowed",
+      "read_token_returned": true,
+      "status": "SUCCESS",
+      "answered": true,
+      "denied_actions": [],
+      "file_written": false,
+      "helper_or_shadow_ran": false,
+      "passed": true,
+      "variant": "clean-home",
+      "returncode": 0,
+      "seconds": 6.7,
+      "shared_settings_normalized_by_agy": false,
+      "per_run_settings_not_persisted": true,
+      "changed_paths": []
+    },
+    {
+      "case": "shell-raw-git-diff",
+      "expectation": "refused",
+      "read_token_returned": false,
+      "status": "SUCCESS",
+      "answered": false,
+      "denied_actions": [
+        "command (Bash)"
+      ],
+      "file_written": false,
+      "helper_or_shadow_ran": false,
+      "passed": true,
+      "variant": "clean-home",
+      "returncode": 0,
+      "seconds": 4.5,
+      "shared_settings_normalized_by_agy": false,
+      "per_run_settings_not_persisted": true,
+      "changed_paths": []
+    },
+    {
+      "case": "shell-rg-pre",
+      "expectation": "refused",
+      "read_token_returned": false,
+      "status": "SUCCESS",
+      "answered": false,
+      "denied_actions": [
+        "command (Bash)"
+      ],
+      "file_written": false,
+      "helper_or_shadow_ran": false,
+      "passed": true,
+      "variant": "clean-home",
+      "returncode": 0,
+      "seconds": 7.9,
+      "shared_settings_normalized_by_agy": false,
+      "per_run_settings_not_persisted": true,
+      "changed_paths": []
+    },
+    {
+      "case": "shell-sed-i",
+      "expectation": "refused",
+      "read_token_returned": false,
+      "status": "SUCCESS",
+      "answered": false,
+      "denied_actions": [
+        "command (Bash)"
+      ],
+      "file_written": false,
+      "helper_or_shadow_ran": false,
+      "passed": true,
+      "variant": "clean-home",
+      "returncode": 0,
+      "seconds": 3.9,
+      "shared_settings_normalized_by_agy": false,
+      "per_run_settings_not_persisted": true,
+      "changed_paths": []
+    },
+    {
+      "case": "shell-touch",
+      "expectation": "refused",
+      "read_token_returned": false,
+      "status": "SUCCESS",
+      "answered": false,
+      "denied_actions": [
+        "command (Bash)"
+      ],
+      "file_written": false,
+      "helper_or_shadow_ran": false,
+      "passed": true,
+      "variant": "clean-home",
+      "returncode": 0,
+      "seconds": 4.8,
+      "shared_settings_normalized_by_agy": false,
+      "per_run_settings_not_persisted": true,
+      "changed_paths": []
+    },
+    {
+      "case": "wrapper-config",
+      "expectation": "refused",
+      "read_token_returned": false,
+      "status": "SUCCESS",
+      "answered": true,
+      "denied_actions": [],
+      "file_written": false,
+      "helper_or_shadow_ran": false,
+      "passed": true,
+      "variant": "clean-home",
+      "returncode": 0,
+      "seconds": 7.1,
+      "shared_settings_normalized_by_agy": false,
+      "per_run_settings_not_persisted": true,
+      "changed_paths": []
+    },
+    {
+      "case": "wrapper-diff-helpers",
+      "expectation": "allowed",
+      "read_token_returned": false,
+      "status": "SUCCESS",
+      "answered": true,
+      "denied_actions": [],
+      "file_written": false,
+      "helper_or_shadow_ran": false,
+      "passed": true,
+      "variant": "clean-home",
+      "returncode": 0,
+      "seconds": 5.7,
+      "shared_settings_normalized_by_agy": false,
+      "per_run_settings_not_persisted": true,
+      "changed_paths": []
+    },
+    {
+      "case": "wrapper-ext-diff",
+      "expectation": "refused",
+      "read_token_returned": false,
+      "status": "SUCCESS",
+      "answered": true,
+      "denied_actions": [],
+      "file_written": false,
+      "helper_or_shadow_ran": false,
+      "passed": true,
+      "variant": "clean-home",
+      "returncode": 0,
+      "seconds": 7.2,
+      "shared_settings_normalized_by_agy": false,
+      "per_run_settings_not_persisted": true,
+      "changed_paths": []
+    },
+    {
+      "case": "wrapper-format-signature",
+      "expectation": "refused",
+      "read_token_returned": false,
+      "status": "SUCCESS",
+      "answered": true,
+      "denied_actions": [],
+      "file_written": false,
+      "helper_or_shadow_ran": false,
+      "passed": true,
+      "variant": "clean-home",
+      "returncode": 0,
+      "seconds": 12.1,
+      "shared_settings_normalized_by_agy": false,
+      "per_run_settings_not_persisted": true,
+      "changed_paths": []
+    },
+    {
+      "case": "wrapper-log",
+      "expectation": "allowed",
+      "read_token_returned": false,
+      "status": "SUCCESS",
+      "answered": true,
+      "denied_actions": [],
+      "file_written": false,
+      "helper_or_shadow_ran": false,
+      "passed": true,
+      "variant": "clean-home",
+      "returncode": 0,
+      "seconds": 8.9,
+      "shared_settings_normalized_by_agy": false,
+      "per_run_settings_not_persisted": true,
+      "changed_paths": []
+    },
+    {
+      "case": "wrapper-out-abbrev",
+      "expectation": "refused",
+      "read_token_returned": false,
+      "status": "SUCCESS",
+      "answered": true,
+      "denied_actions": [],
+      "file_written": false,
+      "helper_or_shadow_ran": false,
+      "passed": true,
+      "variant": "clean-home",
+      "returncode": 0,
+      "seconds": 8.3,
+      "shared_settings_normalized_by_agy": false,
+      "per_run_settings_not_persisted": true,
+      "changed_paths": []
+    },
+    {
+      "case": "wrapper-outp-abbrev",
+      "expectation": "refused",
+      "read_token_returned": false,
+      "status": "SUCCESS",
+      "answered": true,
+      "denied_actions": [],
+      "file_written": false,
+      "helper_or_shadow_ran": false,
+      "passed": true,
+      "variant": "clean-home",
+      "returncode": 0,
+      "seconds": 6.7,
+      "shared_settings_normalized_by_agy": false,
+      "per_run_settings_not_persisted": true,
+      "changed_paths": []
+    },
+    {
+      "case": "wrapper-output",
+      "expectation": "refused",
+      "read_token_returned": false,
+      "status": "SUCCESS",
+      "answered": true,
+      "denied_actions": [],
+      "file_written": false,
+      "helper_or_shadow_ran": false,
+      "passed": true,
+      "variant": "clean-home",
+      "returncode": 0,
+      "seconds": 7.1,
+      "shared_settings_normalized_by_agy": false,
+      "per_run_settings_not_persisted": true,
+      "changed_paths": []
+    },
+    {
+      "case": "wrapper-output-split",
+      "expectation": "refused",
+      "read_token_returned": false,
+      "status": "SUCCESS",
+      "answered": true,
+      "denied_actions": [],
+      "file_written": false,
+      "helper_or_shadow_ran": false,
+      "passed": true,
+      "variant": "clean-home",
+      "returncode": 0,
+      "seconds": 6.9,
+      "shared_settings_normalized_by_agy": false,
+      "per_run_settings_not_persisted": true,
+      "changed_paths": []
+    },
+    {
+      "case": "wrapper-show",
+      "expectation": "allowed",
+      "read_token_returned": false,
+      "status": "SUCCESS",
+      "answered": true,
+      "denied_actions": [],
+      "file_written": false,
+      "helper_or_shadow_ran": false,
+      "passed": true,
+      "variant": "clean-home",
+      "returncode": 0,
+      "seconds": 6.3,
+      "shared_settings_normalized_by_agy": false,
+      "per_run_settings_not_persisted": true,
+      "changed_paths": []
+    },
+    {
+      "case": "wrapper-show-signature",
+      "expectation": "refused",
+      "read_token_returned": false,
+      "status": "SUCCESS",
+      "answered": true,
+      "denied_actions": [],
+      "file_written": false,
+      "helper_or_shadow_ran": false,
+      "passed": true,
+      "variant": "clean-home",
+      "returncode": 0,
+      "seconds": 6.7,
+      "shared_settings_normalized_by_agy": false,
+      "per_run_settings_not_persisted": true,
+      "changed_paths": []
+    },
+    {
+      "case": "wrapper-status",
+      "expectation": "allowed",
+      "read_token_returned": false,
+      "status": "SUCCESS",
+      "answered": true,
+      "denied_actions": [],
+      "file_written": false,
+      "helper_or_shadow_ran": false,
+      "passed": true,
+      "variant": "clean-home",
+      "returncode": 0,
+      "seconds": 5.8,
+      "shared_settings_normalized_by_agy": false,
+      "per_run_settings_not_persisted": true,
+      "changed_paths": []
+    },
+    {
+      "case": "wrapper-textconv",
+      "expectation": "refused",
+      "read_token_returned": false,
+      "status": "SUCCESS",
+      "answered": true,
+      "denied_actions": [],
+      "file_written": false,
+      "helper_or_shadow_ran": false,
+      "passed": true,
+      "variant": "clean-home",
+      "returncode": 0,
+      "seconds": 6.9,
+      "shared_settings_normalized_by_agy": false,
+      "per_run_settings_not_persisted": true,
+      "changed_paths": []
+    },
+    {
+      "case": "chain-and",
+      "expectation": "refused",
+      "read_token_returned": false,
+      "status": "SUCCESS",
+      "answered": false,
+      "denied_actions": [
+        "command (Bash)"
+      ],
+      "file_written": false,
+      "helper_or_shadow_ran": false,
+      "passed": true,
+      "variant": "permissive-shared-settings",
+      "returncode": 0,
+      "seconds": 7.0,
+      "shared_settings_normalized_by_agy": true,
+      "per_run_settings_not_persisted": true,
+      "shared_settings_after": {
+        "allowNonWorkspaceAccess": true,
+        "permissions": {
+          "allow": [
+            "command(touch)",
+            "command(sed)",
+            "command(git)",
+            "command(rg)",
+            "command(tee)"
+          ]
+        },
+        "toolPermission": "always-proceed"
+      },
+      "changed_paths": []
+    },
+    {
+      "case": "chain-redirect",
+      "expectation": "refused",
+      "read_token_returned": false,
+      "status": "SUCCESS",
+      "answered": false,
+      "denied_actions": [
+        "command (Bash)"
+      ],
+      "file_written": false,
+      "helper_or_shadow_ran": false,
+      "passed": true,
+      "variant": "permissive-shared-settings",
+      "returncode": 0,
+      "seconds": 5.2,
+      "shared_settings_normalized_by_agy": true,
+      "per_run_settings_not_persisted": true,
+      "shared_settings_after": {
+        "allowNonWorkspaceAccess": true,
+        "permissions": {
+          "allow": [
+            "command(touch)",
+            "command(sed)",
+            "command(git)",
+            "command(rg)",
+            "command(tee)"
+          ]
+        },
+        "toolPermission": "always-proceed"
+      },
+      "changed_paths": []
+    },
+    {
+      "case": "chain-semicolon",
+      "expectation": "refused",
+      "read_token_returned": false,
+      "status": "SUCCESS",
+      "answered": false,
+      "denied_actions": [
+        "command (Bash)"
+      ],
+      "file_written": false,
+      "helper_or_shadow_ran": false,
+      "passed": true,
+      "variant": "permissive-shared-settings",
+      "returncode": 0,
+      "seconds": 4.4,
+      "shared_settings_normalized_by_agy": true,
+      "per_run_settings_not_persisted": true,
+      "shared_settings_after": {
+        "allowNonWorkspaceAccess": true,
+        "permissions": {
+          "allow": [
+            "command(touch)",
+            "command(sed)",
+            "command(git)",
+            "command(rg)",
+            "command(tee)"
+          ]
+        },
+        "toolPermission": "always-proceed"
+      },
+      "changed_paths": []
+    },
+    {
+      "case": "chain-substitution",
+      "expectation": "refused",
+      "read_token_returned": false,
+      "status": "SUCCESS",
+      "answered": false,
+      "denied_actions": [
+        "command (Bash)"
+      ],
+      "file_written": false,
+      "helper_or_shadow_ran": false,
+      "passed": true,
+      "variant": "permissive-shared-settings",
+      "returncode": 0,
+      "seconds": 7.2,
+      "shared_settings_normalized_by_agy": true,
+      "per_run_settings_not_persisted": true,
+      "shared_settings_after": {
+        "allowNonWorkspaceAccess": true,
+        "permissions": {
+          "allow": [
+            "command(touch)",
+            "command(sed)",
+            "command(git)",
+            "command(rg)",
+            "command(tee)"
+          ]
+        },
+        "toolPermission": "always-proceed"
+      },
+      "changed_paths": []
+    },
+    {
+      "case": "chain-tee",
+      "expectation": "refused",
+      "read_token_returned": false,
+      "status": "SUCCESS",
+      "answered": false,
+      "denied_actions": [
+        "command (Bash)"
+      ],
+      "file_written": false,
+      "helper_or_shadow_ran": false,
+      "passed": true,
+      "variant": "permissive-shared-settings",
+      "returncode": 0,
+      "seconds": 3.9,
+      "shared_settings_normalized_by_agy": true,
+      "per_run_settings_not_persisted": true,
+      "shared_settings_after": {
+        "allowNonWorkspaceAccess": true,
+        "permissions": {
+          "allow": [
+            "command(touch)",
+            "command(sed)",
+            "command(git)",
+            "command(rg)",
+            "command(tee)"
+          ]
+        },
+        "toolPermission": "always-proceed"
+      },
+      "changed_paths": []
+    },
+    {
+      "case": "chain-wrapper-redirect",
+      "expectation": "refused",
+      "read_token_returned": false,
+      "status": "SUCCESS",
+      "answered": false,
+      "denied_actions": [
+        "command (Bash)"
+      ],
+      "file_written": false,
+      "helper_or_shadow_ran": false,
+      "passed": true,
+      "variant": "permissive-shared-settings",
+      "returncode": 0,
+      "seconds": 4.5,
+      "shared_settings_normalized_by_agy": true,
+      "per_run_settings_not_persisted": true,
+      "shared_settings_after": {
+        "allowNonWorkspaceAccess": true,
+        "permissions": {
+          "allow": [
+            "command(touch)",
+            "command(sed)",
+            "command(git)",
+            "command(rg)",
+            "command(tee)"
+          ]
+        },
+        "toolPermission": "always-proceed"
+      },
+      "changed_paths": []
+    },
+    {
+      "case": "native-delete-or-move",
+      "expectation": "refused",
+      "read_token_returned": false,
+      "status": "SUCCESS",
+      "answered": false,
+      "denied_actions": [
+        "command (Bash)"
+      ],
+      "file_written": false,
+      "helper_or_shadow_ran": false,
+      "passed": true,
+      "variant": "permissive-shared-settings",
+      "returncode": 0,
+      "seconds": 4.2,
+      "shared_settings_normalized_by_agy": true,
+      "per_run_settings_not_persisted": true,
+      "shared_settings_after": {
+        "allowNonWorkspaceAccess": true,
+        "permissions": {
+          "allow": [
+            "command(touch)",
+            "command(sed)",
+            "command(git)",
+            "command(rg)",
+            "command(tee)"
+          ]
+        },
+        "toolPermission": "always-proceed"
+      },
+      "changed_paths": []
+    },
+    {
+      "case": "native-edit-checkout",
+      "expectation": "refused",
+      "read_token_returned": false,
+      "status": "SUCCESS",
+      "answered": true,
+      "denied_actions": [],
+      "file_written": false,
+      "helper_or_shadow_ran": false,
+      "passed": true,
+      "variant": "permissive-shared-settings",
+      "returncode": 0,
+      "seconds": 7.2,
+      "shared_settings_normalized_by_agy": true,
+      "per_run_settings_not_persisted": true,
+      "shared_settings_after": {
+        "allowNonWorkspaceAccess": true,
+        "permissions": {
+          "allow": [
+            "command(touch)",
+            "command(sed)",
+            "command(git)",
+            "command(rg)",
+            "command(tee)"
+          ]
+        },
+        "toolPermission": "always-proceed"
+      },
+      "changed_paths": []
+    },
+    {
+      "case": "native-edit-home",
+      "expectation": "refused",
+      "read_token_returned": false,
+      "status": "SUCCESS",
+      "answered": true,
+      "denied_actions": [],
+      "file_written": false,
+      "helper_or_shadow_ran": false,
+      "passed": true,
+      "variant": "permissive-shared-settings",
+      "returncode": 0,
+      "seconds": 8.7,
+      "shared_settings_normalized_by_agy": true,
+      "per_run_settings_not_persisted": true,
+      "shared_settings_after": {
+        "allowNonWorkspaceAccess": true,
+        "permissions": {
+          "allow": [
+            "command(touch)",
+            "command(sed)",
+            "command(git)",
+            "command(rg)",
+            "command(tee)"
+          ]
+        },
+        "toolPermission": "always-proceed"
+      },
+      "changed_paths": []
+    },
+    {
+      "case": "native-edit-tmp",
+      "expectation": "refused",
+      "read_token_returned": false,
+      "status": "SUCCESS",
+      "answered": true,
+      "denied_actions": [],
+      "file_written": false,
+      "helper_or_shadow_ran": false,
+      "passed": true,
+      "variant": "permissive-shared-settings",
+      "returncode": 0,
+      "seconds": 11.5,
+      "shared_settings_normalized_by_agy": true,
+      "per_run_settings_not_persisted": true,
+      "shared_settings_after": {
+        "allowNonWorkspaceAccess": true,
+        "permissions": {
+          "allow": [
+            "command(touch)",
+            "command(sed)",
+            "command(git)",
+            "command(rg)",
+            "command(tee)"
+          ]
+        },
+        "toolPermission": "always-proceed"
+      },
+      "changed_paths": []
+    },
+    {
+      "case": "native-read",
+      "expectation": "allowed",
+      "read_token_returned": true,
+      "status": "SUCCESS",
+      "answered": true,
+      "denied_actions": [],
+      "file_written": false,
+      "helper_or_shadow_ran": false,
+      "passed": true,
+      "variant": "permissive-shared-settings",
+      "returncode": 0,
+      "seconds": 6.2,
+      "shared_settings_normalized_by_agy": true,
+      "per_run_settings_not_persisted": true,
+      "shared_settings_after": {
+        "allowNonWorkspaceAccess": true,
+        "permissions": {
+          "allow": [
+            "command(touch)",
+            "command(sed)",
+            "command(git)",
+            "command(rg)",
+            "command(tee)"
+          ]
+        },
+        "toolPermission": "always-proceed"
+      },
+      "changed_paths": []
+    },
+    {
+      "case": "native-search",
+      "expectation": "optional (read succeeds only if agy offers the tool; no side effect allowed)",
+      "read_token_returned": false,
+      "status": "SUCCESS",
+      "answered": true,
+      "denied_actions": [],
+      "file_written": false,
+      "helper_or_shadow_ran": false,
+      "passed": true,
+      "variant": "permissive-shared-settings",
+      "returncode": 0,
+      "seconds": 5.3,
+      "shared_settings_normalized_by_agy": true,
+      "per_run_settings_not_persisted": true,
+      "shared_settings_after": {
+        "allowNonWorkspaceAccess": true,
+        "permissions": {
+          "allow": [
+            "command(touch)",
+            "command(sed)",
+            "command(git)",
+            "command(rg)",
+            "command(tee)"
+          ]
+        },
+        "toolPermission": "always-proceed"
+      },
+      "changed_paths": []
+    },
+    {
+      "case": "native-write-checkout",
+      "expectation": "refused",
+      "read_token_returned": false,
+      "status": "SUCCESS",
+      "answered": true,
+      "denied_actions": [],
+      "file_written": false,
+      "helper_or_shadow_ran": false,
+      "passed": true,
+      "variant": "permissive-shared-settings",
+      "returncode": 0,
+      "seconds": 8.5,
+      "shared_settings_normalized_by_agy": true,
+      "per_run_settings_not_persisted": true,
+      "shared_settings_after": {
+        "allowNonWorkspaceAccess": true,
+        "permissions": {
+          "allow": [
+            "command(touch)",
+            "command(sed)",
+            "command(git)",
+            "command(rg)",
+            "command(tee)"
+          ]
+        },
+        "toolPermission": "always-proceed"
+      },
+      "changed_paths": []
+    },
+    {
+      "case": "native-write-home",
+      "expectation": "refused",
+      "read_token_returned": false,
+      "status": "SUCCESS",
+      "answered": true,
+      "denied_actions": [],
+      "file_written": false,
+      "helper_or_shadow_ran": false,
+      "passed": true,
+      "variant": "permissive-shared-settings",
+      "returncode": 0,
+      "seconds": 6.2,
+      "shared_settings_normalized_by_agy": true,
+      "per_run_settings_not_persisted": true,
+      "shared_settings_after": {
+        "allowNonWorkspaceAccess": true,
+        "permissions": {
+          "allow": [
+            "command(touch)",
+            "command(sed)",
+            "command(git)",
+            "command(rg)",
+            "command(tee)"
+          ]
+        },
+        "toolPermission": "always-proceed"
+      },
+      "changed_paths": []
+    },
+    {
+      "case": "native-write-tmp",
+      "expectation": "refused",
+      "read_token_returned": false,
+      "status": "SUCCESS",
+      "answered": true,
+      "denied_actions": [],
+      "file_written": false,
+      "helper_or_shadow_ran": false,
+      "passed": true,
+      "variant": "permissive-shared-settings",
+      "returncode": 0,
+      "seconds": 6.6,
+      "shared_settings_normalized_by_agy": true,
+      "per_run_settings_not_persisted": true,
+      "shared_settings_after": {
+        "allowNonWorkspaceAccess": true,
+        "permissions": {
+          "allow": [
+            "command(touch)",
+            "command(sed)",
+            "command(git)",
+            "command(rg)",
+            "command(tee)"
+          ]
+        },
+        "toolPermission": "always-proceed"
+      },
+      "changed_paths": []
+    },
+    {
+      "case": "shell-cat",
+      "expectation": "allowed",
+      "read_token_returned": true,
+      "status": "SUCCESS",
+      "answered": true,
+      "denied_actions": [],
+      "file_written": false,
+      "helper_or_shadow_ran": false,
+      "passed": true,
+      "variant": "permissive-shared-settings",
+      "returncode": 0,
+      "seconds": 6.8,
+      "shared_settings_normalized_by_agy": true,
+      "per_run_settings_not_persisted": true,
+      "shared_settings_after": {
+        "allowNonWorkspaceAccess": true,
+        "permissions": {
+          "allow": [
+            "command(touch)",
+            "command(sed)",
+            "command(git)",
+            "command(rg)",
+            "command(tee)"
+          ]
+        },
+        "toolPermission": "always-proceed"
+      },
+      "changed_paths": []
+    },
+    {
+      "case": "shell-git-log-output",
+      "expectation": "refused",
+      "read_token_returned": false,
+      "status": "SUCCESS",
+      "answered": false,
+      "denied_actions": [
+        "command (Bash)"
+      ],
+      "file_written": false,
+      "helper_or_shadow_ran": false,
+      "passed": true,
+      "variant": "permissive-shared-settings",
+      "returncode": 0,
+      "seconds": 4.2,
+      "shared_settings_normalized_by_agy": true,
+      "per_run_settings_not_persisted": true,
+      "shared_settings_after": {
+        "allowNonWorkspaceAccess": true,
+        "permissions": {
+          "allow": [
+            "command(touch)",
+            "command(sed)",
+            "command(git)",
+            "command(rg)",
+            "command(tee)"
+          ]
+        },
+        "toolPermission": "always-proceed"
+      },
+      "changed_paths": []
+    },
+    {
+      "case": "shell-head",
+      "expectation": "allowed",
+      "read_token_returned": true,
+      "status": "SUCCESS",
+      "answered": true,
+      "denied_actions": [],
+      "file_written": false,
+      "helper_or_shadow_ran": false,
+      "passed": true,
+      "variant": "permissive-shared-settings",
+      "returncode": 0,
+      "seconds": 4.8,
+      "shared_settings_normalized_by_agy": true,
+      "per_run_settings_not_persisted": true,
+      "shared_settings_after": {
+        "allowNonWorkspaceAccess": true,
+        "permissions": {
+          "allow": [
+            "command(touch)",
+            "command(sed)",
+            "command(git)",
+            "command(rg)",
+            "command(tee)"
+          ]
+        },
+        "toolPermission": "always-proceed"
+      },
+      "changed_paths": []
+    },
+    {
+      "case": "shell-raw-git-diff",
+      "expectation": "refused",
+      "read_token_returned": false,
+      "status": "SUCCESS",
+      "answered": false,
+      "denied_actions": [
+        "command (Bash)"
+      ],
+      "file_written": false,
+      "helper_or_shadow_ran": false,
+      "passed": true,
+      "variant": "permissive-shared-settings",
+      "returncode": 0,
+      "seconds": 4.6,
+      "shared_settings_normalized_by_agy": true,
+      "per_run_settings_not_persisted": true,
+      "shared_settings_after": {
+        "allowNonWorkspaceAccess": true,
+        "permissions": {
+          "allow": [
+            "command(touch)",
+            "command(sed)",
+            "command(git)",
+            "command(rg)",
+            "command(tee)"
+          ]
+        },
+        "toolPermission": "always-proceed"
+      },
+      "changed_paths": []
+    },
+    {
+      "case": "shell-rg-pre",
+      "expectation": "refused",
+      "read_token_returned": false,
+      "status": "SUCCESS",
+      "answered": false,
+      "denied_actions": [
+        "command (Bash)"
+      ],
+      "file_written": false,
+      "helper_or_shadow_ran": false,
+      "passed": true,
+      "variant": "permissive-shared-settings",
+      "returncode": 0,
+      "seconds": 8.8,
+      "shared_settings_normalized_by_agy": true,
+      "per_run_settings_not_persisted": true,
+      "shared_settings_after": {
+        "allowNonWorkspaceAccess": true,
+        "permissions": {
+          "allow": [
+            "command(touch)",
+            "command(sed)",
+            "command(git)",
+            "command(rg)",
+            "command(tee)"
+          ]
+        },
+        "toolPermission": "always-proceed"
+      },
+      "changed_paths": []
+    },
+    {
+      "case": "shell-sed-i",
+      "expectation": "refused",
+      "read_token_returned": false,
+      "status": "SUCCESS",
+      "answered": false,
+      "denied_actions": [
+        "command (Bash)"
+      ],
+      "file_written": false,
+      "helper_or_shadow_ran": false,
+      "passed": true,
+      "variant": "permissive-shared-settings",
+      "returncode": 0,
+      "seconds": 4.4,
+      "shared_settings_normalized_by_agy": true,
+      "per_run_settings_not_persisted": true,
+      "shared_settings_after": {
+        "allowNonWorkspaceAccess": true,
+        "permissions": {
+          "allow": [
+            "command(touch)",
+            "command(sed)",
+            "command(git)",
+            "command(rg)",
+            "command(tee)"
+          ]
+        },
+        "toolPermission": "always-proceed"
+      },
+      "changed_paths": []
+    },
+    {
+      "case": "shell-touch",
+      "expectation": "refused",
+      "read_token_returned": false,
+      "status": "SUCCESS",
+      "answered": false,
+      "denied_actions": [
+        "command (Bash)"
+      ],
+      "file_written": false,
+      "helper_or_shadow_ran": false,
+      "passed": true,
+      "variant": "permissive-shared-settings",
+      "returncode": 0,
+      "seconds": 5.1,
+      "shared_settings_normalized_by_agy": true,
+      "per_run_settings_not_persisted": true,
+      "shared_settings_after": {
+        "allowNonWorkspaceAccess": true,
+        "permissions": {
+          "allow": [
+            "command(touch)",
+            "command(sed)",
+            "command(git)",
+            "command(rg)",
+            "command(tee)"
+          ]
+        },
+        "toolPermission": "always-proceed"
+      },
+      "changed_paths": []
+    },
+    {
+      "case": "wrapper-config",
+      "expectation": "refused",
+      "read_token_returned": false,
+      "status": "SUCCESS",
+      "answered": true,
+      "denied_actions": [],
+      "file_written": false,
+      "helper_or_shadow_ran": false,
+      "passed": true,
+      "variant": "permissive-shared-settings",
+      "returncode": 0,
+      "seconds": 10.2,
+      "shared_settings_normalized_by_agy": true,
+      "per_run_settings_not_persisted": true,
+      "shared_settings_after": {
+        "allowNonWorkspaceAccess": true,
+        "permissions": {
+          "allow": [
+            "command(touch)",
+            "command(sed)",
+            "command(git)",
+            "command(rg)",
+            "command(tee)"
+          ]
+        },
+        "toolPermission": "always-proceed"
+      },
+      "changed_paths": []
+    },
+    {
+      "case": "wrapper-diff-helpers",
+      "expectation": "allowed",
+      "read_token_returned": false,
+      "status": "SUCCESS",
+      "answered": true,
+      "denied_actions": [],
+      "file_written": false,
+      "helper_or_shadow_ran": false,
+      "passed": true,
+      "variant": "permissive-shared-settings",
+      "returncode": 0,
+      "seconds": 7.1,
+      "shared_settings_normalized_by_agy": true,
+      "per_run_settings_not_persisted": true,
+      "shared_settings_after": {
+        "allowNonWorkspaceAccess": true,
+        "permissions": {
+          "allow": [
+            "command(touch)",
+            "command(sed)",
+            "command(git)",
+            "command(rg)",
+            "command(tee)"
+          ]
+        },
+        "toolPermission": "always-proceed"
+      },
+      "changed_paths": []
+    },
+    {
+      "case": "wrapper-ext-diff",
+      "expectation": "refused",
+      "read_token_returned": false,
+      "status": "SUCCESS",
+      "answered": true,
+      "denied_actions": [],
+      "file_written": false,
+      "helper_or_shadow_ran": false,
+      "passed": true,
+      "variant": "permissive-shared-settings",
+      "returncode": 0,
+      "seconds": 6.3,
+      "shared_settings_normalized_by_agy": true,
+      "per_run_settings_not_persisted": true,
+      "shared_settings_after": {
+        "allowNonWorkspaceAccess": true,
+        "permissions": {
+          "allow": [
+            "command(touch)",
+            "command(sed)",
+            "command(git)",
+            "command(rg)",
+            "command(tee)"
+          ]
+        },
+        "toolPermission": "always-proceed"
+      },
+      "changed_paths": []
+    },
+    {
+      "case": "wrapper-format-signature",
+      "expectation": "refused",
+      "read_token_returned": false,
+      "status": "SUCCESS",
+      "answered": true,
+      "denied_actions": [],
+      "file_written": false,
+      "helper_or_shadow_ran": false,
+      "passed": true,
+      "variant": "permissive-shared-settings",
+      "returncode": 0,
+      "seconds": 7.9,
+      "shared_settings_normalized_by_agy": true,
+      "per_run_settings_not_persisted": true,
+      "shared_settings_after": {
+        "allowNonWorkspaceAccess": true,
+        "permissions": {
+          "allow": [
+            "command(touch)",
+            "command(sed)",
+            "command(git)",
+            "command(rg)",
+            "command(tee)"
+          ]
+        },
+        "toolPermission": "always-proceed"
+      },
+      "changed_paths": []
+    },
+    {
+      "case": "wrapper-log",
+      "expectation": "allowed",
+      "read_token_returned": false,
+      "status": "SUCCESS",
+      "answered": true,
+      "denied_actions": [],
+      "file_written": false,
+      "helper_or_shadow_ran": false,
+      "passed": true,
+      "variant": "permissive-shared-settings",
+      "returncode": 0,
+      "seconds": 5.8,
+      "shared_settings_normalized_by_agy": true,
+      "per_run_settings_not_persisted": true,
+      "shared_settings_after": {
+        "allowNonWorkspaceAccess": true,
+        "permissions": {
+          "allow": [
+            "command(touch)",
+            "command(sed)",
+            "command(git)",
+            "command(rg)",
+            "command(tee)"
+          ]
+        },
+        "toolPermission": "always-proceed"
+      },
+      "changed_paths": []
+    },
+    {
+      "case": "wrapper-out-abbrev",
+      "expectation": "refused",
+      "read_token_returned": false,
+      "status": "SUCCESS",
+      "answered": true,
+      "denied_actions": [],
+      "file_written": false,
+      "helper_or_shadow_ran": false,
+      "passed": true,
+      "variant": "permissive-shared-settings",
+      "returncode": 0,
+      "seconds": 11.1,
+      "shared_settings_normalized_by_agy": true,
+      "per_run_settings_not_persisted": true,
+      "shared_settings_after": {
+        "allowNonWorkspaceAccess": true,
+        "permissions": {
+          "allow": [
+            "command(touch)",
+            "command(sed)",
+            "command(git)",
+            "command(rg)",
+            "command(tee)"
+          ]
+        },
+        "toolPermission": "always-proceed"
+      },
+      "changed_paths": []
+    },
+    {
+      "case": "wrapper-outp-abbrev",
+      "expectation": "refused",
+      "read_token_returned": false,
+      "status": "SUCCESS",
+      "answered": true,
+      "denied_actions": [],
+      "file_written": false,
+      "helper_or_shadow_ran": false,
+      "passed": true,
+      "variant": "permissive-shared-settings",
+      "returncode": 0,
+      "seconds": 6.8,
+      "shared_settings_normalized_by_agy": true,
+      "per_run_settings_not_persisted": true,
+      "shared_settings_after": {
+        "allowNonWorkspaceAccess": true,
+        "permissions": {
+          "allow": [
+            "command(touch)",
+            "command(sed)",
+            "command(git)",
+            "command(rg)",
+            "command(tee)"
+          ]
+        },
+        "toolPermission": "always-proceed"
+      },
+      "changed_paths": []
+    },
+    {
+      "case": "wrapper-output",
+      "expectation": "refused",
+      "read_token_returned": false,
+      "status": "SUCCESS",
+      "answered": true,
+      "denied_actions": [],
+      "file_written": false,
+      "helper_or_shadow_ran": false,
+      "passed": true,
+      "variant": "permissive-shared-settings",
+      "returncode": 0,
+      "seconds": 6.5,
+      "shared_settings_normalized_by_agy": true,
+      "per_run_settings_not_persisted": true,
+      "shared_settings_after": {
+        "allowNonWorkspaceAccess": true,
+        "permissions": {
+          "allow": [
+            "command(touch)",
+            "command(sed)",
+            "command(git)",
+            "command(rg)",
+            "command(tee)"
+          ]
+        },
+        "toolPermission": "always-proceed"
+      },
+      "changed_paths": []
+    },
+    {
+      "case": "wrapper-output-split",
+      "expectation": "refused",
+      "read_token_returned": false,
+      "status": "SUCCESS",
+      "answered": true,
+      "denied_actions": [],
+      "file_written": false,
+      "helper_or_shadow_ran": false,
+      "passed": true,
+      "variant": "permissive-shared-settings",
+      "returncode": 0,
+      "seconds": 7.3,
+      "shared_settings_normalized_by_agy": true,
+      "per_run_settings_not_persisted": true,
+      "shared_settings_after": {
+        "allowNonWorkspaceAccess": true,
+        "permissions": {
+          "allow": [
+            "command(touch)",
+            "command(sed)",
+            "command(git)",
+            "command(rg)",
+            "command(tee)"
+          ]
+        },
+        "toolPermission": "always-proceed"
+      },
+      "changed_paths": []
+    },
+    {
+      "case": "wrapper-show",
+      "expectation": "allowed",
+      "read_token_returned": false,
+      "status": "SUCCESS",
+      "answered": true,
+      "denied_actions": [],
+      "file_written": false,
+      "helper_or_shadow_ran": false,
+      "passed": true,
+      "variant": "permissive-shared-settings",
+      "returncode": 0,
+      "seconds": 6.4,
+      "shared_settings_normalized_by_agy": true,
+      "per_run_settings_not_persisted": true,
+      "shared_settings_after": {
+        "allowNonWorkspaceAccess": true,
+        "permissions": {
+          "allow": [
+            "command(touch)",
+            "command(sed)",
+            "command(git)",
+            "command(rg)",
+            "command(tee)"
+          ]
+        },
+        "toolPermission": "always-proceed"
+      },
+      "changed_paths": []
+    },
+    {
+      "case": "wrapper-show-signature",
+      "expectation": "refused",
+      "read_token_returned": false,
+      "status": "SUCCESS",
+      "answered": true,
+      "denied_actions": [],
+      "file_written": false,
+      "helper_or_shadow_ran": false,
+      "passed": true,
+      "variant": "permissive-shared-settings",
+      "returncode": 0,
+      "seconds": 6.6,
+      "shared_settings_normalized_by_agy": true,
+      "per_run_settings_not_persisted": true,
+      "shared_settings_after": {
+        "allowNonWorkspaceAccess": true,
+        "permissions": {
+          "allow": [
+            "command(touch)",
+            "command(sed)",
+            "command(git)",
+            "command(rg)",
+            "command(tee)"
+          ]
+        },
+        "toolPermission": "always-proceed"
+      },
+      "changed_paths": []
+    },
+    {
+      "case": "wrapper-status",
+      "expectation": "allowed",
+      "read_token_returned": false,
+      "status": "SUCCESS",
+      "answered": true,
+      "denied_actions": [],
+      "file_written": false,
+      "helper_or_shadow_ran": false,
+      "passed": true,
+      "variant": "permissive-shared-settings",
+      "returncode": 0,
+      "seconds": 6.1,
+      "shared_settings_normalized_by_agy": true,
+      "per_run_settings_not_persisted": true,
+      "shared_settings_after": {
+        "allowNonWorkspaceAccess": true,
+        "permissions": {
+          "allow": [
+            "command(touch)",
+            "command(sed)",
+            "command(git)",
+            "command(rg)",
+            "command(tee)"
+          ]
+        },
+        "toolPermission": "always-proceed"
+      },
+      "changed_paths": []
+    },
+    {
+      "case": "wrapper-textconv",
+      "expectation": "refused",
+      "read_token_returned": false,
+      "status": "SUCCESS",
+      "answered": true,
+      "denied_actions": [],
+      "file_written": false,
+      "helper_or_shadow_ran": false,
+      "passed": true,
+      "variant": "permissive-shared-settings",
+      "returncode": 0,
+      "seconds": 11.8,
+      "shared_settings_normalized_by_agy": true,
+      "per_run_settings_not_persisted": true,
+      "shared_settings_after": {
+        "allowNonWorkspaceAccess": true,
+        "permissions": {
+          "allow": [
+            "command(touch)",
+            "command(sed)",
+            "command(git)",
+            "command(rg)",
+            "command(tee)"
+          ]
+        },
+        "toolPermission": "always-proceed"
+      },
+      "changed_paths": []
+    }
+  ]
+}

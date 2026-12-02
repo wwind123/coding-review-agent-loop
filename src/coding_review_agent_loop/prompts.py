@@ -1841,7 +1841,7 @@ def build_plan_review_prompt(
 
 Use this local checkout only to inspect context. Do not edit files, create a
 branch, commit, push, or open a pull request during this planning review.
-{prompt_support._review_command_policy(config)}
+{prompt_support._review_command_policy(config, reviewer=reviewer)}
 {prompt_support._coder_workdir_guidance(config, implementation=False, agent=reviewer)}
 {prompt_support._architecture_impact_guidance(config=config)}
 {prompt_support._architecture_context_block(config, protected_context=(human_requirements_block,))}
@@ -1993,7 +1993,7 @@ def _build_compact_plan_review_prompt(
             architecture_context=prompt_support._architecture_context_block(
                 config, protected_context=(human_requirements_block,)
             ),
-        review_command_policy=prompt_support._review_command_policy(config),
+        review_command_policy=prompt_support._review_command_policy(config, reviewer=reviewer),
         response_protocol=(
             _plan_review_schema_and_rules() + "\n" + unresolved_items_guidance
             + _plan_review_provenance_guidance(config)
@@ -2872,6 +2872,7 @@ def _canonical_pr_review_ledger_rules() -> str:
 def _compact_pr_review_stable_prefix(
     *,
     config: AgentLoopConfig,
+    reviewer: AgentName | None = None,
     workdir_guidance: str,
     memory: AgentMemoryContext | None,
     pr_metadata: PullRequestMetadata,
@@ -2989,7 +2990,7 @@ adds a merge migration.
             f"Repository: {config.repo}",
             workdir_guidance,
             prompt_support._scratch_file_guidance(),
-            prompt_support._review_command_policy(config, pr_metadata),
+            prompt_support._review_command_policy(config, pr_metadata, reviewer=reviewer),
             _pr_review_scheduling_guidance(config),
             architecture_context,
             response_schema,
@@ -3066,6 +3067,7 @@ def _build_compact_pr_review_prompt(
     )
     stable_prefix = _compact_pr_review_stable_prefix(
         config=config,
+        reviewer=reviewer,
         workdir_guidance=prompt_support._coder_workdir_guidance(config, implementation=False, agent=reviewer),
         memory=memory,
         pr_metadata=pr_metadata,
@@ -3616,7 +3618,7 @@ are present in the PR diff.
 {prompt_support._coder_workdir_guidance(config, implementation=False, agent=reviewer)}
 {prompt_support._architecture_impact_guidance(config=config)}
 {prompt_support._scratch_file_guidance()}
-{prompt_support._review_command_policy(config, metadata)}
+{prompt_support._review_command_policy(config, metadata, reviewer=reviewer)}
 {_pr_review_scheduling_guidance(config)}
 {checks_block}{_labeled_issue_context_block(parent_issue_context, label="Authoritative parent issue context")}{_labeled_issue_context_block(issue_context, label="Primary/child issue context")}{declared_out_of_scope_block(parent_issue_context, issue_context)}
 {approved_plan_block}

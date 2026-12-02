@@ -118,6 +118,7 @@ from .errors import (
     AgentInvocationError,
     AgentLoopError,
     AgentSettingsLockWaitTimeout,
+    AntigravityTurnRegistryUnavailable,
     HumanDecisionRequiredError,
     QuotaResetExceededError,
 )
@@ -5584,7 +5585,7 @@ def run_pr_loop(
                                 # healthy peers' outcomes withheld in the spool so a
                                 # rerun completes the round independently (#1400).
                                 if _pr_failure_is_fatal(turn.error) or isinstance(
-                                    turn.error, AgentSettingsLockWaitTimeout
+                                    turn.error, (AgentSettingsLockWaitTimeout, AntigravityTurnRegistryUnavailable)
                                 ):
                                     return turn.error
                                 return None
@@ -5630,7 +5631,7 @@ def run_pr_loop(
                                 public_peers=pr_round_public_peers,
                                         retry_bound=_pr_retry_bound,
                                 settle_failures=peer_blocked_settlement(
-                                    parse=_pr_publication_parsed, name=agent_display_name, retry_types=(AgentSettingsLockWaitTimeout,),
+                                    parse=_pr_publication_parsed, name=agent_display_name, retry_types=(AgentSettingsLockWaitTimeout, AntigravityTurnRegistryUnavailable),
                                     blocks=lambda p: p.state == "blocking" and not _is_incomplete_pr_review(p),
                                     configured_reviewer_count=len(configured_reviewers), round_number=round_number,
                                     allowed_rounds=allowed_rounds, evidence_pass=evidence_pass),

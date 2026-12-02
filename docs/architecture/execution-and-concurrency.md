@@ -509,16 +509,13 @@ nested loops, and reached from reviewer threads because `review_rounds.py` and
 `discuss_loop.py` submit with `contextvars.copy_context()`. With no owner the memory is local to one attempt
 state. Exhaustion is classified in `transient.py` only from the matched
 provider error frame in raw unstripped lines (never the whole
-transcript); capacity wording takes precedence. Auth (auth words or a
-numeric 401/403 in a terminal frame) returns a typed `auth_failure` verdict that
-both callers enforce as non-retryable with no fallback, unless a typed runner
-retry decision applies; dirty checkouts stay non-retryable; billing wording is
-exempt only when agy's credits-balance error is correlated with a terminal
-retryable `429 RESOURCE_EXHAUSTED` frame, which then cools its group down like
-any other exhaustion. For a silent agy turn (no response file; stdout empty
+transcript); capacity wording takes precedence. Auth is a typed non-retryable
+`auth_failure`; billing wording counts only in a correlated retryable `429`
+frame (see the [CLI guide](../local_agent_loop.md#quota-groups-and-fallback)). For a silent agy turn (no response file; stdout empty
 or only agy's no-output warning) `AntigravityBackend.run` reads the one agy CLI
-log this attempt created, proven new by an inventory taken under the host-wide
-settings lock before spawn and narrowed by name-stamp and mtime windows. Its
+log this attempt created, proven new by a pre-spawn inventory, narrowed by
+name-stamp and mtime windows, and claimed only by a turn alone in the host-wide
+turn registry (#2220). Its
 executor `RESOURCE_EXHAUSTED` `429` line becomes typed
 `AntigravityLogQuotaEvidence`, which `validated_agent.py` routes into the quota
 path (reason `agy-log`) before the exit, empty and format branches, unless a
@@ -540,6 +537,10 @@ wrong kind, contradicting footer) is a trusted format failure feeding
 `format-fallback`; no model reformats it. Substance-free reviews fail as
 unavailable. See the
 [CLI guide](../local_agent_loop.md#structured-output).
+
+**Antigravity reviewers (#2220)** run a `request-review` policy from
+`agents/antigravity_policy.py` and read git via `review_git_readonly.py`; see
+[restricted reviewer turns](../local_agent_loop.md#restricted-reviewer-turns).
 
 **Quota reset wait.** `--wait-for-quota-reset DURATION` (off by default) turns
 a parsed long-reset stop into a bounded wait. `quota_wait.py` owns a
