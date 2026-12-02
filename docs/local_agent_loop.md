@@ -1286,11 +1286,17 @@ empty-allowlist policy.
   lock nor a `settings.json` rewrite. `semantic-dedupe` passes its strict
   policy the same way on such an agy (falling back to the locked rewrite only
   when an operator `--settings` value cannot be merged), so agent-loop never
-  writes the shared file there and no locked rewrite can race a lock-free
-  turn. agy itself may still rewrite the operator's file at start-up: the
-  1.5.20 probe left a well-formed file byte- and mtime-identical but rewrote
-  one holding a value agy drops (`agentMode: "auto"`). That rewrite is agy
-  normalizing the operator's own content, never the per-run policy. An
+  writes the shared file there. A per-run turn also runs agy with a private
+  `HOME`: a fresh 0700 directory holding byte copies (never links) of the
+  operator's `antigravity-oauth-token`, `installation_id` and `settings.json`,
+  with agy's self-update disabled. agy rewrites its settings file at start-up
+  when it holds a value agy drops (the 1.5.20 probe saw `agentMode: "auto"`
+  removed), but only the copy is touched, so the operator's
+  `~/.gemini/antigravity-cli/settings.json` stays byte- and mtime-identical.
+  The turn's agy log, which the silent-quota lookup reads, is kept beside the
+  agent log as `<agent log>.agy.log`, and the private directory is removed
+  after the turn. If it cannot be created the turn fails before launch with
+  `antigravity_reviewer_setup_failed`. An
   operator `--antigravity-arg=--settings` must be a
   single inline JSON object: it is merged underneath the policy, with
   `toolPermission`, `agentMode`, `allowNonWorkspaceAccess` and `permissions`
@@ -1302,9 +1308,10 @@ empty-allowlist policy.
   `semantic-dedupe` policy is merged into the shared `settings.json` under the
   exclusive settings lock and the original is restored (or the file removed
   when it did not exist) in a `finally` path.
-- **Setup failure.** When the read-only git wrapper cannot be installed, the
-  reviewer turn fails before agy starts with the non-retried category
-  `antigravity_reviewer_setup_failed`; no policy without the wrapper is built.
+- **Setup failure.** When the read-only git wrapper or the private agy
+  `HOME` cannot be set up, the turn fails before agy starts with the
+  non-retried category `antigravity_reviewer_setup_failed`; no policy without
+  the wrapper is built and agy never falls back to the operator's state.
 - **Git reads.** Reviewers read diffs through `agent-loop-review-git`, a
   content-addressed launcher outside the checkout that runs the tool's own
   module with `python -I`. It accepts only `diff`, `show`, `log` and `status`
@@ -1333,16 +1340,21 @@ empty-allowlist policy.
   path. A failed registration (`antigravity_turn_registry_unavailable`)
   prevents launch and is retried once in place.
 - **Probe.** `scripts/agy_reviewer_policy_probe.py` runs the reviewer and
-  `semantic-dedupe` policies against the installed agy in an isolated `HOME`
-  (clean, with a permissive shared settings file, and with an operator-shaped
-  one whose bytes and mtime are compared) and records reads that must succeed
-  and writes, deletes, helpers and chained shell forms that must be refused,
-  in `tests/fixtures/agy_policy_probe/probe.json`. A refused case passes only
-  with tool-authored proof that the operation was attempted and refused
-  (agy's `denied_actions` beside a recorded tool call, a permission-check
-  error in agy's own transcript, or the wrapper's refusal), after a clean
-  start (exit 0, `SUCCESS` envelope); otherwise it is `inconclusive` and the
-  probe exits nonzero. Rerun it after an agy upgrade.
+  `semantic-dedupe` policies against the installed agy with the same private
+  `HOME` arrangement, made from three stand-in operator directories (clean,
+  with a permissive settings file, and operator-shaped), and records reads
+  that must succeed and writes, deletes, helpers and chained shell forms that
+  must be refused, in `tests/fixtures/agy_policy_probe/probe.json`. Each case
+  names its exact operation (tool and command line or target path). A refused
+  case passes only when that very call was refused by agy itself: a
+  permission-check error or the wrapper's refusal as the call's own tool
+  result, or the call left unanswered with a matching `denied_actions` entry,
+  after a clean start (exit 0, `SUCCESS` envelope, a transcript). A different
+  call, an orphan refusal or a call that ran is `inconclusive` or `failed`;
+  a case needing a native tool agy lacks (native search on 1.5.20) is
+  `unavailable`, not a refusal. Any change to the stand-in operator
+  `settings.json` fails the case. A failed or inconclusive case makes the
+  probe exit nonzero. Rerun it after an agy upgrade.
 
 ## Architecture
 

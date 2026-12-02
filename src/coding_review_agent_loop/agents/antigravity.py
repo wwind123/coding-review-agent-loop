@@ -32,6 +32,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shutil
 import stat as stat_module
 import tempfile
 import threading
@@ -77,6 +78,7 @@ from .antigravity_policy import (
     reviewer_policy,
 )
 from .antigravity_turn_registry import TurnRegistration, register_turn, registry_dir_for
+from .antigravity_private_home import PrivateAgyHome, prepare_private_agy_home
 from ..review_git_readonly import install_review_git_launcher
 from ..worktree_hints import dependency_hint_environment
 from ..errors import (
@@ -1250,6 +1252,25 @@ class AntigravityLogLookup:
     reason: str
 
 
+def _preserve_private_agy_log(
+    lookup: "AntigravityLogLookup | Exception | None", log_path: Path
+) -> tuple["AntigravityLogLookup | Exception | None", bool]:
+    """Copy a private-HOME attempt log next to the agent log (#2220).
+
+    Returns the lookup pointing at the copy, and whether the private
+    directory must be kept because the copy failed.
+    """
+    if not isinstance(lookup, AntigravityLogLookup) or lookup.log_path is None:
+        return lookup, False
+    target = log_path.with_name(log_path.name + ".agy.log")
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(lookup.log_path, target)
+    except OSError:
+        return lookup, True
+    return replace(lookup, log_path=target), False
+
+
 def _antigravity_log_dir() -> Path:
     """Return ~/.gemini/antigravity-cli/log (patchable in tests)."""
     return Path.home() / ".gemini" / "antigravity-cli" / "log"
@@ -1735,9 +1756,10 @@ class AntigravityBackend:
         # Reviewer and isolated-role policies (#2220): passed per run as one
         # effective --settings object when agy advertises the flag; otherwise
         # injected into the shared settings file under its lock (the fallback
-        # below).  On an agy with --settings agent-loop therefore never
-        # rewrites the shared file, so no locked rewrite can race agy's own
-        # start-up normalization of that file in a lock-free turn.
+        # below).  A per-run turn also runs agy with a private HOME holding
+        # copies of the operator's agy start files, so agy's own start-up
+        # rewrite of settings.json touches only the copy and the operator's
+        # file stays byte-for-byte unchanged.
         reviewer_settings: dict[str, object] | None = None
         per_run_settings_json: str | None = None
         review_git_dir: Path | None = None
@@ -1842,15 +1864,25 @@ class AntigravityBackend:
         settings_lock_path = settings_path.with_suffix(".json.lock")
         turn_registry_dir = registry_dir_for(settings_path)
         settings_lock = None
+        private_home: PrivateAgyHome | None = None
         if use_settings_lock:
             settings_path.parent.mkdir(parents=True, exist_ok=True)
             settings_lock = settings_lock_path.open("a+")
+        else:
+            try:
+                private_home = prepare_private_agy_home(settings_path.parent)
+            except OSError as exc:
+                # Fail closed: without a private state directory agy would
+                # rewrite the operator's settings file in a lock-free turn.
+                raise AntigravityReviewerSetupError(
+                    f"Antigravity {role} private agy state directory could not be prepared: {exc}"
+                ) from exc
         before_snapshot: WorkdirSnapshot | None = None
         after_snapshot: WorkdirSnapshot | None = None
         candidate: WorkdirReplayEvidence | None = None
         response_file_text: str | None = None
         result: CommandResult | None = None
-        agy_log_dir = _antigravity_log_dir()
+        agy_log_dir = private_home.log_dir if private_home is not None else _antigravity_log_dir()
         agy_log_inventory: frozenset[str] | None = None
         agy_log_lookup: AntigravityLogLookup | Exception | None = None
 
@@ -1981,7 +2013,7 @@ class AntigravityBackend:
                                 agy_log_inventory = None
                         result = self._spawn_agy(
                             runner, config, args, log_path, model, role,
-                            timeout_seconds, review_git_dir,
+                            timeout_seconds, review_git_dir, private_home,
                         )
                         # The stdout-only silence check is necessary for the
                         # final one, so normal turns pay no directory listing.
@@ -2051,6 +2083,14 @@ class AntigravityBackend:
                 if isolated_role:
                     gemini_lock_path.unlink(missing_ok=True)
         finally:
+            if private_home is not None:
+                # Keep the attributed agy log beside the agent log, then drop
+                # the private state directory (#2220).
+                agy_log_lookup, keep_home = _preserve_private_agy_log(agy_log_lookup, log_path)
+                if keep_home:
+                    log(config, f"Antigravity kept its private agy state directory {private_home.home}: the attempt log could not be copied")
+                else:
+                    private_home.remove()
             if settings_restore_required:
                 if original_settings_text is None:
                     settings_path.unlink(missing_ok=True)
@@ -2168,6 +2208,7 @@ class AntigravityBackend:
         role: str | None,
         timeout_seconds: float | None,
         review_git_dir: Path | None,
+        private_home: PrivateAgyHome | None = None,
     ) -> CommandResult:
         """Run one agy process under a PTY with the role's environment."""
         env = {
@@ -2186,6 +2227,10 @@ class AntigravityBackend:
             env["PATH"] = os.pathsep.join(
                 entry for entry in (str(review_git_dir), env.get("PATH", os.environ.get("PATH", ""))) if entry
             )
+        if private_home is not None:
+            # A per-run turn never lets agy see the operator's real state
+            # directory (#2220).
+            env.update(private_home.environment())
         return runner.run_with_log(
             args,
             cwd=config.antigravity_dir,

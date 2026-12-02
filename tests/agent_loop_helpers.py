@@ -2389,6 +2389,7 @@ class AgyLogRunner(FakeRunner):
         self.agy_logs = list(agy_logs)
         self.agy_spawn_wall_time = spawn_wall_time
         self.written_agy_logs: list[Path] = []
+        self.agy_homes: list[str | None] = []
 
     def run_with_log(self, args, **kwargs):
         from dataclasses import replace as dc_replace
@@ -2400,11 +2401,19 @@ class AgyLogRunner(FakeRunner):
         if list(args[:1]) != ["agy"] or "models" in args:
             return result
         content = self.agy_logs.pop(0) if self.agy_logs else None
+        env = kwargs.get("env") or {}
+        # Real agy logs under its HOME: a per-run turn's private HOME (#2220)
+        # gets the log, otherwise the (patched) shared log directory.
+        self.agy_homes.append(env.get("HOME"))
+        log_dir = (
+            Path(env["HOME"]) / ".gemini" / "antigravity-cli" / "log"
+            if env.get("HOME") else self.agy_log_dir
+        )
         if content is not None:
-            self.agy_log_dir.mkdir(parents=True, exist_ok=True)
+            log_dir.mkdir(parents=True, exist_ok=True)
             # A distinct start-up stamp per attempt, as separate agy runs have.
             offset = 0
-            while (path := self.agy_log_dir / agy_log_name(spawn + offset)).exists():
+            while (path := log_dir / agy_log_name(spawn + offset)).exists():
                 offset += 1
             path.write_text(content, encoding="utf-8")
             os.utime(path, (spawn + 0.5, spawn + 0.5))

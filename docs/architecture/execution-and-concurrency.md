@@ -415,7 +415,7 @@ covers `coder`, `reviewer` and `test-gate`. The Antigravity backend isolates
 `semantic-dedupe`: a GEMINI lock
 beside the temporary directory instead of in git metadata, no checkout
 snapshot or replacement classification, and the strict empty-allowlist
-settings injection for the turn. Explicit
+policy. Explicit
 agent directories must be existing git checkouts. Foreign writes *during* a
 turn are absorbed into the refreshed baseline; excluding them is the claim's
 responsibility.
@@ -506,7 +506,7 @@ finite monotonic expiries: the parsed reset, or a bounded
 logical run: it is keyed by the `workdir_claims` owner's `run_id`, created on
 first use, dropped by a run finalizer when the outermost scope ends, shared by
 nested loops, and reached from reviewer threads because `review_rounds.py` and
-`discuss_loop.py` submit with `contextvars.copy_context()`. With no owner the memory is local to one attempt
+`discuss_loop.py` submit with `contextvars.copy_context()`. Without an owner it is local to one attempt
 state. Exhaustion is classified in `transient.py` only from the matched
 provider error frame in raw unstripped lines (never the whole
 transcript); capacity wording takes precedence. Auth is a typed non-retryable
@@ -538,9 +538,11 @@ wrong kind, contradicting footer) is a trusted format failure feeding
 unavailable. See the
 [CLI guide](../local_agent_loop.md#structured-output).
 
-**Antigravity reviewers (#2220)** run a `request-review` policy from
-`agents/antigravity_policy.py` and read git via `review_git_readonly.py`; see
-[restricted reviewer turns](../local_agent_loop.md#restricted-reviewer-turns).
+**Antigravity reviewers (#2220)** run a `request-review` policy
+(`agents/antigravity_policy.py`), read git via `review_git_readonly.py`, and
+with `--settings` run agy in a private `HOME` of copied start files
+(`antigravity_private_home.py`), never writing the operator's file; see the
+[CLI guide](../local_agent_loop.md#restricted-reviewer-turns).
 
 **Quota reset wait.** `--wait-for-quota-reset DURATION` (off by default) turns
 a parsed long-reset stop into a bounded wait. `quota_wait.py` owns a
@@ -557,20 +559,20 @@ ordinary allowance. For Antigravity it waits only when
 `stop_is_verified_long_reset()` holds and the latest group reset is within
 DURATION. A pre-dispatch all-exhausted wait builds the next invocation
 normally, and a post-failure wait replays the failed one. Waits sleep in
-requested slices of at most one second on a process-level cancel event in a
+slices of at most one second on a process-level cancel event in a
 waiter registry. Short timed slices bound deferred pending-signal observation
 when the blocking wait misses an interrupt. Main-thread reviewer observation
 uses finite `wait(..., FIRST_COMPLETED)` polls over the remaining futures;
 discuss uses finite all-completed polls before collecting results in configured
 order. Both use `QUOTA_WAIT_SLICE_SECONDS`, because slicing worker quota
 waits alone cannot bound a main thread blocked in executor observation. Empty
-polls are neither failed turns nor overall deadlines. Reviewer results are
+polls are not failures or deadlines. Reviewer results are
 consumed once in completion-driven order, and discuss retains its publication
-barrier. Scheduling and executor cleanup
-can add overhead; this is not an absolute one-second wall-clock shutdown guarantee.
-The CLI installs a SIGTERM handler for the command only when the option is
-set. The handler is lock-free (it reads the registry and sets a flag), because
-it may run while the main thread is inside the registry. The handler, and SIGINT's own `KeyboardInterrupt`, reach the main
+barrier. Scheduling and cleanup can add
+overhead, so this is no hard one-second shutdown bound.
+The CLI installs a SIGTERM handler only when the option is set. The handler
+only reads the registry and sets a flag, as it may run while the main thread
+is inside the registry. The handler, and SIGINT's own `KeyboardInterrupt`, reach the main
 thread. There, a waiting main thread converts the interrupt to
 `QuotaResetExceededError`, and the reviewer (`review_rounds.py`) and debater
 (`discuss_loop.py`) executors cancel waiting workers before terminating
