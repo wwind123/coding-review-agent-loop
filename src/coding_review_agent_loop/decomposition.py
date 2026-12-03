@@ -45,6 +45,7 @@ from .protocol import (
     parse_architecture_impact_degradable,
     parse_execution_recommendation_payload,
     parse_signed_human_requirement_body,
+    signed_record_shape_diagnostics,
     sanitize_architecture_impact,
     validate_direct_readiness,
 )
@@ -3612,7 +3613,9 @@ def parse_child_disposition_override_records(
     """
     signed = parse_signed_human_requirement_body(body)
     if signed is None:
-        return (), ()
+        return (), signed_record_shape_diagnostics(
+            body, comment_locator, CHILD_DISPOSITION_OVERRIDE_KIND
+        )
     records: list[ChildDispositionOverride] = []
     ignored: list[str] = []
     for match in _FENCED_JSON_RE.finditer(signed):
@@ -3903,7 +3906,9 @@ def parse_child_plan_supersession_records(
     """
     signed = parse_signed_human_requirement_body(body)
     if signed is None:
-        return (), ()
+        return (), signed_record_shape_diagnostics(
+            body, comment_locator, CHILD_PLAN_SUPERSESSION_KIND
+        )
     records: list[ChildPlanSupersession] = []
     ignored: list[str] = []
     for match in _FENCED_JSON_RE.finditer(signed):

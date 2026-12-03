@@ -66,8 +66,12 @@ def test_board_family_partition_at_live_acquisition(tmp_path, capsys, flow, logi
     assert observations[0][0] is not observations[-1][0]
     comments = observations[-1]
     kwargs = {'issue_number': 56} if flow == 'plan' else {'pr_number': 77}
-    records = collect_reviewer_board_amendments(comments, flow=flow, **kwargs)
-    assert bool(records) == expected
+    # A marker inside the signed body fails the last-line shape rule (#2028).
+    assert not collect_reviewer_board_amendments(comments, flow=flow, **kwargs)
+    clean_runner, clean_config = fixture(tmp_path, flow, [raw(amendment(flow), login, user_id)],
+                                         trusted=trusted)
+    clean = acquire(clean_runner, clean_config, flow)
+    assert bool(collect_reviewer_board_amendments(clean, flow=flow, **kwargs)) == expected
     assert comments[0].body == body and comments[0].comment_id == 100
     if user_id != ACTOR[1]:
         assert protocol_comments(comments)[0].body == ''

@@ -2297,3 +2297,73 @@ def test_1986_admission_failure_yields_no_template_and_start_round_propagates(mo
             runner=object(), config=config,
         )
     ).status == "lookup-failed"
+
+
+# --- last-line signature rule (#2028) ---------------------------------------
+
+
+@pytest.mark.parametrize(
+    "trailer",
+    [
+        "\n\n-- coding-review-agent-loop",
+        "\n\n<!-- AGENT_STATE: blocking -->",
+        "\n\nThanks, applying this now.",
+    ],
+    ids=["tool-signature", "marker", "trailing-text"],
+)
+def test_board_amendment_followed_by_tool_text_is_ignored(trailer):
+    """`fenced-records-trailing`: a valid amendment stops counting when anything follows it."""
+    body = _amendment_body()
+    assert parse_reviewer_board_amendment_records(body, comment_locator="c1")[0]
+    records, ignored = parse_reviewer_board_amendment_records(body + trailer, comment_locator="c1")
+    assert records == ()
+    (diagnostic,) = ignored
+    assert diagnostic.startswith("c1: signed reviewer-board-amendment record ignored (")
+    # CRLF bodies are normalized before the shape check, so a valid one still parses.
+    crlf, _ = parse_reviewer_board_amendment_records(body.replace("\n", "\r\n"), comment_locator="c2")
+    assert crlf
+
+
+def _shape_warnings(caplog):
+    return [r.getMessage() for r in caplog.records
+            if "no longer counts as a signed human requirement" in r.getMessage()]
+
+
+@pytest.mark.parametrize("crlf", [False, True], ids=["lf", "crlf"])
+def test_loader_and_record_collection_report_a_rejected_amendment_once(caplog, crlf):
+    """#2028 item-1: the loader log and the record diagnostic share one per-comment report."""
+    from coding_review_agent_loop.github import _parse_issue_human_requirements
+
+    caplog.set_level("WARNING")
+    url = "https://github.com/OWNER/REPO/issues/942#issuecomment-5"
+
+    def observe(body):
+        raw = body.replace("\n", "\r\n") if crlf else body
+        issue = {"body": "", "url": "https://github.com/OWNER/REPO/issues/942",
+                 "comments": [{"author": {"login": "maintainer"}, "url": url,
+                               "createdAt": "2026-09-01T00:00:00Z", "body": raw}]}
+        diagnostics: list[str] = []
+        for _ in range(2):
+            assert _parse_issue_human_requirements(issue) == ()
+            assert collect_reviewer_board_amendments(
+                [SimpleNamespace(body=raw)], flow="plan", issue_number=942, ignored_sink=diagnostics
+            ) == ()
+        return [d for d in diagnostics if "signed reviewer-board-amendment record ignored" in d]
+
+    assert observe(_amendment_body() + "\n\nThanks, applying this now.") == []
+    assert len(_shape_warnings(caplog)) == 1
+    # An edited, differently invalid body is one new comment report, not two.
+    assert observe(_amendment_body() + "\n\n-- coding-review-agent-loop") == []
+    warnings = _shape_warnings(caplog)
+    assert len(warnings) == 2 and url in warnings[1]
+
+
+def test_record_collection_alone_reports_a_rejected_amendment_once():
+    """#2028 item-1: without a loader, repeated collection yields one diagnostic."""
+    body = _amendment_body() + "\n\n<!-- AGENT_STATE: blocking -->"
+    diagnostics: list[str] = []
+    for _ in range(3):
+        collect_reviewer_board_amendments(
+            [SimpleNamespace(body=body)], flow="plan", issue_number=942, ignored_sink=diagnostics
+        )
+    assert len([d for d in diagnostics if "record ignored" in d]) == 1

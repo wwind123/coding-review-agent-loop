@@ -44,8 +44,6 @@ _REQUIRED_KEYS = frozenset({"schema_version", "pr_number", "head", "row_ids", "r
 _OPTIONAL_KEYS = frozenset({"acknowledged_failing_row_ids"})
 _HEAD_RE = re.compile(r"[0-9a-f]{40}")
 _PLACEHOLDER_RE = re.compile(r"<[^<>\n]*>")
-_HUMAN_SIGNATURE_LINE_RE = re.compile(r"^\s*--\s*Human Reviewer\s*$", re.I)
-_SIGNATURE_LINE_RE = re.compile(r"^\s*--\s+\S")
 _EVIDENCE_KIND = "human-exact-head-evidence"
 _MANDATORY = frozenset({"blocking", "same-pr"})
 
@@ -293,19 +291,9 @@ def full_body_problem(full_body: object) -> str | None:
     """
     if not isinstance(full_body, str) or not full_body.strip():
         return "the complete live comment body is unavailable (fail closed)"
-    lines = [line for line in full_body.splitlines() if line.strip()]
-    if not lines or not _HUMAN_SIGNATURE_LINE_RE.match(lines[-1]):
-        return "content follows the standalone -- Human Reviewer signature"
-    for line in lines[:-1]:
-        if _HUMAN_SIGNATURE_LINE_RE.match(line):
-            return "the comment carries more than one human signature line"
-        if _SIGNATURE_LINE_RE.match(line):
-            return "the comment carries an agent or tool signature line"
-    from .protocol_markers import scan_reserved_markers
+    from .protocol_common import signed_body_shape_problem
 
-    if scan_reserved_markers(full_body) or "<!--" in full_body:
-        return "the comment carries a reserved protocol marker or record span"
-    return None
+    return signed_body_shape_problem(full_body)
 
 
 def classify_rows(

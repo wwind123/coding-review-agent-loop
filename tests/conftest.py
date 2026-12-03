@@ -79,6 +79,16 @@ def private_response_tempdir(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _reset_signed_shape_rejection_log():
+    """Signed-shape rejection logs dedupe per process; never leak across tests (#2028)."""
+    from coding_review_agent_loop.github import reset_signed_shape_rejection_log
+
+    reset_signed_shape_rejection_log()
+    yield
+    reset_signed_shape_rejection_log()
+
+
+@pytest.fixture(autouse=True)
 def _isolated_agy_settings_path(monkeypatch, tmp_path):
     """Keep simulated agent turns off the host's settings and shared lock."""
     from coding_review_agent_loop.agents import antigravity

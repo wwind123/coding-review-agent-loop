@@ -9834,6 +9834,14 @@ comments, issue acceptance criteria, reviewer item IDs, reviewer comments, and
 labels are never signed requirements, so a plain comment is silently not read
 as one by design.
 
+The signature must be the comment's last non-blank line. A comment with text
+after the signature, a second `-- ` signature line, an HTML comment (`<!--`),
+or a reserved protocol marker is not a signed requirement, and neither is a
+reviewer-board amendment, child-disposition override or child-plan supersession
+shaped that way. The run logs one warning naming the comment URL and the reason,
+so an edited comment that stopped counting is visible; post a corrected comment
+to restore it (#2028).
+
 **Adding instructions to an approved PR.** Signed PR comments are not limited to answering a **Human decision required**
 (exit status `4`) boundary. They are also the operator path for adding
 instructions to a PR that every reviewer has already approved at its head.
