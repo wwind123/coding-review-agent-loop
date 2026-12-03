@@ -32,11 +32,15 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 
-from .signed_input_record import SIGNED_INPUT_SUPERSESSION_PHASE, is_supersession_boundary
-
 ROUND_CLOSED_INCOMPLETE_PHASE = "round-closed-incomplete"
-# Summary phases that close a round only when their payload validates.
-CLOSURE_PHASES = frozenset({ROUND_CLOSED_INCOMPLETE_PHASE, SIGNED_INPUT_SUPERSESSION_PHASE})
+# The phase of the retired signed-input supersession record (#2054).  Its
+# reader was removed by #2191; the label stays here only so a leftover record
+# on a historical thread is an unvalidated closure summary: it never closes a
+# round and never counts as a reconciliation or settling summary.
+RETIRED_SIGNED_INPUT_SUPERSESSION_PHASE = "signed-input-supersession"
+# Summary phases that close a round only when their payload validates.  The
+# retired phase never validates.
+CLOSURE_PHASES = frozenset({ROUND_CLOSED_INCOMPLETE_PHASE, RETIRED_SIGNED_INPUT_SUPERSESSION_PHASE})
 CLOSURE_FLOWS = frozenset({"pr", "plan"})
 _MAX_TEXT = 4000
 
@@ -231,13 +235,12 @@ def is_unvalidated_closure_summary(metadata: object) -> bool:
 
 
 def is_round_closure_boundary(metadata: object) -> bool:
-    """The one closure-boundary predicate: the new record, or a legacy PR one.
+    """The one closure-boundary predicate: a valid closed-incomplete record.
 
-    The legacy signed-input supersession record (#2054) keeps closing PR rounds
-    for one release window after #2064; no code path writes it any more.
-    TODO(#2064): drop the legacy branch after that window.
+    A leftover record in the retired signed-input supersession phase is never
+    a boundary (#2191).
     """
-    return is_round_closed_incomplete(metadata) or is_supersession_boundary(metadata)
+    return is_round_closed_incomplete(metadata)
 
 
 def closed_round_reviewer_indexes(records: Sequence[object], *, flow: str, freshness: bool = True) -> frozenset[int]:
@@ -248,8 +251,7 @@ def closed_round_reviewer_indexes(records: Sequence[object], *, flow: str, fresh
     is also a freshness boundary: round N+1 needs fresh reviews from the full
     board, so every earlier reviewer record of the flow, from any round, is
     history only as well and can no longer carry an approval or satisfy the
-    primary gate.  A legacy supersession record closes only its own round.
-    ``freshness=False`` returns only the same-round closure (the no-progress
+    primary gate.  ``freshness=False`` returns only the same-round closure (the no-progress
     window, which already breaks at a closed round, still observes earlier
     settled rounds).
     """

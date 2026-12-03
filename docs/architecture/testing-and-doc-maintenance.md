@@ -379,14 +379,14 @@ bounded summary. The response-normalization
 strip helpers stay but are unreachable for live turns. The
 `--repair-backend`, `--repair-model`, `--repair-reasoning-effort`,
 `--repair-timeout-seconds` and `--containment-repair-*` flags were removed in
-#2162: passing one is a startup error saying no repair pass exists. The
+#2162; since #2191 argparse rejects one as an unrecognized argument. The
 `Config.repair_*` fields, the `repair` containment, runner and Antigravity role,
 `AntigravityBackend.run_repair` and the unread `reask_on_*` arguments of the
 validated turn went with them; old usage and history records that name the
 repair role stay decodable. The former repair, content-preservation, format-repair
 and shape-check audit modules are deleted (#2092); `tests/test_cli_repair.py`
-statically checks that only the no-op flag handling still names the repair
-backend and that none of the deleted modules is present or imported.
+statically checks that no source file names the repair backend any more
+(#2191) and that none of the deleted modules is present or imported.
 
 Semantic patch values stay strict. Canonical plan assembly and topology
 checkpoint publication refuse a degraded status. Every degradation produces a

@@ -219,8 +219,8 @@ def pr_no_progress_observations(
         )
     if current is not None and current.round_number not in closed_rounds:
         # A closure boundary excludes its round number at both sites, so a
-        # replacement review that reuses the number (a legacy supersession)
-        # counts neither live nor on resume.
+        # replacement review that reuses the number counts neither live nor
+        # on resume.
         observations[current.round_number] = current
     return tuple(observations[number] for number in sorted(observations))
 

@@ -29,8 +29,8 @@ def _latest_pr_approved_reviews_for_head(
     configured_names = {agent_display_name(agent) for agent in configured_reviewers}
     latest_by_reviewer = {}
     records = _extract_round_metadata_records(comments, flow="pr")
-    # A review of a round closed by a closed-incomplete record (#2064) or a
-    # legacy signed-input supersession record (#2054) is history only: it
+    # A review of a round closed by a closed-incomplete record (#2064) is
+    # history only: it
     # never carries approval, and it hides that reviewer's earlier same-head
     # reviews too.
     superseded = closed_round_review_indexes(records)

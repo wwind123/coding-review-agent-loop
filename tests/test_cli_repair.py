@@ -41,18 +41,14 @@ def test_default_antigravity_chain_uses_current_flash_generation(tmp_path):
 
 _SRC = Path(__file__).resolve().parents[1] / "src" / "coding_review_agent_loop"
 _DELETED_MODULES = ("repair", "repair_preservation", "shape_check_audit", "agents.format_repair")
-# Only the retired-flag rejection table (#2162) may still name the old flag.
-_RETIRED_FLAG_OWNERS = {"cli.py"}
-
-
-def test_repair_backend_is_named_only_by_the_retired_flag_table():
-    """`no-repair-backend-static`: grep repair_backend over src (#2092, #2162)."""
+def test_repair_backend_is_named_nowhere_in_src():
+    """`no-repair-backend-static`: grep repair_backend over src (#2092, #2162, #2191)."""
     matches = sorted(
         path.relative_to(_SRC).as_posix()
         for path in _SRC.rglob("*.py")
         if re.search(r"repair[_-]backend", path.read_text(encoding="utf-8"))
     )
-    assert matches and set(matches) <= _RETIRED_FLAG_OWNERS, matches
+    assert matches == []
 
 
 @pytest.mark.parametrize("module", _DELETED_MODULES)

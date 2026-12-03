@@ -124,7 +124,8 @@ def test_source_has_no_round_recovery_delete_remedy():
 
 
 def test_removed_remedy_modules_and_classes_are_gone():
-    for module in ("partial_round_recovery.py", "signed_input_supersession.py", "publication_resume.py"):
+    for module in ("partial_round_recovery.py", "signed_input_supersession.py", "publication_resume.py",
+                   "signed_input_record.py"):
         assert not (SRC / module).exists(), module
     text = "\n".join(path.read_text(encoding="utf-8") for path in _source_files())
     for name in ("PartialReviewRoundError", "PublicationResumeStop", "classification_resume_kind",

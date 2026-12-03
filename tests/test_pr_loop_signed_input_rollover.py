@@ -7,7 +7,7 @@ rather than ask for the round's reviews to be deleted.  Since #2064 stage 2 the
 round-wide closure rule handles this and every other rejection reason: one
 closed-incomplete record closes the round, its published findings carry
 forward as prior items, and no new signed-input supersession record is
-posted.  A legacy supersession record still closes its round.
+posted.  The legacy supersession reader was removed by #2191.
 """
 
 import dataclasses
@@ -22,10 +22,6 @@ from coding_review_agent_loop.errors import HumanDecisionRequiredError
 from coding_review_agent_loop.github import _parse_pr_human_requirements
 from coding_review_agent_loop.review_spool import ReviewRoundSpool
 from coding_review_agent_loop.round_closure import ROUND_CLOSED_INCOMPLETE_PHASE
-from coding_review_agent_loop.signed_input_record import (
-    SIGNED_INPUT_SUPERSESSION_PHASE,
-    decode_supersession_payload,
-)
 
 from agent_loop_helpers import FakeRunner, make_config
 from pr_loop_test_helpers import (
@@ -108,7 +104,8 @@ def _no_deletes(runner):
 
 
 def _supersessions(runner):
-    return [r for r in _pr_records(runner) if r.metadata.phase == SIGNED_INPUT_SUPERSESSION_PHASE]
+    # The retired #2054 phase; no code path writes it.
+    return [r for r in _pr_records(runner) if r.metadata.phase == "signed-input-supersession"]
 
 
 def _closures(runner):
@@ -148,34 +145,6 @@ def _interrupt_after_closure(runner, config, monkeypatch):
             run_pr_loop(runner, pr_number=77, config=config)
     (record,) = _closures(runner)
     assert _pr_records(runner)[-1].index == record.index
-    return record
-
-
-def _post_legacy_supersession(runner, config):
-    """A legacy #2054 supersession record, as an older release wrote it."""
-    from coding_review_agent_loop.round_metadata import PostedRoundMetadata, _attach_round_metadata
-    from coding_review_agent_loop.round_state import _resume_pr_round
-
-    comments = [SimpleNamespace(body=c["body"]) for c in runner.pr_payload["comments"]]
-    resumed = _resume_pr_round(comments, head_sha=HEAD, configured_reviewers=pr_loop.reviewers(config))
-    reviews = [r for r in _pr_records(runner) if r.metadata.role == "reviewer" and r.metadata.round_number == 1]
-    previous = sorted({str(i) for r in reviews for i in r.metadata.surfaced_reviewer_requirement_ids})
-    current = sorted(_rids(runner))
-    payload = decode_supersession_payload({
-        "round": 1, "head": HEAD,
-        "superseded": [{"agent": r.metadata.agent, "comment_id": None, "route": "edit-history"} for r in reviews],
-        "previous_requirement_ids": previous, "requirement_ids": current,
-        "item_number_high_water": resumed.next_unresolved_item_number - 1,
-    }, round_number=1, subject=HEAD)
-    assert payload is not None
-    metadata = PostedRoundMetadata(
-        flow="pr", role="summary", agent="Orchestrator", round_number=1, subject=HEAD,
-        prior_items=resumed.prior_items, phase=SIGNED_INPUT_SUPERSESSION_PHASE,
-        surfaced_reviewer_requirement_ids=tuple(current), signed_input_supersession=payload,
-    )
-    pr_loop.post_pr_comment(runner, config=config, pr_number=77, body=_attach_round_metadata(
-        "Review round 1 is superseded by new signed input. No comment needs to be deleted.", metadata))
-    (record,) = _supersessions(runner)
     return record
 
 
@@ -289,31 +258,6 @@ def test_closed_reviews_are_inert_for_approval_panel_and_resume(tmp_path, monkey
     assert _latest_pr_approved_reviews_for_head(
         comments, head_sha=HEAD, configured_reviewers=pr_loop.reviewers(config),
         human_requirements=requirements) == {}
-
-
-def test_legacy_supersession_record_still_closes_its_round(tmp_path, monkeypatch):
-    """Migration (#2064): an existing #2054 record keeps closing its round for one release."""
-    from coding_review_agent_loop.round_state import _resume_pr_round
-
-    runner, config = _conflict_stop(tmp_path, monkeypatch)
-    _follow_hint(runner)
-    record = _post_legacy_supersession(runner, config)
-    comments = [SimpleNamespace(body=c["body"]) for c in runner.pr_payload["comments"]]
-    resumed = _resume_pr_round(comments, head_sha=HEAD, configured_reviewers=pr_loop.reviewers(config))
-    assert resumed.round_number == 1 and resumed.reconciled and resumed.completed_reviews == ()
-    assert resumed.reconciliation_record.metadata.phase == SIGNED_INPUT_SUPERSESSION_PHASE
-    # The legacy record settles no findings: round 2 starts from its ledger.
-    _queue_fresh_round(runner, carried=())
-    before = len(runner.commands)
-
-    assert run_pr_loop(runner, pr_number=77, config=config) == 0
-
-    assert len(_supersessions(runner)) == 1 and not _closures(runner)
-    later = [r for r in _pr_records(runner) if r.index > record.index]
-    assert sorted({r.metadata.agent for r in later if r.metadata.role == "reviewer"}) == ["Codex", "Gemini"]
-    assert all(r.metadata.round_number >= 2 for r in later)
-    assert sorted(_agent_commands(runner, before)) == ["codex", "gemini"]
-    assert _no_deletes(runner)
 
 
 def test_single_published_review_on_two_reviewer_board_closes(tmp_path, monkeypatch):
@@ -453,27 +397,6 @@ def test_budget_exhausted_posts_the_closure_then_the_round_limit_stop(tmp_path, 
     assert sorted(r.metadata.agent for r in round_two) == ["Codex", "Gemini"]
 
 
-# --- unit: growth classifier and integrity gate ------------------------------
-
-
-def test_unit_supersession_payload_decoding():
-    a, b = "hr-" + "a" * 64, "hr-" + "b" * 64
-    good = {"round": 2, "head": HEAD, "superseded": [{"agent": "Codex", "comment_id": 9, "route": "carrier"}],
-            "previous_requirement_ids": [a], "requirement_ids": [a, b], "item_number_high_water": 3}
-    assert decode_supersession_payload(good, round_number=2, subject=HEAD)["requirement_ids"] == [a, b]
-    for bad in (
-        {**good, "round": 3},
-        {**good, "head": "f" * 40},
-        {**good, "requirement_ids": [a]},  # not growth
-        {**good, "previous_requirement_ids": [b], "requirement_ids": [a]},
-        {**good, "superseded": []},
-        {**good, "superseded": [{"agent": "Codex", "comment_id": 9, "route": "guess"}]},
-        {**good, "item_number_high_water": -1},
-        "not a mapping",
-    ):
-        assert decode_supersession_payload(bad, round_number=2, subject=HEAD) is None
-
-
 # --- managed-ci-binding-survives ---------------------------------------------
 
 
@@ -507,12 +430,7 @@ def test_managed_ci_authorization_survives_rollover_and_correlates_next_round(tm
         state="blocking", surfaced_reviewer_requirement_ids=(a,) if round_number == 1 else (a, b))
     supersession = PostedRoundMetadata(
         flow="pr", role="summary", agent="Orchestrator", round_number=1, subject=HEAD,
-        phase=SIGNED_INPUT_SUPERSESSION_PHASE, surfaced_reviewer_requirement_ids=(a, b),
-        signed_input_supersession=decode_supersession_payload({
-            "round": 1, "head": HEAD, "superseded": [{"agent": "Codex", "comment_id": 87, "route": "edit-history"}],
-            "previous_requirement_ids": [a], "requirement_ids": [a, b], "item_number_high_water": 0,
-        }, round_number=1, subject=HEAD))
-    assert supersession.signed_input_supersession is not None
+        phase="signed-input-supersession", surfaced_reviewer_requirement_ids=(a, b))
     coder = PostedRoundMetadata(flow="pr", role="coder", agent="agent-loop", round_number=3, subject=new_head)
     runner.intent_comments.extend([
         _managed_round_comment(87, review(1)),

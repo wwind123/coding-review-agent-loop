@@ -1,18 +1,18 @@
-"""Flags removed in #2162 after their one-release no-op window (#2065-#2067)."""
+"""Flags removed in #2162 after their one-release no-op window (#2065-#2067).
 
+Their hidden targeted-error registrations were removed by #2191, so argparse
+now rejects each one as an unrecognized argument.
+"""
+
+import argparse
 import re
 from pathlib import Path
 
 import pytest
 
 from agent_loop_helpers import FakeRunner
-from coding_review_agent_loop.cli import (
-    RETIRED_COMMON_FLAGS,
-    RETIRED_CONTAINMENT_FLAGS,
-    RETIRED_FLAGS,
-    RETIRED_PR_FLAGS,
-    build_parser,
-)
+from coding_review_agent_loop import cli
+from coding_review_agent_loop.cli import build_parser
 from coding_review_agent_loop.config import config_from_args
 
 
@@ -26,16 +26,22 @@ _STALL_FLAGS = (
     "--pr-step-back-line-window",
     "--pr-non-convergence-rounds",
 )
-_REPAIR_FLAGS = (
+_COMMON_REPAIR_FLAGS = (
     "--repair-backend",
     "--repair-model",
     "--repair-reasoning-effort",
     "--repair-timeout-seconds",
+)
+_CONTAINMENT_FLAGS = (
     "--containment-repair-memory-high",
     "--containment-repair-memory-max",
     "--containment-repair-memory-swap-max",
     "--containment-repair-tasks-max",
 )
+_PR_FLAGS = ("--review-unrecorded-head",)
+_COMMON_FLAGS = _STALL_FLAGS + _COMMON_REPAIR_FLAGS
+# Every flag removed by #2162, kept test-locally since the source table is gone.
+REMOVED_FLAGS = _COMMON_FLAGS + _CONTAINMENT_FLAGS + _PR_FLAGS
 
 # The subcommand prefix each formerly accepting parser needs to reach option parsing.
 _COMMON_PARSERS = {
@@ -51,57 +57,74 @@ _CONTAINMENT_ONLY_PARSERS = {
 }
 
 
-def _replacement_phrase(flag):
-    if flag in _STALL_FLAGS:
-        return "--no-progress-rounds"
-    if flag in _REPAIR_FLAGS:
-        return "no repair pass exists"
-    assert flag == "--review-unrecorded-head"
-    return "resumes as a review of the current head"
-
-
 def _cases():
-    for flag in RETIRED_COMMON_FLAGS + RETIRED_CONTAINMENT_FLAGS:
+    for flag in _COMMON_FLAGS + _CONTAINMENT_FLAGS:
         for name, prefix in _COMMON_PARSERS.items():
             yield pytest.param(flag, prefix, id=f"{name}{flag}")
-    for flag in RETIRED_CONTAINMENT_FLAGS:
+    for flag in _CONTAINMENT_FLAGS:
         for name, prefix in _CONTAINMENT_ONLY_PARSERS.items():
             yield pytest.param(flag, prefix, id=f"{name}{flag}")
-    for flag in RETIRED_PR_FLAGS:
+    for flag in _PR_FLAGS:
         yield pytest.param(flag, _COMMON_PARSERS["pr"], id=f"pr{flag}")
 
 
-def test_retired_table_covers_exactly_the_removed_flags():
-    assert set(RETIRED_FLAGS) == {*_STALL_FLAGS, *_REPAIR_FLAGS, "--review-unrecorded-head"}
-    assert set(RETIRED_COMMON_FLAGS + RETIRED_CONTAINMENT_FLAGS + RETIRED_PR_FLAGS) == set(RETIRED_FLAGS)
+def test_removed_flag_set_is_complete_and_the_registry_is_gone():
+    assert len(REMOVED_FLAGS) == len(set(REMOVED_FLAGS)) == 17
+    for name in (
+        "RETIRED_FLAGS", "RETIRED_COMMON_FLAGS", "RETIRED_CONTAINMENT_FLAGS",
+        "RETIRED_PR_FLAGS", "_RETIRED_FLAG_DEST", "_RetiredFlagAction", "_add_retired_flags",
+    ):
+        assert not hasattr(cli, name), name
 
 
 @pytest.mark.parametrize("form", ["bare", "valued", "equals"])
 @pytest.mark.parametrize("flag,prefix", list(_cases()))
-def test_retired_flag_is_rejected_with_its_replacement(capsys, flag, prefix, form):
-    """`retired-flag-rejected`: exit 2, naming the flag and its replacement."""
+def test_removed_flag_is_an_unrecognized_argument(capsys, flag, prefix, form):
+    """`retired-flag-unrecognized`: exit 2 with argparse's generic error naming the flag."""
     extra = {"bare": [flag], "valued": [flag, "3"], "equals": [f"{flag}=3"]}[form]
     with pytest.raises(SystemExit) as raised:
         build_parser().parse_args([*prefix, *extra])
     assert raised.value.code == 2
     err = capsys.readouterr().err
-    assert f"{flag} was removed (#2162)" in err
-    assert _replacement_phrase(flag) in err
+    assert "unrecognized arguments" in err
+    assert flag in err
+    assert "was removed (#2162)" not in err
 
 
-@pytest.mark.parametrize("flag", sorted(RETIRED_FLAGS))
-def test_retired_flag_prefix_is_not_matched_onto_a_live_option(capsys, flag):
-    """A unique prefix of a removed name hits the retired entry, never a live option."""
-    with pytest.raises(SystemExit) as raised:
-        build_parser().parse_args(["pr", "1", flag[:-1]])
-    assert raised.value.code == 2
-    assert f"{flag} was removed (#2162)" in capsys.readouterr().err
+def _all_parsers(parser):
+    yield parser
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            for child in action.choices.values():
+                yield from _all_parsers(child)
+
+
+def test_no_removed_flag_is_a_prefix_of_any_live_option():
+    """`retired-flag-no-abbreviation`: default allow_abbrev can never map a removed name onto a live option."""
+    parsers = list(_all_parsers(build_parser()))
+    assert len(parsers) > 5
+    live = {
+        option
+        for parser in parsers
+        for action in parser._actions
+        for option in action.option_strings
+    }
+    assert live
+    assert not set(REMOVED_FLAGS) & live
+    collisions = sorted((flag, option) for flag in REMOVED_FLAGS for option in live if option.startswith(flag))
+    assert collisions == []
 
 
 def test_plan_sweep_rounds_is_not_abbreviated_to_the_live_effort_option(capsys):
-    with pytest.raises(SystemExit):
+    with pytest.raises(SystemExit) as raised:
         build_parser().parse_args(["issue", "1", "--plan-sweep-rounds", "high"])
-    assert "--plan-sweep-rounds was removed" in capsys.readouterr().err
+    assert raised.value.code == 2
+    err = capsys.readouterr().err
+    assert "unrecognized arguments" in err
+    assert "--plan-sweep-rounds" in err
+    args, unknown = build_parser().parse_known_args(["issue", "1", "--plan-sweep-rounds", "high"])
+    assert args.plan_sweep_reasoning_effort is None
+    assert unknown == ["--plan-sweep-rounds", "high"]
 
 
 @pytest.mark.parametrize("command", ["issue", "pr", "managed-pr", "task", "discuss", "run-tests", "containment-preflight"])
@@ -109,7 +132,7 @@ def test_retired_flags_are_absent_from_help(capsys, command):
     with pytest.raises(SystemExit):
         build_parser().parse_args([command, "--help"])
     help_text = capsys.readouterr().out
-    for flag in RETIRED_FLAGS:
+    for flag in REMOVED_FLAGS:
         assert flag not in help_text
     assert "Deprecated no-op" not in help_text
     assert "ignored for one release" not in help_text

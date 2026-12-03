@@ -1657,8 +1657,8 @@ def test_the_no_progress_stop_shows_the_approach_alternative_after_k_reviews_of_
     assert len(_sb_coder_prompts(runner)) == 5
 
 
-def _closure_record(kind, round_number, subject, items):
-    """A tool-owned record closing ``round_number``: closed-incomplete or legacy supersession."""
+def _closure_record(round_number, subject, items):
+    """A tool-owned closed-incomplete record closing ``round_number``."""
     from coding_review_agent_loop.round_closure import (
         ROUND_CLOSED_INCOMPLETE_PHASE, build_round_closure_payload,
     )
@@ -1666,27 +1666,15 @@ def _closure_record(kind, round_number, subject, items):
         PostedRoundMetadata,
         _attach_round_metadata,
     )
-    from coding_review_agent_loop.signed_input_record import SIGNED_INPUT_SUPERSESSION_PHASE
 
-    if kind == "closed-incomplete":
-        payload = build_round_closure_payload(
-            flow="pr", round_number=round_number, subject=subject,
-            published=[("Codex", None)],
-            unreplayable=[("Codex", "published review could not be replayed")],
-            item_number_high_water=len(items),
-        )
-        assert payload is not None
-        fields = {"phase": ROUND_CLOSED_INCOMPLETE_PHASE, "round_closure": payload}
-    else:
-        fields = {
-            "phase": SIGNED_INPUT_SUPERSESSION_PHASE,
-            "signed_input_supersession": {
-                "round": round_number, "head": subject,
-                "superseded": [{"agent": "Codex", "comment_id": None, "route": "re-review"}],
-                "previous_requirement_ids": [], "requirement_ids": [],
-                "item_number_high_water": len(items),
-            },
-        }
+    payload = build_round_closure_payload(
+        flow="pr", round_number=round_number, subject=subject,
+        published=[("Codex", None)],
+        unreplayable=[("Codex", "published review could not be replayed")],
+        item_number_high_water=len(items),
+    )
+    assert payload is not None
+    fields = {"phase": ROUND_CLOSED_INCOMPLETE_PHASE, "round_closure": payload}
     metadata = PostedRoundMetadata(
         flow="pr", role="summary", agent="Orchestrator", round_number=round_number,
         subject=subject, prior_items=tuple(items), new_items=(), **fields,
@@ -1712,8 +1700,7 @@ def test_round_three_without_a_closure_still_stops_on_the_first_window(tmp_path)
     assert len(_sb_codex_prompts(runner)) == 3
 
 
-@pytest.mark.parametrize("kind", ["closed-incomplete", "legacy-supersession"])
-def test_a_closed_round_breaks_the_window_until_a_new_full_window(tmp_path, kind):
+def test_a_closed_round_breaks_the_window_until_a_new_full_window(tmp_path):
     """`pr-incomplete-round-breaks-window` (resume): the closed round never counts,
     its replacement review completes, and the stop waits for rounds 4-6."""
     from pr_loop_test_helpers import _append_orchestrator_record
@@ -1725,7 +1712,7 @@ def test_a_closed_round_breaks_the_window_until_a_new_full_window(tmp_path, kind
         if r.metadata.role == "coder" and r.metadata.round_number == 3
     )
     _append_orchestrator_record(
-        runner, _closure_record(kind, 3, SB_HEAD, coder_three.prior_items)
+        runner, _closure_record(3, SB_HEAD, coder_three.prior_items)
     )
     runner.codex_outputs.extend(_sb_review(carried=["item-1", "item-2"]) for _ in range(3))
     runner.claude_outputs.extend(_np_coders(3))
@@ -1735,9 +1722,8 @@ def test_a_closed_round_breaks_the_window_until_a_new_full_window(tmp_path, kind
     assert f"rounds 4-6 ended with the same head `{SB_HEAD}`" in message
     assert "[item-1]" in message and "[item-2]" in message
     assert len(_sb_codex_prompts(runner)) == 6
-    # A closed-incomplete round rolls straight over to round 4; the legacy
-    # supersession boundary resumes round 3's interrupted coder turn first.
-    assert len(_sb_coder_prompts(runner)) == (5 if kind == "closed-incomplete" else 6)
+    # A closed-incomplete round rolls straight over to round 4.
+    assert len(_sb_coder_prompts(runner)) == 5
     records = _np_records(runner, config)
     assert sorted(
         r.metadata.round_number for r in records if r.metadata.role == "reviewer"

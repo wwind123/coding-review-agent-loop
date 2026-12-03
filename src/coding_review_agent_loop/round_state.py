@@ -333,10 +333,9 @@ def _is_inert_post_reconciliation_checkpoint(
 def closed_round_review_indexes(
     records: Sequence[round_metadata.PostedRoundRecord],
 ) -> frozenset[int]:
-    """Indexes of PR reviewer records closed by a later closure boundary (#2054, #2064).
+    """Indexes of PR reviewer records closed by a later closure boundary (#2064).
 
-    A closed-incomplete record, or a legacy signed-input supersession record,
-    closes its round at its subject: every reviewer record of that round and
+    A closed-incomplete record closes its round at its subject: every reviewer record of that round and
     subject published before it is history only.  Readers that drop inert
     records (resume, panel evidence and scheduler history) never see it, and
     approval carry rejects it explicitly.
@@ -353,7 +352,7 @@ def drop_inert_post_reconciliation_checkpoints(
 ) -> tuple[round_metadata.PostedRoundRecord, ...]:
     """``records`` without the inert post-reconciliation checkpoints (#1553).
 
-    Reviews of a round closed by a closure boundary (#2054, #2064) are
+    Reviews of a round closed by a closure boundary (#2064) are
     dropped as well: they are history only for every authority reader.
     """
     inert = inert_post_reconciliation_checkpoint_indexes(records) | closed_round_review_indexes(records)
@@ -2145,7 +2144,7 @@ def _resume_pr_round_from_records(
             and metadata.subject == head_sha
             and record.index > reopened_below
         ) or (
-            # A closure boundary closes the round (#2054, #2064).
+            # A closure boundary closes the round (#2064).
             is_round_closure_boundary(metadata)
             and metadata.round_number == anchor_metadata.round_number
             and metadata.subject == head_sha

@@ -28,7 +28,6 @@ from coding_review_agent_loop.round_closure import (
     build_round_closure_payload,
 )
 from coding_review_agent_loop.round_metadata import PostedRoundMetadata, PostedRoundRecord
-from coding_review_agent_loop.signed_input_record import SIGNED_INPUT_SUPERSESSION_PHASE
 
 H = "a" * 40
 H2 = "b" * 40
@@ -242,26 +241,9 @@ def _unvalidated_closure(index, round_number):
     )
 
 
-def _legacy_supersession(index, round_number):
-    return PostedRoundRecord(
-        index=index,
-        metadata=PostedRoundMetadata(
-            flow="pr", role="summary", agent="Orchestrator", round_number=round_number,
-            subject=H, phase=SIGNED_INPUT_SUPERSESSION_PHASE,
-            signed_input_supersession={
-                "round": round_number, "head": H,
-                "superseded": [{"agent": "Codex", "comment_id": None, "route": "re-review"}],
-                "previous_requirement_ids": [], "requirement_ids": [],
-                "item_number_high_water": 2,
-            },
-        ),
-        body="",
-    )
-
-
 @pytest.mark.parametrize(
     "breaker",
-    ["closed-incomplete", "unvalidated-closure", "legacy-supersession", "no-coder-record",
+    ["closed-incomplete", "unvalidated-closure", "no-coder-record",
      "dispatch-head-mismatch", "no-review", "non-contiguous"],
 )
 def test_an_incomplete_closed_or_unmatched_round_breaks_the_window(breaker):
@@ -271,8 +253,6 @@ def test_an_incomplete_closed_or_unmatched_round_breaks_the_window(breaker):
         records.append(_closed_incomplete(32, 3))
     elif breaker == "unvalidated-closure":
         records.append(_unvalidated_closure(32, 3))
-    elif breaker == "legacy-supersession":
-        records.append(_legacy_supersession(32, 3))
     elif breaker == "no-coder-record":
         records = [r for r in records if not (r.metadata.role == "coder" and r.metadata.round_number == 4)]
     elif breaker == "dispatch-head-mismatch":
@@ -298,7 +278,7 @@ def test_an_incomplete_closed_or_unmatched_round_breaks_the_window(breaker):
 
 def test_inert_reviewer_records_of_a_closed_round_never_count_as_its_review():
     records = sorted(
-        [*_history(3), _legacy_supersession(32, 3)], key=lambda record: record.index
+        [*_history(3), _closed_incomplete(32, 3)], key=lambda record: record.index
     )
     # The coder record numbered 4 follows the closed round, but round 3's only
     # review is inert, so round 3 is no observation and the window breaks.
@@ -565,11 +545,10 @@ def test_the_pr_error_carries_the_route_only_when_bound(tmp_path, route):
     assert ("child plan" in message) == bool(route)
 
 
-@pytest.mark.parametrize("closure", ["closed-incomplete", "legacy-supersession"])
-def test_the_dispatch_round_never_counts_when_its_number_is_closed(closure):
+def test_the_dispatch_round_never_counts_when_its_number_is_closed():
     """A replacement review that reuses a closed round number counts neither
     live (as ``current``) nor durably, so both sites agree."""
-    record = _closed_incomplete(32, 3) if closure == "closed-incomplete" else _legacy_supersession(32, 3)
+    record = _closed_incomplete(32, 3)
     records = sorted([*_history(2), _review(30, 3, H), record], key=lambda r: r.index)
     observations = pr_no_progress_observations(records, current=Obs(3, H, IDS))
     assert [o.round_number for o in observations] == [1, 2]

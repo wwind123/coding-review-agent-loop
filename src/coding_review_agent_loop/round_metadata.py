@@ -74,7 +74,6 @@ from .review_scheduling import FORCE_FULL_SOURCES
 
 from .evidence_stall import stall_snapshot_is_consistent
 from .evidence_conversion import EvidenceConversionAudit, decode_capture_classification
-from .signed_input_record import decode_supersession_payload
 from .round_closure import decode_round_closure_payload
 
 
@@ -402,9 +401,6 @@ class PostedRoundMetadata:
     # The conversion audit on an ``evidence-conversion`` summary record; an
     # invalid audit decodes as None and is treated as unconverted.
     evidence_conversion: "EvidenceConversionAudit | None" = None
-    # The signed-input supersession payload (#2054) on a
-    # ``signed-input-supersession`` summary; malformed decodes as None.
-    signed_input_supersession: Mapping[str, object] | None = None
     # The closed-incomplete round payload (#2064) on a
     # ``round-closed-incomplete`` summary; malformed decodes as None.
     round_closure: Mapping[str, object] | None = None
@@ -2554,8 +2550,6 @@ def _encode_round_metadata(metadata: PostedRoundMetadata) -> str:
         )
     if metadata.evidence_conversion is not None:
         payload["evidence_conversion"] = metadata.evidence_conversion.to_payload()
-    if metadata.signed_input_supersession is not None:
-        payload["signed_input_supersession"] = dict(metadata.signed_input_supersession)
     if metadata.round_closure is not None:
         payload["round_closure"] = dict(metadata.round_closure)
     if metadata.conversion_stall_snapshot is not None:
@@ -3349,12 +3343,6 @@ def _decode_round_metadata_mapping(payload: Mapping[str, object]) -> PostedRound
             **_decode_coder_record_provenance(payload),
             evidence_stall=_decode_evidence_stall(payload),
             **_decode_conversion_fields(payload),
-            signed_input_supersession=(
-                decode_supersession_payload(
-                    payload["signed_input_supersession"],
-                    round_number=payload.get("round_number"), subject=payload.get("subject"),
-                ) if "signed_input_supersession" in payload else None
-            ),
             round_closure=(
                 decode_round_closure_payload(
                     payload["round_closure"], flow=payload.get("flow"),

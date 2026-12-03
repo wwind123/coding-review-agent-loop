@@ -136,15 +136,6 @@ def test_malformed_or_misbound_payload_decodes_as_none(mutate):
     assert decode_round_closure_payload(raw, flow="pr", round_number=2, subject=HEAD) is None
 
 
-def _legacy_malformed():
-    from coding_review_agent_loop.signed_input_record import SIGNED_INPUT_SUPERSESSION_PHASE
-    return PostedRoundMetadata(
-        flow="pr", role="summary", agent="Orchestrator", round_number=2, subject=HEAD,
-        prior_items=(PRIOR,), phase=SIGNED_INPUT_SUPERSESSION_PHASE,
-        signed_input_supersession={"round": 2},
-    )
-
-
 def _colliding():
     # The reserved obligation number 5 names an unrelated ordinary finding.
     other = UnresolvedReviewItem(
@@ -156,9 +147,8 @@ def _colliding():
 
 @pytest.mark.parametrize("closure", [
     lambda: _closure(payload={"round": 2}),
-    _legacy_malformed,
     _colliding,
-], ids=["malformed-payload", "malformed-legacy-supersession", "obligation-number-collision"])
+], ids=["malformed-payload", "obligation-number-collision"])
 def test_unvalidated_closure_summary_never_closes_or_settles_the_round(closure):
     """Item-1/item-3 class: a closure-phase summary that does not validate is
     neither a closure nor a reconciliation; the round stays open for settlement."""
@@ -383,13 +373,18 @@ def test_plan_resume_rolls_into_next_round_without_closed_reviews():
     assert {r.metadata.agent for r in open_round.completed_reviews} == {"Codex", "Gemini"}
 
 
-def test_legacy_supersession_predicate_stays_pr_only():
-    from coding_review_agent_loop.signed_input_record import SIGNED_INPUT_SUPERSESSION_PHASE
+def test_retired_supersession_phase_never_closes_a_plan_round():
+    """#2191: the retired phase is an inert closure-phase label on either flow."""
+    from coding_review_agent_loop.round_closure import (
+        RETIRED_SIGNED_INPUT_SUPERSESSION_PHASE,
+        is_unvalidated_closure_summary,
+    )
     legacy_plan = PostedRoundMetadata(
         flow="plan", role="summary", agent="Orchestrator", round_number=2, subject=PLAN_SUBJECT,
-        phase=SIGNED_INPUT_SUPERSESSION_PHASE, signed_input_supersession={"round": 2},
+        phase=RETIRED_SIGNED_INPUT_SUPERSESSION_PHASE,
     )
     assert not is_round_closure_boundary(legacy_plan)
+    assert is_unvalidated_closure_summary(legacy_plan)
 
 
 # --- head advance after a closure boundary (item-2) ---------------------------
@@ -431,21 +426,7 @@ def test_unrecorded_head_advance_after_closure_recovers_the_closure_ledger(new_i
             item_number_high_water=0,
         ),
     ),
-    lambda: PostedRoundMetadata(
-        flow="pr", role="summary", agent="Orchestrator", round_number=1, subject=HEAD,
-        phase=__import__("coding_review_agent_loop.signed_input_record", fromlist=["x"]).SIGNED_INPUT_SUPERSESSION_PHASE,
-        surfaced_reviewer_requirement_ids=("hr-" + "a" * 64, "hr-" + "b" * 64),
-        signed_input_supersession=__import__(
-            "coding_review_agent_loop.signed_input_record", fromlist=["x"]
-        ).decode_supersession_payload({
-            "round": 1, "head": HEAD,
-            "superseded": [{"agent": "Codex", "comment_id": 11, "route": "carrier"}],
-            "previous_requirement_ids": ["hr-" + "a" * 64],
-            "requirement_ids": ["hr-" + "a" * 64, "hr-" + "b" * 64],
-            "item_number_high_water": 0,
-        }, round_number=1, subject=HEAD),
-    ),
-], ids=["closed-incomplete", "legacy-supersession"])
+], ids=["closed-incomplete"])
 def test_empty_ledger_closure_without_coder_is_a_coherent_head_advance_handoff(closure):
     """Item-5: round 1 with no coder record, approving reviews and a closure
     carrying no ledger, then a push: resume proceeds as an ordinary fresh
