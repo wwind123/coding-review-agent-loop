@@ -385,8 +385,8 @@ strip helpers stay but are unreachable for live turns. The
 validated turn went with them; old usage and history records that name the
 repair role stay decodable. The former repair, content-preservation, format-repair
 and shape-check audit modules are deleted (#2092); `tests/test_cli_repair.py`
-statically checks that only the no-op flag handling still names the repair
-backend and that none of the deleted modules is present or imported.
+statically checks that no source file names the repair backend any more
+(#2191) and that none of the deleted modules is present or imported.
 
 Semantic patch values stay strict. Canonical plan assembly and topology
 checkpoint publication refuse a degraded status. Every degradation produces a

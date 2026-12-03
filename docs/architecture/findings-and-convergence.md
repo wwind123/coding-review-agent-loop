@@ -416,7 +416,7 @@ alternative, the newest step-back summary, replayed per primary segment;
 and sweep stay prompts (`PLAN_STEP_BACK_ROUNDS`, `PLAN_SWEEP_ROUNDS`),
 replay-derived (see [review scheduling](review-scheduling.md)).
 `--plan-step-back-rounds`, `--plan-step-back-escalation-rounds`,
-`--plan-primary-stall-rounds` and `--plan-sweep-rounds` are in that table too.
+`--plan-primary-stall-rounds` and `--plan-sweep-rounds` were removed (#2162) too.
 History export labels the stop `plan-no-progress` and keeps `plan-step-back` and
 `plan-primary-stall` for old comments. The legacy-field AST guard also covers
 the plan modules.
