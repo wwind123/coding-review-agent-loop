@@ -2058,3 +2058,79 @@ def test_implementation_without_blocked_disposition_still_clears_the_item():
         source_round=2,
     )
     assert reconciled == []
+
+
+# --- signed-shape rejection logging (#2028) ----------------------------------
+
+
+def _shape_warnings(caplog):
+    return [
+        record.getMessage() for record in caplog.records
+        if "no longer counts as a signed human requirement" in record.getMessage()
+    ]
+
+
+def test_trailing_text_after_signature_is_rejected_and_logged_once(caplog):
+    """`trailing-text-logged-once`: one warning per (locator, body), never per parse."""
+    from coding_review_agent_loop.github import (
+        _parse_issue_human_requirements,
+        _parse_pr_human_requirements,
+    )
+
+    caplog.set_level("WARNING")
+    url = "https://github.com/OWNER/REPO/pull/77#issuecomment-1"
+    secret = "Please rename the helper."
+    comment = {"author": {"login": "maintainer"}, "createdAt": "2026-09-01T00:00:00Z",
+               "url": url, "body": f"{secret}\n\n-- Human Reviewer\n\nThanks!"}
+    for _ in range(3):
+        assert _parse_pr_human_requirements({"comments": [comment], "reviews": []}) == ()
+        assert _parse_issue_human_requirements({"body": "", "comments": [comment]}) == ()
+    (warning,) = _shape_warnings(caplog)
+    assert url in warning and "content follows the standalone -- Human Reviewer signature" in warning
+    assert secret not in warning and "Thanks!" not in warning
+
+    edited = dict(comment, body=f"{secret}\n<!-- note -->\n-- Human Reviewer")
+    for _ in range(2):
+        assert _parse_pr_human_requirements({"comments": [edited], "reviews": []}) == ()
+    warnings = _shape_warnings(caplog)
+    assert len(warnings) == 2
+    assert url in warnings[1] and "reserved protocol marker" in warnings[1]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "No signature at all.",
+        "-- Human Reviewer\nText after an empty prefix.",
+        "Please rename the helper.\n\n-- Human Reviewer",
+    ],
+    ids=["unsigned", "empty-prefix", "well-shaped"],
+)
+def test_shape_rejection_log_is_silent_for_unsigned_empty_prefix_and_valid(caplog, body):
+    from coding_review_agent_loop.github import _parse_pr_human_requirements
+
+    caplog.set_level("WARNING")
+    comment = {"author": {"login": "maintainer"}, "createdAt": "2026-09-01T00:00:00Z",
+               "url": "https://github.com/OWNER/REPO/pull/77#issuecomment-1", "body": body}
+    _parse_pr_human_requirements({"comments": [comment], "reviews": []})
+    assert _shape_warnings(caplog) == []
+
+
+def test_shape_rejection_log_state_does_not_leak_between_tests_first(caplog):
+    _log_one_rejection(caplog)
+
+
+def test_shape_rejection_log_state_does_not_leak_between_tests_second(caplog):
+    _log_one_rejection(caplog)
+
+
+def _log_one_rejection(caplog):
+    """Both tests share a locator and body; the autouse reset keeps each logging once."""
+    from coding_review_agent_loop.github import _parse_pr_human_requirements
+
+    caplog.set_level("WARNING")
+    comment = {"author": {"login": "maintainer"}, "createdAt": "2026-09-01T00:00:00Z",
+               "url": "https://github.com/OWNER/REPO/pull/77#issuecomment-1",
+               "body": "Do X.\n-- Human Reviewer\nmore"}
+    _parse_pr_human_requirements({"comments": [comment], "reviews": []})
+    assert len(_shape_warnings(caplog)) == 1

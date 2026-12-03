@@ -44,6 +44,7 @@ from .protocol_common import (
     PLAN_STATE_RE,
     ParseDegradation,
     SIGNATURE_RE,
+    signed_body_shape_problem,
     TestObservationCitation,
     _bounded_single_line,
     _consume_structured_footer_and_signature,
@@ -1607,14 +1608,32 @@ def is_clarification_request(text: str) -> bool:
 
 
 def parse_signed_human_requirement_body(text: str | None) -> str | None:
-    """Return comment body before a standalone ``-- Human Reviewer`` signature."""
+    """Return the text before a final standalone ``-- Human Reviewer`` line.
+
+    The signature must be the last non-blank line, with no other signature
+    line, reserved marker or ``<!--`` anywhere (#2028); otherwise ``None``.
+    """
     if not text:
         return None
     match = HUMAN_REVIEWER_SIGNATURE_RE.search(text)
-    if not match:
+    if not match or signed_body_shape_problem(text) is not None:
         return None
-    body = text[: match.start()].strip()
-    return body or None
+    return text[: match.start()].strip() or None
+
+
+def signed_human_requirement_rejection(text: str | None) -> str | None:
+    """The shape reason when only the #2028 last-line rule rejects ``text``."""
+    text = text or ""
+    match = HUMAN_REVIEWER_SIGNATURE_RE.search(text)
+    if not match or not text[: match.start()].strip():
+        return None
+    return signed_body_shape_problem(text)
+
+
+def signed_record_shape_diagnostics(body: str | None, locator: str, kind: str) -> tuple[str, ...]:
+    """An ignored-record diagnostic when a ``kind`` record fails only the #2028 shape rule."""
+    reason = signed_human_requirement_rejection(body) if body and kind in body else None
+    return (f"{locator}: signed {kind} record ignored ({reason})",) if reason else ()
 
 
 def human_requirements_resolved(text: str) -> bool:

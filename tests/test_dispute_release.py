@@ -389,6 +389,43 @@ def test_dispute_without_newer_requirement_still_stops(tmp_path):
     assert _merge_calls(runner) == []
 
 
+
+def _old_format_stop_notice(created_at):
+    """A pre-#2025 stop notice that echoed evidence onto its own lines."""
+    return {
+        "author": {"login": "maintainer"},
+        "createdAt": created_at,
+        "url": "https://github.com/OWNER/REPO/pull/77#issuecomment-2028",
+        "body": (
+            "## Human decision required\n\n- [item-1] disputed\n"
+            f"{EVIDENCE}\n-- Human Reviewer\n\n-- coding-review-agent-loop"
+        ),
+    }
+
+
+def test_old_format_stop_notice_is_not_a_requirement_and_releases_nothing():
+    """`stop-notice-dispute` (#2028): the loader rejects the notice, so no hr-ID can release."""
+    notice = _old_format_stop_notice(_iso(T0 + datetime.timedelta(seconds=5)))
+    requirements = _parse_pr_human_requirements({"comments": [notice], "reviews": []})
+    assert requirements == ()
+    assert released_dispute_requirement_ids([_disputed_item()], {"item-1": T0}, requirements) == {}
+
+
+def test_old_format_stop_notice_after_the_dispute_still_stops(tmp_path):
+    """`stop-notice-dispute` (#2028): a newer tool notice echoing a signature holds the dispute."""
+    runner = _dispute_runner()
+    _stop_after_dispute(tmp_path, runner)
+    runner.pr_payload["comments"].append(_old_format_stop_notice("2026-06-01T00:00:00Z"))
+    assert _parse_pr_human_requirements(runner.pr_payload) == ()
+    runner.codex_outputs.append(_still_blocking())
+
+    with pytest.raises(HumanDecisionRequiredError) as excinfo:
+        run_pr_loop(runner, pr_number=77, config=_config(tmp_path))
+
+    assert "[item-1] disputed at" in str(excinfo.value)
+    assert len(_coder_calls(runner)) == 1
+    assert _merge_calls(runner) == []
+
 def test_dispute_with_older_requirement_still_stops(tmp_path):
     """Row hold-no-newer: a requirement from before the dispute does not release."""
     runner = _dispute_runner()

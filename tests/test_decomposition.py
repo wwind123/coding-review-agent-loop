@@ -4974,3 +4974,41 @@ def test_child_override_bound_to_another_parent_or_plan_stops_with_exit_4():
         assert "but the bound topology is parent #55 / plan plan-hash" in parts.what
         assert parts.clear.startswith("Remove or correct the signed override at parent issue #55")
         assert parts.safe_to_automate is False
+
+
+# --- last-line signature rule (#2028) ---------------------------------------
+
+
+@pytest.mark.parametrize(
+    "trailer",
+    ["\n\n-- coding-review-agent-loop", "\n<!-- AGENT_STATE: blocking -->\n-- OpenAI Codex"],
+    ids=["tool-signature", "marker-and-agent-signature"],
+)
+def test_signed_override_and_supersession_followed_by_tool_text_are_ignored(trailer):
+    """`fenced-records-trailing`: overrides and supersessions follow the shared shape rule."""
+    from coding_review_agent_loop.decomposition import (
+        format_child_disposition_override_comment,
+        format_child_plan_supersession_comment,
+        parse_child_disposition_override_records,
+        parse_child_plan_supersession_records,
+    )
+
+    override = format_child_disposition_override_comment(
+        parent_issue=55, plan_hash="plan-hash", stage_id="stage-one",
+        disposition="direct-implementation", rationale="Ready to run.",
+    )
+    supersession = format_child_plan_supersession_comment(
+        child_issue=56, parent_issue=55, stage_id="stage-one",
+        superseded_plan_hash="a" * 64, rationale="Replan the child.",
+    )
+    cases = (
+        (override, parse_child_disposition_override_records, "child-execution-disposition-override"),
+        (supersession, parse_child_plan_supersession_records, "child-plan-supersession"),
+    )
+    for body, parse, kind in cases:
+        records, _ = parse(body, comment_locator="c1")
+        assert len(records) == 1
+        records, ignored = parse(body + trailer, comment_locator="c1")
+        assert records == ()
+        (diagnostic,) = ignored
+        assert diagnostic.startswith(f"c1: signed {kind} record ignored (")

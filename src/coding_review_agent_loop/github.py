@@ -66,7 +66,8 @@ from .round_transport import (
     MAX_GITHUB_BODY_CHARS,
     prepare_round_comment,
 )
-from .protocol import parse_signed_human_requirement_body
+from .protocol import parse_signed_human_requirement_body, signed_human_requirement_rejection
+from .protocol_common import log_signed_shape_rejection, reset_signed_shape_rejection_log  # noqa: F401
 from .protocol_markers import (
     ISSUE_BODY_SURFACE,
     ISSUE_COMMENT_SURFACE,
@@ -2317,12 +2318,21 @@ def _is_board_amendment_record(signed_body: str) -> bool:
     return is_reviewer_board_amendment_only(signed_body)
 
 
+def _signed_body(source_type: str, raw: object, locator: object) -> str | None:
+    """Parse one signed body; log a last-line-rule rejection once (#2028)."""
+    raw = raw if isinstance(raw, str) else None
+    body = parse_signed_human_requirement_body(raw)
+    if body is None and raw and (reason := signed_human_requirement_rejection(raw)):
+        log_signed_shape_rejection(source_type, _optional_str(locator), raw, reason)
+    return body
+
+
 def _parse_pr_human_requirements(data: dict[str, object]) -> tuple[HumanReviewRequirement, ...]:
     requirements: list[HumanReviewRequirement] = []
     for raw_comment in data.get("comments") or []:
         if not isinstance(raw_comment, dict):
             continue
-        body = parse_signed_human_requirement_body(raw_comment.get("body"))
+        body = _signed_body("PR comment", raw_comment.get("body"), raw_comment.get("url"))
         if body is None or _is_board_amendment_record(body):
             continue
         requirements.append(
@@ -2337,7 +2347,9 @@ def _parse_pr_human_requirements(data: dict[str, object]) -> tuple[HumanReviewRe
     for raw_review in data.get("reviews") or []:
         if not isinstance(raw_review, dict):
             continue
-        body = parse_signed_human_requirement_body(raw_review.get("body"))
+        body = _signed_body(
+            "PR review", raw_review.get("body"), raw_review.get("url") or raw_review.get("id")
+        )
         if body is None:
             continue
         requirements.append(
@@ -2751,7 +2763,7 @@ def get_issue_context(runner: Runner, *, config: AgentLoopConfig, issue_number: 
 
 def _parse_issue_human_requirements(data: dict[str, object]) -> tuple[HumanReviewRequirement, ...]:
     requirements: list[HumanReviewRequirement] = []
-    issue_body = parse_signed_human_requirement_body(_optional_str(data.get("body")))
+    issue_body = _signed_body("Issue body", data.get("body"), data.get("url"))
     if issue_body is not None:
         requirements.append(
             HumanReviewRequirement(
@@ -2765,7 +2777,7 @@ def _parse_issue_human_requirements(data: dict[str, object]) -> tuple[HumanRevie
     for raw_comment in data.get("comments") or []:
         if not isinstance(raw_comment, dict):
             continue
-        body = parse_signed_human_requirement_body(_optional_str(raw_comment.get("body")))
+        body = _signed_body("Issue comment", raw_comment.get("body"), raw_comment.get("url"))
         if body is None or _is_board_amendment_record(body):
             continue
         requirements.append(

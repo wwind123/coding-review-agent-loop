@@ -10,7 +10,7 @@ import re
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from .errors import AgentLoopError
-from .protocol_markers import sanitize_historical_text
+from .protocol_markers import sanitize_historical_text, scan_reserved_markers
 
 
 # Preserve the existing diagnostic channel across the ownership move.
@@ -51,6 +51,58 @@ ANY_HEADING_RE = re.compile(r"^\s*#{1,6}\s+\S")
 HTML_COMMENT_RE = re.compile(r"^\s*<!--.*-->\s*$")
 
 SIGNATURE_RE = re.compile(r"^\s*--\s+\S")
+
+# One line, matched per line (no re.M): the standalone human signature (#2028).
+HUMAN_SIGNATURE_LINE_RE = re.compile(r"^\s*--\s*Human Reviewer\s*$", re.I)
+
+
+def signed_body_shape_problem(text: str) -> str | None:
+    """Why a complete body is not a well-shaped human-signed body, or ``None``.
+
+    Shared by the signed-requirement parser and the evidence waiver (#2028):
+    the last non-blank line must be the standalone human signature, no earlier
+    line may be a human or agent/tool signature line, and the body may carry
+    no reserved protocol marker and no ``<!--``.
+    """
+    lines = [line for line in text.splitlines() if line.strip()]
+    if not lines or not HUMAN_SIGNATURE_LINE_RE.match(lines[-1]):
+        return "content follows the standalone -- Human Reviewer signature"
+    for line in lines[:-1]:
+        if HUMAN_SIGNATURE_LINE_RE.match(line):
+            return "the comment carries more than one human signature line"
+        if SIGNATURE_RE.match(line):
+            return "the comment carries an agent or tool signature line"
+    if scan_reserved_markers(text) or "<!--" in text:
+        return "the comment carries a reserved protocol marker or record span"
+    return None
+
+
+_signed_shape_rejections_logged: set[tuple[str, str]] = set()
+
+
+def reset_signed_shape_rejection_log() -> None:
+    """Forget which signed-shape rejections were already logged (tests, new runs)."""
+    _signed_shape_rejections_logged.clear()
+
+
+def log_signed_shape_rejection(
+    source_type: str, locator: str | None, body: str, reason: str
+) -> None:
+    """Warn once per (locator, body digest) that a signed body stopped counting."""
+    import hashlib
+
+    key = (locator or "no-locator", hashlib.sha256(body.encode("utf-8")).hexdigest())
+    if key in _signed_shape_rejections_logged:
+        return
+    _signed_shape_rejections_logged.add(key)
+    _logger.warning(
+        "%s %s no longer counts as a signed human requirement: %s "
+        "(the standalone -- Human Reviewer signature must be the last line, with no "
+        "other signature line, protocol marker or HTML comment)",
+        source_type,
+        key[0],
+        reason,
+    )
 
 BULLET_RE = re.compile(r"^\s*(?:[-*+]\s+|\d+[.)]\s+)(?P<text>.+?)\s*$")
 

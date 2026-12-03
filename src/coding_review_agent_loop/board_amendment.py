@@ -34,7 +34,11 @@ from dataclasses import dataclass
 from typing import TypeVar
 
 from .errors import AgentLoopError, HumanDecisionRequiredError
-from .protocol import UnresolvedReviewItem, parse_signed_human_requirement_body
+from .protocol import (
+    UnresolvedReviewItem,
+    parse_signed_human_requirement_body,
+    signed_record_shape_diagnostics,
+)
 from .round_metadata import (
     PostedRoundRecord,
 )
@@ -395,9 +399,12 @@ def parse_reviewer_board_amendment_records(
     """
     # GitHub hands CRLF bodies back verbatim; the signature parser and the fence
     # regex only understand LF, so normalize before either runs (#1133).
-    signed = parse_signed_human_requirement_body(_normalize_newlines(body))
+    normalized = _normalize_newlines(body)
+    signed = parse_signed_human_requirement_body(normalized)
     if signed is None:
-        return (), ()
+        return (), signed_record_shape_diagnostics(
+            normalized, comment_locator, REVIEWER_BOARD_AMENDMENT_KIND
+        )
     records: list[ReviewerBoardAmendment] = []
     ignored: list[str] = []
     if _amendment_shaped_block(signed) is not None:

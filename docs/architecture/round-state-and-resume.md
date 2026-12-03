@@ -670,6 +670,8 @@ Key contracts to preserve when changing the implementation:
   unverified. Verification fields are provenance only, and requirement IDs do
   not depend on them. Reviewer-board amendments, child-disposition overrides,
   and child-plan supersessions are not covered and remain textual.
+  Every route shares one parser, and the waiver its check: the signature must
+  be the last non-blank line, with no other signature, marker or `<!--` (#2028).
 - Keep untrusted issue/PR prose and model output separate from tool-owned
   protocol markers. A marker or model signature alone is not authentication.
   Untrusted text that merely names a reserved token is neutralized into the
