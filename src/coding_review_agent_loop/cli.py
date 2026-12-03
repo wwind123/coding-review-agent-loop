@@ -158,89 +158,6 @@ def _evidence_row_list(value: str) -> tuple[str, ...]:
     return tuple(rows)
 
 
-_NO_PROGRESS_REPLACEMENT = "use --no-progress-rounds instead"
-_NO_REPAIR_REPLACEMENT = (
-    "no repair pass exists; a rejected structured response is re-asked to the same agent"
-)
-_CURRENT_HEAD_REPLACEMENT = (
-    "an unrecorded head already resumes as a review of the current head, "
-    "so there is nothing to override"
-)
-
-# Flags removed in #2162 after one release as accepted-and-ignored no-ops
-# (#2065, #2066, #2067).  They stay registered, hidden, so that passing one is
-# a startup error naming the replacement instead of argparse's generic
-# "unrecognized arguments", and so that argparse cannot prefix-match a removed
-# name onto a surviving option (for example ``--plan-sweep-rounds`` onto
-# ``--plan-sweep-reasoning-effort``).
-RETIRED_FLAGS: dict[str, str] = {
-    "--sub-item-stall-rounds": _NO_PROGRESS_REPLACEMENT,
-    "--plan-primary-stall-rounds": _NO_PROGRESS_REPLACEMENT,
-    "--plan-step-back-rounds": _NO_PROGRESS_REPLACEMENT,
-    "--plan-sweep-rounds": _NO_PROGRESS_REPLACEMENT,
-    "--plan-step-back-escalation-rounds": _NO_PROGRESS_REPLACEMENT,
-    "--pr-step-back-rounds": _NO_PROGRESS_REPLACEMENT,
-    "--pr-step-back-line-window": _NO_PROGRESS_REPLACEMENT,
-    "--pr-non-convergence-rounds": _NO_PROGRESS_REPLACEMENT,
-    "--repair-backend": _NO_REPAIR_REPLACEMENT,
-    "--repair-model": _NO_REPAIR_REPLACEMENT,
-    "--repair-reasoning-effort": _NO_REPAIR_REPLACEMENT,
-    "--repair-timeout-seconds": _NO_REPAIR_REPLACEMENT,
-    "--containment-repair-memory-high": _NO_REPAIR_REPLACEMENT,
-    "--containment-repair-memory-max": _NO_REPAIR_REPLACEMENT,
-    "--containment-repair-memory-swap-max": _NO_REPAIR_REPLACEMENT,
-    "--containment-repair-tasks-max": _NO_REPAIR_REPLACEMENT,
-    "--review-unrecorded-head": _CURRENT_HEAD_REPLACEMENT,
-}
-RETIRED_COMMON_FLAGS: tuple[str, ...] = (
-    "--sub-item-stall-rounds",
-    "--plan-primary-stall-rounds",
-    "--plan-step-back-rounds",
-    "--plan-sweep-rounds",
-    "--plan-step-back-escalation-rounds",
-    "--pr-step-back-rounds",
-    "--pr-step-back-line-window",
-    "--pr-non-convergence-rounds",
-    "--repair-backend",
-    "--repair-model",
-    "--repair-reasoning-effort",
-    "--repair-timeout-seconds",
-)
-RETIRED_CONTAINMENT_FLAGS: tuple[str, ...] = (
-    "--containment-repair-memory-high",
-    "--containment-repair-memory-max",
-    "--containment-repair-memory-swap-max",
-    "--containment-repair-tasks-max",
-)
-RETIRED_PR_FLAGS: tuple[str, ...] = ("--review-unrecorded-head",)
-# A dest no live code reads from ``vars(args)``; with ``default=SUPPRESS`` it
-# never appears on the namespace at all.
-_RETIRED_FLAG_DEST = "retired_flag_sink"
-
-
-class _RetiredFlagAction(argparse.Action):
-    """Reject a removed flag with a message that names its replacement."""
-
-    def __init__(self, option_strings, dest, **kwargs):
-        kwargs["nargs"] = "?"
-        super().__init__(option_strings, dest, **kwargs)
-
-    def __call__(self, parser, namespace, values, option_string=None):
-        flag = self.option_strings[0]
-        parser.error(f"{flag} was removed (#2162): {RETIRED_FLAGS[flag]}")
-
-
-def _add_retired_flags(parser: argparse.ArgumentParser, flags: Sequence[str]) -> None:
-    for flag in flags:
-        parser.add_argument(
-            flag,
-            action=_RetiredFlagAction,
-            dest=_RETIRED_FLAG_DEST,
-            default=argparse.SUPPRESS,
-            help=argparse.SUPPRESS,
-        )
-
-
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Run a local coder -> reviewer PR review loop.",
@@ -474,7 +391,6 @@ def build_parser() -> argparse.ArgumentParser:
                 "the outer bound)."
             ),
         )
-        _add_retired_flags(subparser, RETIRED_COMMON_FLAGS)
         subparser.add_argument(
             "--flat-child-limit",
             type=int,
@@ -1607,7 +1523,6 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="POSITIVE_ID",
         help="Complete expected-closing issue set for this existing PR; repeatable.",
     )
-    _add_retired_flags(pr, RETIRED_PR_FLAGS)
     pr.add_argument(
         "--supersede-expected-closing-contract",
         action="store_true",
@@ -2124,7 +2039,6 @@ def add_containment_options(parser: argparse.ArgumentParser) -> None:
                 default=None,
                 help=f"Override {label} for the {role} role.",
             )
-    _add_retired_flags(parser, RETIRED_CONTAINMENT_FLAGS)
     add_test_worker_options(parser)
 
 

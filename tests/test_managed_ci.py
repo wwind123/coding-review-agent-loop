@@ -5329,14 +5329,24 @@ def test_recovery_renderer_finds_issue_identifier_after_options_and_consumes_std
     assert args.issue_number == 643
 
 
+# The flags removed in #2162; argparse rejects them as unrecognized (#2191).
+_REMOVED_2162_FLAGS = (
+    "--sub-item-stall-rounds", "--plan-primary-stall-rounds", "--plan-step-back-rounds",
+    "--plan-sweep-rounds", "--plan-step-back-escalation-rounds", "--pr-step-back-rounds",
+    "--pr-step-back-line-window", "--pr-non-convergence-rounds", "--repair-backend",
+    "--repair-model", "--repair-reasoning-effort", "--repair-timeout-seconds",
+    "--containment-repair-memory-high", "--containment-repair-memory-max",
+    "--containment-repair-memory-swap-max", "--containment-repair-tasks-max",
+    "--review-unrecorded-head",
+)
+
+
 def test_recovery_renderer_skips_live_value_option_values(tmp_path):
     """A live value option's payload is not mistaken for the issue (#1103, #2162).
 
     `recovery-command-roundtrip`: the rendered command parses again, keeps
     each live value, and never names a flag removed in #2162.
     """
-    from coding_review_agent_loop.cli import RETIRED_FLAGS
-
     parser = build_parser()
     config = make_config(
         tmp_path,
@@ -5348,7 +5358,7 @@ def test_recovery_renderer_skips_live_value_option_values(tmp_path):
     )
     rendered = render_managed_ci_resume_command(config, pr_number=7, managed_ci=True)
     tokens = shlex.split(rendered)
-    assert not set(tokens) & set(RETIRED_FLAGS)
+    assert not set(tokens) & set(_REMOVED_2162_FLAGS)
     args = parser.parse_args(tokens[1:])
     assert args.command == "issue"
     assert args.issue_number == 643
@@ -5360,10 +5370,9 @@ def test_recovery_renderer_skips_live_value_option_values(tmp_path):
 
 def test_recovery_value_options_list_no_retired_flag():
     """`recovery-command-roundtrip`: the replay table drops every #2162 flag."""
-    from coding_review_agent_loop.cli import RETIRED_FLAGS
     from coding_review_agent_loop.managed_ci_recovery_commands import _RECOVERY_VALUE_OPTIONS
 
-    assert not _RECOVERY_VALUE_OPTIONS & set(RETIRED_FLAGS)
+    assert not _RECOVERY_VALUE_OPTIONS & set(_REMOVED_2162_FLAGS)
     for live in ("--no-progress-rounds", "--plan-sweep-reasoning-effort", "--pr-evidence-stall-rounds"):
         assert live in _RECOVERY_VALUE_OPTIONS
 
@@ -5434,10 +5443,8 @@ def test_recovery_renderer_keeps_fixture_foreign_scopes_1995(tmp_path):
 
 
 def test_recovery_value_option_table_covers_all_recovery_subparsers():
-    # Retired flags (#2162) are a startup error, so a recorded invocation can
-    # never carry one and the replay table need not classify them.
-    from coding_review_agent_loop.cli import RETIRED_FLAGS
-
+    # Flags removed in #2162 are unrecognized arguments (#2191), so a recorded
+    # invocation can never carry one and the replay table need not classify them.
     parser = build_parser()
     subparsers = next(action for action in parser._actions if action.dest == "command")
 
@@ -5448,7 +5455,7 @@ def test_recovery_value_option_table_covers_all_recovery_subparsers():
             for action in subparser._actions
             if action.nargs != 0
             for option in action.option_strings
-            if option.startswith("--") and option not in RETIRED_FLAGS
+            if option.startswith("--")
         }
         assert value_options <= _managed_ci_recovery_commands._RECOVERY_VALUE_OPTIONS, (
             f"{command} value-taking recovery options are not classified: "

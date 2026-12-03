@@ -379,7 +379,7 @@ bounded summary. The response-normalization
 strip helpers stay but are unreachable for live turns. The
 `--repair-backend`, `--repair-model`, `--repair-reasoning-effort`,
 `--repair-timeout-seconds` and `--containment-repair-*` flags were removed in
-#2162: passing one is a startup error saying no repair pass exists. The
+#2162; since #2191 argparse rejects one as an unrecognized argument. The
 `Config.repair_*` fields, the `repair` containment, runner and Antigravity role,
 `AntigravityBackend.run_repair` and the unread `reask_on_*` arguments of the
 validated turn went with them; old usage and history records that name the

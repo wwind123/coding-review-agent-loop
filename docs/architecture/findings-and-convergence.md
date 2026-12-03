@@ -307,8 +307,7 @@ the single subject of round N's complete reviewer records; IDs = its
 findings; never future items, inert converted records or tombstones, or machine
 and human exact-head obligations). Round N is no observation, and breaks the
 window, when it has a closure boundary or an unvalidated closure summary
-(`is_round_closure_boundary` / `is_unvalidated_closure_summary`, covering
-closed-incomplete records and legacy signed-input supersession boundaries),
+(`is_round_closure_boundary` / `is_unvalidated_closure_summary`),
 when `closed_round_reviewer_indexes` leaves it no complete review, when no coder
 record N+1 exists, or when that record's dispatch head differs from the reviewed
 head. No producer change to round metadata was needed.
@@ -373,7 +372,8 @@ retired entry readers in `pr_loop.py`, `pr_loop_support.py` and
 `no_progress.py` while allowing the writer keyword. The retired flags
 `--pr-step-back-rounds`, `--pr-step-back-line-window`,
 `--pr-non-convergence-rounds` and `--sub-item-stall-rounds` were removed
-(#2162): hidden `cli.RETIRED_FLAGS` entries exit 2 naming `--no-progress-rounds`.
+(#2162); since #2191 no hidden registration remains, and argparse rejects
+each as an unrecognized argument (exit 2).
 
 **Plan no-progress stop** (same `--no-progress-rounds` K; #2098, stage 2 of
 #2067). It reuses `no_progress_decision`, replacing the plan step-back

@@ -5265,11 +5265,12 @@ def test_config_preflight_antigravity_role_keeps_generic_message(monkeypatch):
 
 
 def test_repair_backend_is_rejected_at_startup(capsys):
-    """#2162: the retired repair flags are a startup error, not a no-op."""
+    """#2162, #2191: the retired repair flags are unrecognized arguments, not a no-op."""
     with pytest.raises(SystemExit) as raised:
         build_parser().parse_args(["task", "x", "--repair-backend", "codex"])
     assert raised.value.code == 2
-    assert "no repair pass exists" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "unrecognized arguments" in err and "--repair-backend" in err
 
 
 def test_repair_backend_is_absent_from_help(capsys):

@@ -182,12 +182,10 @@ Publications after the boundary remain peers. A posted review resume rejects
 is a publication the closed-incomplete writer below closes, citing the failed
 predicate.
 
-Legacy (#2054, read-only since #2064): a tool-owned
-`signed-input-supersession` summary closed an unreconciled round whose reviews
-were all rejected only because the signed requirement set grew. Its writer was
-removed (#2081); `signed_input_record.py` keeps the decoder for one release. A
-malformed payload never closes a round; a valid one closes round N like a
-reconciliation with no completed reviews.
+Retired (#2054; reader removed in #2191): the `signed-input-supersession`
+summary. Its round-metadata field is gone and an old payload key is ignored.
+The phase stays in `CLOSURE_PHASES` as an inert label, so a leftover record
+is an unvalidated closure summary that never closes or settles a round.
 
 A tool-owned `round-closed-incomplete` Orchestrator summary (#2064,
 `round_closure.py`) closes a PR or plan round in which some reviews were
@@ -201,8 +199,7 @@ mis-bound payload, or a reserved obligation number that names a different
 item of the record's own ledger, never closes a round; such a closure-phase
 summary also never counts as a reconciliation, so the round stays open for
 ordinary settlement. Only author-authenticated records are read.
-`is_round_closure_boundary` is the one closure predicate: the new record on either flow, or a legacy PR
-`signed-input-supersession` record (one release window). On the PR flow the record closes round N like a reconciliation with no
+`is_round_closure_boundary` is the one closure predicate: a valid closed-incomplete record on either flow. On the PR flow the record closes round N like a reconciliation with no
 completed reviews; its reviewer records are inert for resume, panel evidence,
 scheduler history and approval carry (`closed_round_review_indexes`), a later
 scheduler checkpoint in the round is inert, and the closed-round rollover

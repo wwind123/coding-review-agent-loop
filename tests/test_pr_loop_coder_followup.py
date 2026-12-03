@@ -1233,14 +1233,14 @@ def test_malformed_latest_legacy_record_migrates_to_a_review_on_the_production_p
 
 
 def test_review_unrecorded_head_flag_was_removed(capsys):
-    """#2162: rejected on pr, unknown elsewhere, and hidden from help."""
+    """#2162, #2191: unknown on every parser and hidden from help."""
     from coding_review_agent_loop.cli import build_parser
 
     parser = build_parser()
     with pytest.raises(SystemExit) as raised:
         parser.parse_args(["pr", "123", "--repo", "OWNER/REPO", "--review-unrecorded-head"])
     assert raised.value.code == 2
-    assert "--review-unrecorded-head was removed (#2162)" in capsys.readouterr().err
+    assert "unrecognized arguments: --review-unrecorded-head" in capsys.readouterr().err
     with pytest.raises(SystemExit):
         parser.parse_args(["issue", "5", "--repo", "OWNER/REPO", "--review-unrecorded-head"])
     with pytest.raises(SystemExit):

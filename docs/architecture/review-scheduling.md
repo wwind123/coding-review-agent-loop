@@ -257,7 +257,8 @@ could therefore hold a run in the primary phase indefinitely. Since #2098 the
 **plan no-progress detector** bounds that under every review policy (see
 [findings and convergence](findings-and-convergence.md)):
 the primary-phase stall stop and the step-back escalation stop were removed, and
-`--plan-primary-stall-rounds` was removed (#2162) and is a startup error. Two
+`--plan-primary-stall-rounds` was removed (#2162) and is an unrecognized
+argument (#2191). Two
 optional planning-only checkpoint fields remain: `scheduler_issue_digest` (issue
 title/body digest, read by the step-back and sweep retirement rules) and
 `scheduler_stall_reset`. The one-shot `--plan-reset-stall-streak` stamps

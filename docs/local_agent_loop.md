@@ -927,7 +927,7 @@ and coder prompts, the coder follow-up comment, and one orchestrator
 `### Sub-item progress` comment per round that cleared or newly stalled a
 finding. The report warns when no sub-item of a finding closes for
 `--no-progress-rounds` rounds (default 3; the retired `--sub-item-stall-rounds`
-was removed in #2162 and is a startup error), and the max-rounds message
+was removed in #2162 and is an unrecognized argument), and the max-rounds message
 includes a converging/stalled summary per finding. The signal is advisory: it
 never changes `--max-rounds`.
 
@@ -4510,9 +4510,9 @@ Execution model:
     deletion advice. A reconciled round with a blocking review recorded before
     any qualified panel opening keeps its pre-panel safety stop
     (`--pr-review-force-full`). Signed-input growth (#2054) now takes the same
-    closure; an existing `signed-input-supersession` record from an older
-    release still closes its round (that reader is kept for one release
-    window).
+    closure. The legacy reader for the older `signed-input-supersession`
+    record was removed in #2191: a leftover record is an unvalidated closure
+    summary that neither closes nor settles its round.
   - This closure is the only remedy for a partially published round (#2064).
     There is no comment-deletion recovery list, no resume of a partly public
     publication, and no classification-only resume: a posted review whose
@@ -5288,7 +5288,7 @@ Because the decision is recomputed from durable records, rerunning with unchange
 flags stops again at the same point before any agent turn. The retired
 `--plan-primary-stall-rounds`, `--plan-step-back-rounds`,
 `--plan-step-back-escalation-rounds` and `--plan-sweep-rounds` were removed in
-#2162: passing one is a startup error naming `--no-progress-rounds`. History
+#2162: argparse rejects one as an unrecognized argument (exit 2, #2191); use `--no-progress-rounds`. History
 export labels the
 stop `plan-no-progress` and keeps the `plan-primary-stall` and `plan-step-back`
 labels for older comments.
@@ -5496,8 +5496,8 @@ head and the current blocking IDs) still equals that repeated observation.
   head falls back to the round's single reviewed head. This works in every
   review mode, including the default sequential all-reviewers mode, which
   writes no reconciliation summary. A round is not an observation, and breaks
-  the window, when it has a closure boundary (closed-incomplete or a legacy
-  signed-input supersession) or an unvalidated closure summary, has no
+  the window, when it has a closure boundary (closed-incomplete) or an
+  unvalidated closure summary, has no
   complete review, has no follow-up coder record, or was dispatched from a
   different head. Round numbers in the window must be contiguous.
 - **Blocking IDs.** Blocking and same-PR findings count. Future items, inert
@@ -5553,8 +5553,9 @@ exit code 4 and the same message.
 
 **Retired flags.** `--pr-step-back-rounds`, `--pr-step-back-line-window`,
 `--pr-non-convergence-rounds` and `--sub-item-stall-rounds` were removed in
-#2162 after one release as ignored no-ops: passing one, with or without a value,
-exits with status 2 and an error naming `--no-progress-rounds`. The advisory
+#2162 after one release as ignored no-ops. Since #2191 argparse rejects one,
+with or without a value, as an unrecognized argument (exit 2); use
+`--no-progress-rounds`. The advisory
 sub-item stall report now uses the `--no-progress-rounds` window. Legacy
 `step_back_entries` and stall fields in old round records still decode and are
 ignored by every stop and routing decision; new coder records keep writing
@@ -9530,9 +9531,9 @@ revalidated against its old baseline. Reviewing is never approval: every
 required reviewer must still approve the exact head.
 
 **`--review-unrecorded-head` is removed.** The option was a no-op for one
-release and was removed in #2162. Passing it to `agent-loop pr` is a startup
-error (exit 2) explaining that an unrecorded head already resumes as a review of
-the current head.
+release and was removed in #2162. Since #2191 argparse rejects it as an
+unrecognized argument (exit 2); an unrecorded head already resumes as a review
+of the current head.
 
 Reviewer responses should use structured JSON first. A PR review starts with:
 
@@ -10692,9 +10693,9 @@ different entries (even only a different note) is still rejected as conflicting
 
 `--repair-backend`, `--repair-model`, `--repair-reasoning-effort`,
 `--repair-timeout-seconds` and `--containment-repair-*` were removed in #2162
-after one release as no-ops. Passing one is a startup error (exit 2) that says
-no repair pass exists: a rejected structured response is re-asked to the same
-agent.
+after one release as no-ops. Since #2191 argparse rejects one as an
+unrecognized argument (exit 2). No repair pass exists: a rejected structured
+response is re-asked to the same agent.
 
 Long reset or quota responses can exit early with guidance to rerun after the
 reset or switch keys/models. Narrower transient stream, tool-call, network

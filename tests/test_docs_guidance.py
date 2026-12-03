@@ -1822,7 +1822,7 @@ def test_docs_no_longer_describe_the_2162_flags_as_accepted():
     """#2162: README, the CLI guide and the architecture set name the removal."""
     import re
 
-    from coding_review_agent_loop.cli import RETIRED_FLAGS
+    from coding_review_agent_loop import cli
 
     documents = {
         "README.md": README.read_text(encoding="utf-8"),
@@ -1842,4 +1842,6 @@ def test_docs_no_longer_describe_the_2162_flags_as_accepted():
     guide = " ".join(documents["docs/local_agent_loop.md"].split())
     for flag in ("--repair-backend", "--review-unrecorded-head", "--sub-item-stall-rounds"):
         assert flag in readme and flag in guide
-    assert set(RETIRED_FLAGS)  # the table the docs describe
+    # #2191: the targeted-error registry is gone; argparse rejects the flags.
+    assert not hasattr(cli, "RETIRED_FLAGS")
+    assert "unrecognized argument" in readme and "unrecognized argument" in guide
