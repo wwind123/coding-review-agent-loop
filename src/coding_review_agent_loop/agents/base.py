@@ -109,6 +109,14 @@ class AgentResult:
     # only from a fixed reason code and a count, never from model text; the
     # validated turn records it as a format failure with no repair.
     antigravity_structured_ambiguity: str | None = None
+    # Antigravity only (#2220): tool actions agy refused in this turn (from the
+    # JSON envelope's ``denied_actions`` or agy's headless denial text), and
+    # whether the turn produced an answer channel at all (a recovered
+    # structured payload, text after the public-response marker, or a
+    # response file).  Denials with no answer route to
+    # ``antigravity_tool_denied``; denials beside an answer are only logged.
+    antigravity_denied_actions: tuple = ()
+    has_antigravity_answer: bool = True
 
     image_delivery_proof: ImageDeliveryProof | None = None
 

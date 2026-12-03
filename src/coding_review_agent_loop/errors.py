@@ -554,6 +554,32 @@ class AgentSettingsLockWaitTimeout(AgentInvocationError):
         self.holder_turn_bound_seconds = holder_turn_bound_seconds
         self.waited_seconds = waited_seconds
 
+class AntigravityTurnRegistryUnavailable(AgentInvocationError):
+    """An agy turn could not join the host-wide turn registry (#2220).
+
+    Raised before agy is spawned, so no turn ran.  Like settings-lock
+    contention this is a transient, host-local coordination failure: the
+    validated turn retries it in place once before failing the seat.
+    """
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, failure_category="antigravity_turn_registry_unavailable")
+
+
+class AntigravityReviewerSetupError(AgentInvocationError):
+    """A restricted agy reviewer turn could not be set up (#2220).
+
+    Raised before agy is spawned, for example when the read-only git wrapper
+    cannot be installed: the reviewer policy would otherwise be built without
+    its only git route, so the turn is refused instead of launched.  A
+    host-local filesystem fault, not a model or provider failure, so it is
+    not retried.
+    """
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, failure_category="antigravity_reviewer_setup_failed")
+
+
 class QuotaResetExceededError(AgentLoopError):
     """Raised when a rate-limit reset time exceeds the auto-retry threshold.
 

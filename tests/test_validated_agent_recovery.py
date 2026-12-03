@@ -1447,7 +1447,7 @@ def test_antigravity_replacement_replay_does_not_advance_model_state(tmp_path):
 
 @pytest.mark.parametrize(
     ("text", "returncode"),
-    [("", 1), ("not a structured response", 0)],
+    [("", 1), ("not a structured response", 0), ("", 0)],
 )
 def test_orchestrator_retries_capture_diagnostics_as_tooling_failure(
     tmp_path, text, returncode

@@ -1099,6 +1099,22 @@ def _failure_suggestion(
             "Suggestion: resolve the reported agent environment/provider/tooling problem, "
             "or switch that agent/model before re-running."
         )
+    if category == "antigravity_tool_denied":
+        return (
+            f"Suggestion: {agent_name} refused a tool its restricted reviewer policy does not "
+            "allow and ended the turn without an answer; re-run the same command (model "
+            "output varies), or configure a different Antigravity fallback model."
+        )
+    if category == "antigravity_turn_registry_unavailable":
+        return (
+            "Suggestion: check that the agy turn registry beside "
+            "~/.gemini/antigravity-cli/settings.json is writable, then re-run the same command."
+        )
+    if category == "antigravity_reviewer_setup_failed":
+        return (
+            "Suggestion: check that the agent-loop scratch directory is writable (the "
+            "read-only git wrapper is installed there), then re-run the same command."
+        )
     if category == "self-update-interruption":
         if agent_name.lower() == "claude":
             return "Suggestion: wait for the Claude Code self-update to finish, then re-run."
@@ -1244,6 +1260,21 @@ def _format_invalid_agent_response_error(
         category_hint = f" Failure category: executable-replacement ({agent_name} changed during invocation)."
     elif category == "agent-unavailable":
         category_hint = " Failure category: agent-unavailable (the agent explicitly could not continue)."
+    elif category == "antigravity_tool_denied":
+        category_hint = (
+            " Failure category: antigravity_tool_denied (agy refused a tool action outside the "
+            "restricted reviewer policy and the turn ended with no answer)."
+        )
+    elif category == "antigravity_turn_registry_unavailable":
+        category_hint = (
+            " Failure category: antigravity_turn_registry_unavailable (the agy turn could not "
+            "join the host-wide turn registry, so agy was not launched; rerun may succeed)."
+        )
+    elif category == "antigravity_reviewer_setup_failed":
+        category_hint = (
+            " Failure category: antigravity_reviewer_setup_failed (the restricted reviewer turn "
+            "could not be set up, so agy was not launched)."
+        )
     elif category == "unsupported_effort":
         category_hint = (
             " Failure category: unsupported_effort (the provider CLI rejected the "

@@ -1067,7 +1067,9 @@ _REVIEW_DIFF_BASE_NOTE = (
 
 
 def _review_command_policy(
-    config: AgentLoopConfig, pr_metadata: PullRequestMetadata | None = None
+    config: AgentLoopConfig,
+    pr_metadata: PullRequestMetadata | None = None,
+    reviewer: AgentName | None = None,
 ) -> str:
     """Shared no-execution policy for every reviewer turn.
 
@@ -1078,20 +1080,37 @@ def _review_command_policy(
     base_branch = ""
     if pr_metadata is not None:
         base_branch = (pr_metadata.base_branch or config.base or "").strip()
+    # A restricted Antigravity reviewer has no raw git, rg or sed (#2220);
+    # its git reads go through the read-only wrapper.
+    git_cmd = "agent-loop-review-git" if reviewer == "antigravity" else "git"
     if pr_metadata is None:
         diff_guidance = ""
     elif base_branch and "\n" not in base_branch and "\r" not in base_branch:
         diff_guidance = (
             "For this PR, inspect the authoritative local diff with "
-            f"`git diff {shlex.quote(review_diff_target(base_branch))}`. "
+            f"`{git_cmd} diff {shlex.quote(review_diff_target(base_branch))}`. "
             + _REVIEW_DIFF_BASE_NOTE
         )
     else:
         diff_guidance = (
             "When the base branch is available, replace `<base>` in "
-            f"`git diff {review_diff_target(None)}` with that resolved branch name; "
+            f"`{git_cmd} diff {review_diff_target(None)}` with that resolved branch name; "
             "do not run the placeholder literally or discover branches speculatively. "
             + _REVIEW_DIFF_BASE_NOTE
+        )
+    if reviewer == "antigravity":
+        return (
+            "Do not run tests, builds, compilation, source or worktree mutation, "
+            "commits, or unrelated discovery commands. Your permission policy allows "
+            "only `ls`, `cat`, `head` and the read-only `agent-loop-review-git` wrapper "
+            "(`agent-loop-review-git diff|show|log|status` with a fixed set of read-only "
+            "options); raw `git`, `rg` and `sed` are refused, as are chaining, redirection "
+            "and any file write. Use your native file read tool, `ls`, `cat` and `head` for lookups. "
+            + (f"{diff_guidance} " if diff_guidance else "")
+            + "Prefer the verified local checkout and direct file reads "
+            "over web search, remote PR diff retrieval, or branch discovery. Do not "
+            "fetch, checkout, reset, clean, write files, or change repository state "
+            f"during review. {QUOTED_COMMAND_REVIEW_RULE} {REVIEW_INDEPENDENCE_RULE}\n"
         )
     if is_sandboxed(config):
         # The sandboxed grant allows no raw git/rg/sed; the workdir guidance

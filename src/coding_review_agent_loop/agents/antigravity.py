@@ -32,6 +32,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shutil
 import stat as stat_module
 import tempfile
 import threading
@@ -49,7 +50,9 @@ from .base import (
     with_public_response_file_instruction,
 )
 from .antigravity_structured import (
+    SETTINGS_FLAG,
     AgyEnvelope,
+    antigravity_settings_flag_supported,
     AmbiguousPayload,
     RecoveredPayload,
     envelope_provider_error,
@@ -64,8 +67,26 @@ from .antigravity_structured import (
     structured_request_rejection_line,
 )
 from .replacement import classify_provider_executable_replacement_interruption
+from .antigravity_policy import (
+    ISOLATED_PER_RUN_POLICY,
+    REPAIR_POLICY,
+    describe_denied_actions,
+    denied_actions_from_text,
+    effective_reviewer_args,
+    is_denial_diagnostic_line,
+    merge_denied_actions,
+    reviewer_policy,
+)
+from .antigravity_turn_registry import TurnRegistration, register_turn, registry_dir_for
+from .antigravity_private_home import PrivateAgyHome, prepare_private_agy_home
+from ..review_git_readonly import install_review_git_launcher
 from ..worktree_hints import dependency_hint_environment
-from ..errors import AgentLoopError, AgentSettingsLockWaitTimeout, CheckoutVerificationError
+from ..errors import (
+    AgentLoopError,
+    AgentSettingsLockWaitTimeout,
+    AntigravityReviewerSetupError,
+    CheckoutVerificationError,
+)
 from ..logging import agent_log_path, log
 from ..protocol_common import (
     PUBLIC_RESPONSE_MARKER,
@@ -1010,6 +1031,47 @@ def _render_single_shot_session_instruction(diff_cmd: str) -> str:
     )
 
 
+def reviewer_single_shot_session_instruction(base: str | None) -> str:
+    """GEMINI.md prefix for a restricted Antigravity reviewer turn (#2220).
+
+    The reviewer policy allows only ``ls``, ``cat``, ``head`` and the
+    read-only ``agent-loop-review-git`` wrapper, so the header names the
+    wrapper's diff form and agy's native read tools instead of raw git,
+    ``rg`` or ``sed``.  Coder and other roles keep
+    :func:`single_shot_session_instruction` unchanged.
+    """
+    from ..review_git_readonly import ALLOWED_FORMS, LAUNCHER_NAME
+
+    resolved_base = (base or "").strip()
+    target = review_diff_target(resolved_base or None)
+    diff_cmd = (
+        f"`{LAUNCHER_NAME} diff {target}`"
+        if resolved_base
+        else f"`{LAUNCHER_NAME} diff {target}` (replace `<base>` with the resolved base branch)"
+    )
+    forms = "; ".join(ALLOWED_FORMS)
+    return (
+        "# Agent Loop Single-Shot Session\n\n"
+        "You are running in a single-shot, non-interactive `agy --print` session"
+        " invoked by an automated orchestrator. There will be no follow-up turns.\n\n"
+        "**Do NOT spawn background execution tasks or subagents under any"
+        " circumstances.**\n\n"
+        "**This is a read-only code review. DO NOT run tests, builds, compilation,"
+        " mutation, commits, background work, or unrelated discovery commands.**"
+        " Your permission policy allows only these shell commands: `ls`, `cat`, `head`"
+        f" and `{LAUNCHER_NAME}`; any other command, and any file write, is refused"
+        " and can end your turn without a review. Raw `git`, `rg` and `sed` are not"
+        " available. Read files with your native file read tool (and `ls`/`cat`/`head`). Inspect"
+        f" the PR diff with {diff_cmd}; `{LAUNCHER_NAME}` accepts only these"
+        f" read-only forms: {forms}. Do not chain, redirect or substitute commands."
+        " Tests are CI's responsibility; your job is to read code and identify issues."
+        f" {_REVIEWER_QUOTED_COMMAND_RULE}\n\n"
+        "Do not write any file. Give your answer on standard output as instructed"
+        " below.\n\n"
+        "---\n\n"
+    )
+
+
 def _with_public_response_marker_instruction(prompt: str, *, role: str | None = None) -> str:
     """Explain the output marker without inviting a reviewer to run commands.
 
@@ -1049,33 +1111,22 @@ review failure.
 """
 
 
-_REVIEWER_SETTINGS_INJECTION = {
-    "toolPermission": "strict",
-    "permissions": {
-        "allow": [
-            "command(ls)",
-            "command(cat)",
-            "command(head)",
-            "command(git diff)",
-            "command(git show)",
-            "command(git status)",
-            "command(git log)",
-            "command(rg)",
-            "command(sed)",
-        ]
-    },
-}
+def _oversized_prompt_directive(
+    response_path: Path, structured: bool, *, stdout_only: bool = False
+) -> str:
+    """Name the required output channel and forbid a chat answer (#2029).
+
+    A restricted reviewer answers on stdout only (#2220): its policy refuses
+    every file write, including the public response file.
+    """
+    return oversized_prompt_directive(
+        response_path, structured=structured, stdout_only=stdout_only
+    )
 
 
-def _oversized_prompt_directive(response_path: Path, structured: bool) -> str:
-    """Name the required output channel and forbid a chat answer (#2029)."""
-    return oversized_prompt_directive(response_path, structured=structured)
-
-
-_REPAIR_SETTINGS_INJECTION = {
-    "toolPermission": "strict",
-    "permissions": {"allow": []},
-}
+# The reviewer policy is built per turn by antigravity_policy.reviewer_policy
+# (#2220); repair and isolated roles keep the strict empty-allowlist policy.
+_REPAIR_SETTINGS_INJECTION = REPAIR_POLICY
 
 _SEMANTIC_DEDUPE_ROLE = "semantic-dedupe"
 # Roles that run in an isolated temporary directory with no tools: the GEMINI
@@ -1201,6 +1252,25 @@ class AntigravityLogLookup:
     reason: str
 
 
+def _preserve_private_agy_log(
+    lookup: "AntigravityLogLookup | Exception | None", log_path: Path
+) -> tuple["AntigravityLogLookup | Exception | None", bool]:
+    """Copy a private-HOME attempt log next to the agent log (#2220).
+
+    Returns the lookup pointing at the copy, and whether the private
+    directory must be kept because the copy failed.
+    """
+    if not isinstance(lookup, AntigravityLogLookup) or lookup.log_path is None:
+        return lookup, False
+    target = log_path.with_name(log_path.name + ".agy.log")
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(lookup.log_path, target)
+    except OSError:
+        return lookup, True
+    return replace(lookup, log_path=target), False
+
+
 def _antigravity_log_dir() -> Path:
     """Return ~/.gemini/antigravity-cli/log (patchable in tests)."""
     return Path.home() / ".gemini" / "antigravity-cli" / "log"
@@ -1213,7 +1283,10 @@ def is_silent_antigravity_attempt(
 
     A timeout (returncode None) is never silent: it stays a timeout.  In JSON
     output mode an envelope with no prose, no structured output and no error
-    text is silent too, so the agy-log lookup still runs (#2029).
+    text is silent too, so the agy-log lookup still runs (#2029).  agy's own
+    tool-denial diagnostic lines (and an envelope's ``denied_actions``) are
+    not an answer either: a denial-only attempt still reads its agy log, so a
+    429 behind the refusal keeps the quota path (#2220).
     """
     if result.returncode is None or response_file_text is not None:
         return False
@@ -1226,7 +1299,7 @@ def is_silent_antigravity_attempt(
             stdout = envelope.remainder
     for raw_line in strip_ansi(stdout).replace("\r", "\n").splitlines():
         line = raw_line.strip()
-        if line and not _AGY_SILENT_WARNING_RE.match(line):
+        if line and not _AGY_SILENT_WARNING_RE.match(line) and not is_denial_diagnostic_line(line):
             return False
     return True
 
@@ -1261,15 +1334,23 @@ def find_antigravity_attempt_log(
     pre_existing: frozenset[str] | None,
     spawn_wall_time: float,
     exit_wall_time: float,
+    *,
+    registration: TurnRegistration | None = None,
 ) -> AntigravityLogLookup:
     """The single agy log created by this attempt, or None with a reason.
 
     Only names absent from the pre-spawn inventory qualify, so an earlier
     attempt's log is never used however close its timestamps are; the time
-    windows only narrow among new files.
+    windows only narrow among new files.  With a turn ``registration``
+    (#2220) the log may be claimed only when no other registered agy turn
+    overlapped this one; otherwise the lookup is unattributable.
     """
     if pre_existing is None:
         return AntigravityLogLookup(None, "no pre-spawn inventory")
+    if registration is not None:
+        problem = registration.attribution_problem()
+        if problem is not None:
+            return AntigravityLogLookup(None, problem)
     try:
         names = os.listdir(log_dir)
     except FileNotFoundError:
@@ -1446,6 +1527,27 @@ def structured_request_rejection_evidence(
         return None
 
 
+def _turn_denied_actions(
+    stdout: str, *, json_mode: bool, agy_log_path: Path | None
+) -> tuple:
+    """Tool actions agy refused in this turn (#2220). Never raises.
+
+    Sources: the JSON envelope's ``denied_actions``, agy's headless denial
+    text in stdout, and, when neither names one, the attributed agy log.
+    """
+    try:
+        envelope = parse_agy_json_envelope(stdout) if json_mode else None
+        actions = merge_denied_actions(
+            envelope.denied_actions if envelope is not None else (),
+            denied_actions_from_text(strip_ansi(stdout or "")),
+        )
+        if not actions and agy_log_path is not None:
+            actions = denied_actions_from_text(_read_agy_log_tail(agy_log_path))
+        return actions
+    except Exception:  # noqa: BLE001 - detection never fails a turn
+        return ()
+
+
 def _strip_public_response_marker(raw: str) -> tuple[str, AgentTextSource]:
     if PUBLIC_RESPONSE_MARKER not in raw:
         return raw, "stdout"
@@ -1620,8 +1722,14 @@ class AntigravityBackend:
         response_path = public_response_path(config, "antigravity")
         response_path.unlink(missing_ok=True)
         isolated_role = role in _ISOLATED_NO_TOOL_ROLES
+        reviewer_role = role == "reviewer"
         if role == _SEMANTIC_DEDUPE_ROLE:
             prompt_text = _with_classification_output_instruction(prompt)
+        elif reviewer_role:
+            # The reviewer policy refuses every file write, including the
+            # public response file, so a reviewer answers after the marker on
+            # stdout (or in the JSON envelope) and is never told to write one.
+            prompt_text = _with_public_response_marker_instruction(prompt, role=role)
         else:
             prompt_text = _with_public_response_marker_instruction(
                 with_public_response_file_instruction(prompt, response_path),
@@ -1644,15 +1752,65 @@ class AntigravityBackend:
             model,
             "--print-timeout",
             f"{config.antigravity_print_timeout_seconds}s",
-            *config.antigravity_args,
         ]
-        if role == "reviewer" or isolated_role:
-            args = [a for a in args if a != "--dangerously-skip-permissions"]
+        # Reviewer and isolated-role policies (#2220): passed per run as one
+        # effective --settings object when agy advertises the flag; otherwise
+        # injected into the shared settings file under its lock (the fallback
+        # below).  A per-run turn also runs agy with a private HOME holding
+        # copies of the operator's agy start files, so agy's own start-up
+        # rewrite of settings.json touches only the copy and the operator's
+        # file stays byte-for-byte unchanged.
+        reviewer_settings: dict[str, object] | None = None
+        per_run_settings_json: str | None = None
+        review_git_dir: Path | None = None
+        if reviewer_role:
+            try:
+                review_git_dir = install_review_git_launcher()
+            except OSError as exc:
+                # Fail closed before launch: a reviewer without the wrapper
+                # would have no git route at all, and the policy must never
+                # be built from a half-installed helper.
+                raise AntigravityReviewerSetupError(
+                    f"Antigravity reviewer read-only git wrapper could not be installed: {exc}"
+                ) from exc
+            reviewer_settings = reviewer_policy(
+                config.antigravity_dir,
+                review_git_dir,
+                response_root=response_path.parent.parent,
+            )
+            reviewer_args, per_run_settings_json, notes = effective_reviewer_args(
+                config.antigravity_args,
+                reviewer_settings,
+                settings_supported=antigravity_settings_flag_supported(runner, config),
+            )
+            for note in notes:
+                log(config, f"Antigravity reviewer: {note}")
+            args += reviewer_args
+        elif isolated_role:
+            isolated_args = [a for a in config.antigravity_args if a != "--dangerously-skip-permissions"]
+            if antigravity_settings_flag_supported(runner, config):
+                try:
+                    isolated_args, per_run_settings_json, _notes = effective_reviewer_args(
+                        config.antigravity_args, ISOLATED_PER_RUN_POLICY, settings_supported=True
+                    )
+                except AgentLoopError as exc:
+                    # An operator --settings that cannot be merged keeps the
+                    # pre-#2220 locked shared-file injection for this role.
+                    log(config, f"Antigravity {role}: per-run settings unavailable ({exc}); using the locked shared-file policy")
+            args += isolated_args
+        else:
+            args += list(config.antigravity_args)
+        # The shared settings lock now protects only the settings-file
+        # content: coder and fallback reviewer/isolated turns take it; a turn
+        # passing --settings never opens the file or its lock.
+        use_settings_lock = per_run_settings_json is None
         # agy resumes by conversation id (not gemini's --resume). agy --print does
         # not surface a conversation id in plain output, so in practice session_id
         # is None and turns are single-shot; honor it if a caller ever supplies one.
         if session_id:
             args += ["--conversation", session_id]
+        if per_run_settings_json is not None:
+            args += [SETTINGS_FLAG, per_run_settings_json]
         if structured_kind is not None:
             # JSON envelope only: no request schema, because agy's
             # structured_output keeps only declared schema keys (#2049).
@@ -1660,7 +1818,9 @@ class AntigravityBackend:
         # The prompt is the value of --print (must be last), not a positional.
         args += [
             "--print",
-            _oversized_prompt_directive(response_path, structured_kind is not None)
+            _oversized_prompt_directive(
+                response_path, structured_kind is not None, stdout_only=reviewer_role
+            )
             if oversized_prompt
             else prompt_text,
         ]
@@ -1689,6 +1849,8 @@ class AntigravityBackend:
             ) from exc
         if role == _SEMANTIC_DEDUPE_ROLE:
             single_shot_instruction = _SEMANTIC_DEDUPE_GEMINI_MD
+        elif reviewer_role:
+            single_shot_instruction = reviewer_single_shot_session_instruction(config.base)
         else:
             single_shot_instruction = single_shot_session_instruction(config.base)
         injected_gemini_prefix = single_shot_instruction
@@ -1700,14 +1862,27 @@ class AntigravityBackend:
             )
         settings_path = _antigravity_settings_path()
         settings_lock_path = settings_path.with_suffix(".json.lock")
-        settings_path.parent.mkdir(parents=True, exist_ok=True)
-        settings_lock = settings_lock_path.open("a+")
+        turn_registry_dir = registry_dir_for(settings_path)
+        settings_lock = None
+        private_home: PrivateAgyHome | None = None
+        if use_settings_lock:
+            settings_path.parent.mkdir(parents=True, exist_ok=True)
+            settings_lock = settings_lock_path.open("a+")
+        else:
+            try:
+                private_home = prepare_private_agy_home(settings_path.parent)
+            except OSError as exc:
+                # Fail closed: without a private state directory agy would
+                # rewrite the operator's settings file in a lock-free turn.
+                raise AntigravityReviewerSetupError(
+                    f"Antigravity {role} private agy state directory could not be prepared: {exc}"
+                ) from exc
         before_snapshot: WorkdirSnapshot | None = None
         after_snapshot: WorkdirSnapshot | None = None
         candidate: WorkdirReplayEvidence | None = None
         response_file_text: str | None = None
         result: CommandResult | None = None
-        agy_log_dir = _antigravity_log_dir()
+        agy_log_dir = private_home.log_dir if private_home is not None else _antigravity_log_dir()
         agy_log_inventory: frozenset[str] | None = None
         agy_log_lookup: AntigravityLogLookup | Exception | None = None
 
@@ -1719,7 +1894,7 @@ class AntigravityBackend:
             except (SafeGeminiAccessError, OSError) as exc:
                 log(config, f"Not touching GEMINI.md after the turn: {exc}")
 
-        settings_was_injected = role == "reviewer" or isolated_role
+        settings_was_injected = use_settings_lock and (reviewer_role or isolated_role)
         original_settings_text: str | None = None
         settings_restore_required = False
         seat_label = config.active_reviewer_seat_id or "Antigravity"
@@ -1737,22 +1912,23 @@ class AntigravityBackend:
             # held for a whole agy turn. Each observed holder gets its own
             # advertised turn bound plus a margin (or this invocation's bound
             # when it advertises none), under an overall cap (#1400).
-            self._wait_for_settings_lock(
-                fcntl, settings_lock, holder_path, config,
-                seat_label=seat_label, own_turn_bound=own_turn_bound,
-            )
-            try:
-                _publish_settings_lock_holder(holder_path, SettingsLockHolder(
-                    token=holder_token,
-                    pid=os.getpid(),
-                    run_id=run_id,
-                    seat=config.active_reviewer_seat_id,
-                    role=role,
-                    turn_bound_seconds=advertised_turn_bound,
-                ))
-                holder_token_published = True
-            except OSError as exc:
-                log(config, f"{seat_label} could not publish the shared agy settings lock holder record: {exc}")
+            if settings_lock is not None:
+                self._wait_for_settings_lock(
+                    fcntl, settings_lock, holder_path, config,
+                    seat_label=seat_label, own_turn_bound=own_turn_bound,
+                )
+                try:
+                    _publish_settings_lock_holder(holder_path, SettingsLockHolder(
+                        token=holder_token,
+                        pid=os.getpid(),
+                        run_id=run_id,
+                        seat=config.active_reviewer_seat_id,
+                        role=role,
+                        turn_bound_seconds=advertised_turn_bound,
+                    ))
+                    holder_token_published = True
+                except OSError as exc:
+                    log(config, f"{seat_label} could not publish the shared agy settings lock holder record: {exc}")
             existing_settings: dict[str, object] = {}
             if settings_was_injected:
                 try:
@@ -1769,8 +1945,9 @@ class AntigravityBackend:
                 injection = (
                     _REPAIR_SETTINGS_INJECTION
                     if isolated_role
-                    else _REVIEWER_SETTINGS_INJECTION
+                    else reviewer_settings
                 )
+                assert injection is not None
                 injected = {**existing_settings, **injection}
                 # Mark this before writing: a partial write that raises still
                 # needs the original settings restored in the outer finally.
@@ -1820,59 +1997,51 @@ class AntigravityBackend:
                         raise CheckoutVerificationError(
                             f"Refusing to start the Antigravity turn: {exc}"
                         ) from exc
-                    if role != _SEMANTIC_DEDUPE_ROLE:
-                        # Taken under the settings lock, which serializes
-                        # agent-loop agy turns host-wide, so a later silent
-                        # attempt can prove which agy log is its own (#1604).
-                        # The post-exit listing below is also taken under
-                        # it, so another turn's log never becomes a
-                        # candidate (#1614).
-                        try:
-                            agy_log_inventory = snapshot_antigravity_logs(agy_log_dir)
-                        except Exception:  # noqa: BLE001
-                            agy_log_inventory = None
-                    result = runner.run_with_log(
-                        args,
-                        cwd=config.antigravity_dir,
-                        log_path=log_path,
-                        label=f"Antigravity ({model})",
-                        progress_interval_seconds=config.progress_interval_seconds,
-                        check=False,
-                        env={
-                            "AGENT_LOOP_WORKDIR": str(config.antigravity_dir.resolve()),
-                            # Advisory remedy text only (#1651); never evidence or outcome.
-                            **dependency_hint_environment(config, config.antigravity_dir),
-                            "AGENT_LOOP_CODER_TEST_TIMEOUT_CEILING_SECONDS": str(
-                                config.coder_test_command_timeout_seconds
-                            ),
-                            **agent_shell_environment(config, "antigravity", role),
-                            # Managed-CI coder turns: refuse CI-triggering gh (#1366).
-                            **coder_ci_guard_environment(config, "antigravity", role),
-                        },
-                        use_pty=True,
-                        timeout_seconds=timeout_seconds,
-                    )
-                    # The stdout-only silence check is necessary for the
-                    # final one, so normal turns pay no directory listing.
-                    # The log content is read after release (#1614).
-                    if (
-                        role != _SEMANTIC_DEDUPE_ROLE
-                        and agy_log_inventory is not None
-                        and result.observation is not None
-                        and is_silent_antigravity_attempt(
-                            result, None, json_mode=structured_kind is not None
+                    # Every agent-loop agy turn joins the host-wide turn
+                    # registry immediately before spawn (#2220); a turn that
+                    # cannot register is not launched.  The registry, not the
+                    # settings lock, proves which agy log is this attempt's
+                    # own (#1604, #1614): the inventory is taken after
+                    # registration, and the post-exit lookup refuses a log
+                    # whenever another registered turn overlapped this one.
+                    turn_registration = register_turn(turn_registry_dir, role=role)
+                    try:
+                        if role != _SEMANTIC_DEDUPE_ROLE:
+                            try:
+                                agy_log_inventory = snapshot_antigravity_logs(agy_log_dir)
+                            except Exception:  # noqa: BLE001
+                                agy_log_inventory = None
+                        result = self._spawn_agy(
+                            runner, config, args, log_path, model, role,
+                            timeout_seconds, review_git_dir, private_home,
                         )
-                    ):
-                        try:
-                            spawn = result.observation.spawn_wall_time
-                            agy_log_lookup = find_antigravity_attempt_log(
-                                agy_log_dir,
-                                agy_log_inventory,
-                                spawn,
-                                spawn + result.observation.elapsed_seconds,
+                        # The stdout-only silence check is necessary for the
+                        # final one, so normal turns pay no directory listing.
+                        # The log content is read after release (#1614).
+                        if (
+                            role != _SEMANTIC_DEDUPE_ROLE
+                            and agy_log_inventory is not None
+                            and result.observation is not None
+                            and is_silent_antigravity_attempt(
+                                result, None, json_mode=structured_kind is not None
                             )
-                        except Exception as exc:  # noqa: BLE001 - never fail the turn
-                            agy_log_lookup = exc
+                        ):
+                            try:
+                                spawn = result.observation.spawn_wall_time
+                                agy_log_lookup = find_antigravity_attempt_log(
+                                    agy_log_dir,
+                                    agy_log_inventory,
+                                    spawn,
+                                    spawn + result.observation.elapsed_seconds,
+                                    registration=turn_registration,
+                                )
+                            except Exception as exc:  # noqa: BLE001 - never fail the turn
+                                agy_log_lookup = exc
+                    finally:
+                        try:
+                            turn_registration.release()
+                        except OSError as exc:
+                            log(config, f"Antigravity could not remove its agy turn registry entry: {exc}")
                 finally:
                     # This also handles a partial GEMINI.md write that raises
                     # before the subprocess is spawned.
@@ -1914,6 +2083,14 @@ class AntigravityBackend:
                 if isolated_role:
                     gemini_lock_path.unlink(missing_ok=True)
         finally:
+            if private_home is not None:
+                # Keep the attributed agy log beside the agent log, then drop
+                # the private state directory (#2220).
+                agy_log_lookup, keep_home = _preserve_private_agy_log(agy_log_lookup, log_path)
+                if keep_home:
+                    log(config, f"Antigravity kept its private agy state directory {private_home.home}: the attempt log could not be copied")
+                else:
+                    private_home.remove()
             if settings_restore_required:
                 if original_settings_text is None:
                     settings_path.unlink(missing_ok=True)
@@ -1924,8 +2101,9 @@ class AntigravityBackend:
                     _remove_own_settings_lock_holder(holder_path, holder_token)
                 except OSError as exc:
                     log(config, f"{seat_label} could not remove its shared agy settings lock holder record: {exc}")
-            fcntl.flock(settings_lock, fcntl.LOCK_UN)
-            settings_lock.close()
+            if settings_lock is not None:
+                fcntl.flock(settings_lock, fcntl.LOCK_UN)
+                settings_lock.close()
         log(config, f"Antigravity ({model}) finished; log: {log_path}")
 
         # Prefer the public response file the prompt asks the agent to write; else
@@ -1973,6 +2151,21 @@ class AntigravityBackend:
             if structured_kind is not None and agy_log_evidence is None
             else None
         )
+        denied_actions: tuple = ()
+        if role != _SEMANTIC_DEDUPE_ROLE:
+            denied_actions = _turn_denied_actions(
+                result.stdout, json_mode=structured_kind is not None, agy_log_path=agy_log_path
+            )
+        has_answer = text_source in {"response_file", "structured_output"} or (
+            text_source == "stdout_marker" and bool(message_text.strip())
+        )
+        if denied_actions:
+            log(
+                config,
+                f"Antigravity ({model}) refused tool action(s): "
+                f"{describe_denied_actions(denied_actions)}"
+                + ("" if has_answer else "; the turn produced no answer"),
+            )
         return AgentResult(
             text=message_text,
             raw_output=result.stdout,
@@ -2001,6 +2194,53 @@ class AntigravityBackend:
             antigravity_log_quota_evidence=agy_log_evidence,
             antigravity_structured_request_rejection=request_rejection,
             antigravity_structured_ambiguity=structured_ambiguity,
+            antigravity_denied_actions=denied_actions,
+            has_antigravity_answer=has_answer,
+        )
+
+    @staticmethod
+    def _spawn_agy(
+        runner: Runner,
+        config: AgentLoopConfig,
+        args: list[str],
+        log_path: Path,
+        model: str,
+        role: str | None,
+        timeout_seconds: float | None,
+        review_git_dir: Path | None,
+        private_home: PrivateAgyHome | None = None,
+    ) -> CommandResult:
+        """Run one agy process under a PTY with the role's environment."""
+        env = {
+            "AGENT_LOOP_WORKDIR": str(config.antigravity_dir.resolve()),
+            # Advisory remedy text only (#1651); never evidence or outcome.
+            **dependency_hint_environment(config, config.antigravity_dir),
+            "AGENT_LOOP_CODER_TEST_TIMEOUT_CEILING_SECONDS": str(
+                config.coder_test_command_timeout_seconds
+            ),
+            **agent_shell_environment(config, "antigravity", role),
+            # Managed-CI coder turns: refuse CI-triggering gh (#1366).
+            **coder_ci_guard_environment(config, "antigravity", role),
+        }
+        if review_git_dir is not None:
+            # The reviewer's only git entry point (#2220), outside the checkout.
+            env["PATH"] = os.pathsep.join(
+                entry for entry in (str(review_git_dir), env.get("PATH", os.environ.get("PATH", ""))) if entry
+            )
+        if private_home is not None:
+            # A per-run turn never lets agy see the operator's real state
+            # directory (#2220).
+            env.update(private_home.environment())
+        return runner.run_with_log(
+            args,
+            cwd=config.antigravity_dir,
+            log_path=log_path,
+            label=f"Antigravity ({model})",
+            progress_interval_seconds=config.progress_interval_seconds,
+            check=False,
+            env=env,
+            use_pty=True,
+            timeout_seconds=timeout_seconds,
         )
 
     @staticmethod

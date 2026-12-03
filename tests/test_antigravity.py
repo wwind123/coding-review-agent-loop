@@ -675,13 +675,14 @@ def test_antigravity_prompt_excludes_old_wait_instruction():
     composed = _with_public_response_marker_instruction("BASE PROMPT")
     assert "Do not print the marker until you are done with all internal reasoning" not in composed
 
-def test_antigravity_backend_injects_strict_mode_for_reviewer(tmp_path, monkeypatch):
-    """Reviewer run injects toolPermission:strict and expected allow-list while running."""
+def test_antigravity_backend_injects_restricted_policy_for_reviewer(tmp_path, monkeypatch):
+    """Fallback reviewer run (no --settings) injects the #2220 reviewer policy while running."""
     import json as _json
     from coding_review_agent_loop.agents import antigravity as agy_mod
-    from coding_review_agent_loop.agents.antigravity import (
-        AntigravityBackend,
-        _REVIEWER_SETTINGS_INJECTION,
+    from coding_review_agent_loop.agents.antigravity import AntigravityBackend
+    from coding_review_agent_loop.agents.antigravity_policy import (
+        REVIEWER_ALLOWED_COMMANDS,
+        REVIEWER_DENIED_WRITE_TOOLS,
     )
 
     agy_dir = tmp_path / "agy"
@@ -698,6 +699,7 @@ def test_antigravity_backend_injects_strict_mode_for_reviewer(tmp_path, monkeypa
             captured_settings.append(
                 _json.loads(settings_file.read_text(encoding="utf-8"))
             )
+            assert "--settings" not in args
             return super().run_with_log(args, cwd=cwd, **kwargs)
 
     config = make_config(tmp_path, antigravity_dir=agy_dir)
@@ -708,34 +710,21 @@ def test_antigravity_backend_injects_strict_mode_for_reviewer(tmp_path, monkeypa
 
     assert len(captured_settings) == 1
     settings = captured_settings[0]
-    assert settings["toolPermission"] == "strict"
-    assert settings["permissions"] == _REVIEWER_SETTINGS_INJECTION["permissions"]
+    assert settings["toolPermission"] == "request-review"
+    assert settings["agentMode"] == ""
+    assert settings["allowNonWorkspaceAccess"] is False
     assert settings["existingKey"] == "existingValue"
     allowed = settings["permissions"]["allow"]
-    assert "command(git)" not in allowed
-    assert {
-        "command(git diff)",
-        "command(git show)",
-        "command(git status)",
-        "command(git log)",
-        "command(rg)",
-        "command(sed)",
-        "command(cat)",
-        "command(head)",
-    } <= set(allowed)
+    assert allowed == list(REVIEWER_ALLOWED_COMMANDS)
     assert not any(
-        command in allowed
-        for command in (
-            "command(pytest)",
-            "command(npm)",
-            "command(go)",
-            "command(make)",
-            "command(git checkout)",
-            "command(git reset)",
-            "command(git clean)",
-            "command(git commit)",
-        )
+        entry.startswith(("command(git", "command(rg", "command(sed")) for entry in allowed
     )
+    deny = settings["permissions"]["deny"]
+    for tool in REVIEWER_DENIED_WRITE_TOOLS:
+        assert f"{tool}(/tmp)" in deny
+        assert f"{tool}({agy_dir})" in deny
+    assert settings_file.read_text(encoding="utf-8") == original
+
 
 def test_antigravity_backend_restores_original_settings_after_reviewer_run(tmp_path, monkeypatch):
     """Settings file is verbatim-restored after a successful reviewer run."""
@@ -1767,6 +1756,10 @@ def test_settings_lock_holder_record_io_failures_are_only_logged(tmp_path, monke
     harness.holder_path.unlink()
 
     monkeypatch.undo()
+    # undo() also reverted conftest's no-probe patch; never probe a host agy.
+    from coding_review_agent_loop.agents import antigravity_structured
+
+    monkeypatch.setattr(antigravity_structured, "_probe_agy_help", lambda runner, config: None)
     harness = _SettingsLockHarness(tmp_path, monkeypatch)
 
     def failing_remove(path, token):
@@ -1934,7 +1927,6 @@ def test_antigravity_coder_and_reviewer_paths_keep_their_behaviour(tmp_path, mon
     from coding_review_agent_loop.agents import antigravity as agy_mod
     from coding_review_agent_loop.agents.antigravity import (
         AntigravityBackend,
-        _REVIEWER_SETTINGS_INJECTION,
         _SEMANTIC_DEDUPE_GEMINI_MD,
     )
 
@@ -1963,13 +1955,16 @@ def test_antigravity_coder_and_reviewer_paths_keep_their_behaviour(tmp_path, mon
 
     (reviewer_md, reviewer_settings), (coder_md, coder_settings) = seen
     assert "Agent Loop Single-Shot Session" in reviewer_md
-    assert reviewer_settings["permissions"] == _REVIEWER_SETTINGS_INJECTION["permissions"]
+    assert reviewer_settings["toolPermission"] == "request-review"
+    assert "agent-loop-review-git" in reviewer_md
     assert "Agent Loop Single-Shot Session" in coder_md
     assert coder_settings is None
     for md in (reviewer_md, coder_md):
         assert _SEMANTIC_DEDUPE_GEMINI_MD not in md
-    for prompt in (reviewer_prompt, coder_prompt):
-        assert "PUBLIC RESPONSE FILE" in prompt
+    # #2220: the reviewer's policy refuses file writes, so only the coder is
+    # told to write the public response file; the reviewer answers on stdout.
+    assert "PUBLIC RESPONSE FILE" in coder_prompt
+    assert "PUBLIC RESPONSE FILE" not in reviewer_prompt
     assert "Run any verification steps" in coder_prompt
     # Reviewer and coder still take the git-metadata lock and snapshots.
     assert runner.git_probe_calls
@@ -2152,6 +2147,15 @@ def _active_agy_module():
 _AGY_429_LOG = AGY_LOG_STARTUP_LINES + AGY_LOG_429_LINE + "\n"
 
 
+# agy 1.5.20 headless denial diagnostic (2026-12-02 probe, #2220).
+_AGY_DENIAL_LINE = (
+    'jetski: no output produced — a tool required the "command" permission that headless '
+    "mode cannot prompt for, so it was auto-denied. Add an allow-rule under permissions.allow "
+    "in settings.json (e.g. command(<target>)). Alternatively, re-run with "
+    "--dangerously-skip-permissions to auto-approve all tools."
+)
+
+
 def _cmd_result(stdout, returncode=0):
     return _CommandResult(["agy"], Path("."), stdout, "", returncode)
 
@@ -2166,8 +2170,14 @@ def _cmd_result(stdout, returncode=0):
         ("some review text\n", 0, None, False),
         ("", None, None, False),
         ("", 0, "response file text", False),
+        (_AGY_DENIAL_LINE + "\n", 0, None, True),
+        (AGY_SILENT_WARNING + "\n" + _AGY_DENIAL_LINE + "\n", 1, None, True),
+        (_AGY_DENIAL_LINE + "\nthe review\n", 0, None, False),
     ],
-    ids=["empty", "warning", "ansi-warning", "warning-plus-text", "other-text", "timeout", "response-file"],
+    ids=[
+        "empty", "warning", "ansi-warning", "warning-plus-text", "other-text", "timeout", "response-file",
+        "denial-only", "warning-plus-denial", "denial-plus-text",
+    ],
 )
 def test_silent_antigravity_attempt_detector(stdout, returncode, response_file, expected):
     assert _agy.is_silent_antigravity_attempt(_cmd_result(stdout, returncode), response_file) is expected
@@ -2484,8 +2494,8 @@ def test_stripped_structured_output_never_displaces_the_response_payload(
     assert cmd[cmd.index("--output-format") + 1] == "json"
     assert cmd.index("--output-format") < cmd.index("--print")
     assert "--json-schema" not in cmd
-    assert runner.response_dir_listings[-1] is not None
-    assert not any(name.endswith(".json") for name in runner.response_dir_listings[-1])
+    # #2220: a reviewer is never told to write the response file.
+    assert runner.response_dir_listings[-1] is None
     assert not any(name.endswith(".json") for name in _os.listdir(result.response_file_path.parent))
     assert result.text_source == "structured_output"
     assert result.response_file_text is None
@@ -2539,7 +2549,9 @@ def test_missing_structured_output_falls_back_to_file_then_marker(
     )
     config = _structured_config(tmp_path)
 
-    result = AntigravityBackend().run(runner, config, "Review this PR.", run_id="r", role="reviewer")
+    # The response-file precedence applies to roles told to write one; a
+    # restricted reviewer is never told to (#2220).
+    result = AntigravityBackend().run(runner, config, "Review this PR.", run_id="r", role="coder")
 
     assert result.text_source == expected_source
     assert result.text.strip() == expected_text
@@ -2563,7 +2575,7 @@ def test_non_empty_response_file_wins_over_the_envelope_payload(tmp_path, monkey
     )
     config = _structured_config(tmp_path)
 
-    result = AntigravityBackend().run(runner, config, "Review this PR.", run_id="r", role="reviewer")
+    result = AntigravityBackend().run(runner, config, "Review this PR.", run_id="r", role="coder")
 
     assert result.text_source == "response_file"
     assert result.text == file_text.strip()
@@ -2723,8 +2735,10 @@ def test_capability_gate_keeps_legacy_args(tmp_path, monkeypatch, case):
     assert first.text == "first review" and first.text_source == "stdout"
     assert second.text == envelope and second.text_source == "stdout"  # no envelope recovery
     assert second.antigravity_structured_ambiguity is None
-    # Probed at most once per command path; never for off/operator overrides.
-    assert len(probes) == (0 if case in {"off", "operator-output-format", "operator-json-schema"} else 1)
+    # Probed at most once per command path; the help text is shared with the
+    # reviewer --settings detection (#2220), so even off/operator overrides
+    # probe exactly once.
+    assert len(probes) == 1
 
 
 def test_capability_probe_runs_once_when_supported(tmp_path, monkeypatch):
@@ -2872,7 +2886,7 @@ def test_oversized_directive_names_the_output_channel(tmp_path, monkeypatch, str
     runner = FakeRunner(antigravity_outputs=[("ok", 0)])
     prompt = "y" * 150_000
 
-    result = AntigravityBackend().run(runner, config, prompt, run_id="r", role="reviewer")
+    result = AntigravityBackend().run(runner, config, prompt, run_id="r", role="coder")
 
     cmd = runner.commands[-1][0]
     directive = cmd[-1]
@@ -3534,3 +3548,92 @@ def test_bare_approved_envelope_payload_never_yields_an_approval(tmp_path, monke
     assert backend_repairs == []
     assert excinfo.value.failure_category == "agent-unavailable"
     assert "carries only envelope keys" in str(excinfo.value)
+
+
+# --- #2220: fallback reviewer path and per-role policies ---------------------
+
+
+@pytest.mark.parametrize("present", [True, False], ids=["settings-present", "settings-absent"])
+def test_fallback_reviewer_restores_settings_even_when_the_turn_raises(tmp_path, monkeypatch, present):
+    """`reviewer-fallback`: agy without --settings; the policy is merged under the
+    exclusive lock and the original restored (or the file removed) afterwards."""
+    import fcntl
+    import json as _json
+    from coding_review_agent_loop.agents import antigravity as agy_mod
+
+    settings_file = tmp_path / "agy-settings" / "settings.json"
+    settings_file.parent.mkdir()
+    original = _json.dumps({"existingKey": "existingValue", "toolPermission": "always-proceed"})
+    if present:
+        settings_file.write_text(original, encoding="utf-8")
+    monkeypatch.setattr(agy_mod, "_antigravity_settings_path", lambda: settings_file)
+    lock_path = settings_file.with_suffix(".json.lock")
+    seen: list[dict] = []
+
+    class Raising(FakeRunner):
+        def run_with_log(self, args, **kwargs):
+            if list(args[:1]) == ["agy"]:
+                assert "--settings" not in args
+                seen.append(_json.loads(settings_file.read_text(encoding="utf-8")))
+                probe = lock_path.open("a+")
+                try:
+                    with pytest.raises(BlockingIOError):
+                        fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                finally:
+                    probe.close()
+                raise RuntimeError("agy crashed mid-turn")
+            return super().run_with_log(args, **kwargs)
+
+    agy_dir = tmp_path / "agy"
+    agy_dir.mkdir()
+    config = make_config(tmp_path, antigravity_dir=agy_dir)
+    with pytest.raises(RuntimeError, match="crashed mid-turn"):
+        agy_mod.AntigravityBackend().run(Raising(), config, "Review PR.", role="reviewer")
+    assert seen[0]["toolPermission"] == "request-review"
+    assert seen[0]["agentMode"] == ""
+    assert f"write_file({agy_dir})" in seen[0]["permissions"]["deny"]
+    if present:
+        assert settings_file.read_text(encoding="utf-8") == original
+    else:
+        assert not settings_file.exists()
+    probe = lock_path.open("a+")
+    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)  # released
+    probe.close()
+
+
+def test_role_policies_stay_distinct(tmp_path, monkeypatch):
+    """`role-policies`: reviewer, semantic-dedupe and coder each get their own policy."""
+    import json as _json
+    from coding_review_agent_loop.agents.antigravity import AntigravityBackend
+    from coding_review_agent_loop.protocol_common import PUBLIC_RESPONSE_MARKER
+
+    workdir, settings_file, config = _semantic_dedupe_setup(tmp_path, monkeypatch)
+    seen: dict[str, tuple[dict, list[str]]] = {}
+    role_box: list[str] = []
+
+    class Capturing(FakeRunner):
+        def run_with_log(self, args, **kwargs):
+            if list(args[:1]) == ["agy"]:
+                seen[role_box[-1]] = (_json.loads(settings_file.read_text(encoding="utf-8")), list(args))
+            return super().run_with_log(args, **kwargs)
+
+    answer = '{"duplicate_of": null, "confidence": "low", "reason": "distinct"}'
+    runner = Capturing(antigravity_outputs=[
+        ("review", 0), (f"{PUBLIC_RESPONSE_MARKER}\n{answer}", 0), ("done", 0),
+    ])
+    for role in ("reviewer", "semantic-dedupe", "coder"):
+        role_box.append(role)
+        AntigravityBackend().run(runner, config, "Task.", role=role)
+
+    reviewer_settings, reviewer_args = seen["reviewer"]
+    dedupe_settings, dedupe_args = seen["semantic-dedupe"]
+    coder_settings, coder_args = seen["coder"]
+    assert reviewer_settings["toolPermission"] == "request-review"
+    assert "command(agent-loop-review-git)" in reviewer_settings["permissions"]["allow"]
+    assert dedupe_settings["toolPermission"] == "strict"
+    assert dedupe_settings["permissions"] == {"allow": []}
+    assert coder_settings == {"existingKey": "existingValue"}  # no injection
+    assert "--dangerously-skip-permissions" not in reviewer_args
+    assert "--dangerously-skip-permissions" not in dedupe_args
+    assert "--dangerously-skip-permissions" in coder_args
+    assert _json.loads(settings_file.read_text(encoding="utf-8")) == {"existingKey": "existingValue"}

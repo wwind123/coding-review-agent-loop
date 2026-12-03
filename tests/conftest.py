@@ -88,6 +88,20 @@ def _isolated_agy_settings_path(monkeypatch, tmp_path):
 
 
 @pytest.fixture(autouse=True)
+def _isolated_agy_private_home_root(monkeypatch, tmp_path):
+    """Per-run agy turns create their private HOME under the test's tmp_path (#2220)."""
+    from coding_review_agent_loop.agents import antigravity, antigravity_private_home
+
+    real = antigravity_private_home.prepare_private_agy_home
+    root = tmp_path / "agy-private-home"
+    monkeypatch.setattr(
+        antigravity, "prepare_private_agy_home",
+        lambda shared_state_dir, parent=None: real(shared_state_dir, parent or root),
+    )
+    return root
+
+
+@pytest.fixture(autouse=True)
 def _no_real_agy_capability_probe(monkeypatch):
     """Never probe a host agy; structured output is off unless a test opts in (#2029)."""
     from coding_review_agent_loop.agents import antigravity_structured

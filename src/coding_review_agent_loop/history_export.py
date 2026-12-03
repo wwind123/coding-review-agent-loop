@@ -212,6 +212,11 @@ _FAILURE_CATEGORY_MAP = {
     "settings_lock_contention": "settings-lock",
     "settings-lock": "settings-lock",
     "agent-unavailable": "agent-unavailable",
+    # #2220: agy refused a tool and the turn ended with no answer, and an
+    # agy turn that could not join the host-wide turn registry.
+    "antigravity_tool_denied": "agent-tool-denied",
+    "antigravity_turn_registry_unavailable": "settings-lock",
+    "antigravity_reviewer_setup_failed": "agent-unavailable",
 }
 
 

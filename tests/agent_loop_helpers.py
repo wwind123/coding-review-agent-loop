@@ -733,13 +733,36 @@ class FakeRunner(Runner):
         self.commands.append((cmd, cwd_path))
         return cmd, cwd_path
 
+    def _agy_stdout_public_response(self, cmd, stdout):
+        """A restricted agy reviewer answers after the marker on stdout (#2220).
+
+        Its prompt names no response file (its policy refuses file writes), so
+        a scripted public response becomes the marker answer instead.
+        """
+        if not self.public_response_outputs:
+            return stdout
+        from coding_review_agent_loop.protocol_common import PUBLIC_RESPONSE_MARKER
+
+        prompt = "\n".join(cmd)
+        if "Do not use any tools and do not write any files" in prompt:
+            # A no-tool classification turn ignores files and answers itself.
+            return stdout
+        response = self.public_response_outputs.pop(0)
+        if isinstance(response, dict):
+            response = response.get("text", "")
+        elif isinstance(response, str):
+            response = self._normalize_legacy_agent_output(response, prompt)
+        if not response:
+            return stdout
+        return f"{stdout}\n{PUBLIC_RESPONSE_MARKER}\n{response}"
+
     def _maybe_write_public_response_file(self, cmd, *, prompt=None):
         if not self.public_response_outputs:
-            return
+            return False
         prompt = prompt or "\n".join(cmd)
         match = re.search(r"Write the final public response.*?\n\n([^\n]+/responses/[^\n]+\.md)", prompt, re.S)
         if not match:
-            return
+            return False
         response_path = Path(match.group(1))
         response_path.parent.mkdir(parents=True, exist_ok=True)
         response = self.public_response_outputs.pop(0)
@@ -748,6 +771,7 @@ class FakeRunner(Runner):
         elif isinstance(response, str):
             response = self._normalize_legacy_agent_output(response, prompt)
         response_path.write_text(response, encoding="utf-8")
+        return True
 
     def _maybe_advance_git_head_for_agent_pr(self, text: str) -> None:
         if not self.advance_git_head_on_pr or self._serving_reask:
@@ -942,7 +966,8 @@ class FakeRunner(Runner):
                 returncode = output.get("returncode", 0)
             else:
                 stdout, returncode = output
-            self._maybe_write_public_response_file(cmd)
+            if "models" not in cmd and not self._maybe_write_public_response_file(cmd):
+                stdout = self._agy_stdout_public_response(cmd, stdout)
             self._maybe_advance_git_head_for_agent_pr(stdout)
             self._maybe_advance_pr_head_for_coder_followup(cmd)
             self._mark_agent_command_seen()
@@ -2364,6 +2389,7 @@ class AgyLogRunner(FakeRunner):
         self.agy_logs = list(agy_logs)
         self.agy_spawn_wall_time = spawn_wall_time
         self.written_agy_logs: list[Path] = []
+        self.agy_homes: list[str | None] = []
 
     def run_with_log(self, args, **kwargs):
         from dataclasses import replace as dc_replace
@@ -2375,11 +2401,19 @@ class AgyLogRunner(FakeRunner):
         if list(args[:1]) != ["agy"] or "models" in args:
             return result
         content = self.agy_logs.pop(0) if self.agy_logs else None
+        env = kwargs.get("env") or {}
+        # Real agy logs under its HOME: a per-run turn's private HOME (#2220)
+        # gets the log, otherwise the (patched) shared log directory.
+        self.agy_homes.append(env.get("HOME"))
+        log_dir = (
+            Path(env["HOME"]) / ".gemini" / "antigravity-cli" / "log"
+            if env.get("HOME") else self.agy_log_dir
+        )
         if content is not None:
-            self.agy_log_dir.mkdir(parents=True, exist_ok=True)
+            log_dir.mkdir(parents=True, exist_ok=True)
             # A distinct start-up stamp per attempt, as separate agy runs have.
             offset = 0
-            while (path := self.agy_log_dir / agy_log_name(spawn + offset)).exists():
+            while (path := log_dir / agy_log_name(spawn + offset)).exists():
                 offset += 1
             path.write_text(content, encoding="utf-8")
             os.utime(path, (spawn + 0.5, spawn + 0.5))

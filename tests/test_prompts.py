@@ -4377,8 +4377,12 @@ def test_antigravity_single_shot_reviewer_instruction_covers_quoted_commands(tmp
     instruction = agy.single_shot_session_instruction("main")
     assert agy._REVIEWER_QUOTED_COMMAND_RULE in instruction
     assert "DO NOT run tests" in instruction
-    # The reviewer tool-permission allow-list is unchanged by this rule.
-    assert "command(git diff)" in _json.dumps(agy._REVIEWER_SETTINGS_INJECTION)
+    reviewer = agy.reviewer_single_shot_session_instruction("main")
+    assert agy._REVIEWER_QUOTED_COMMAND_RULE in reviewer
+    assert "DO NOT run tests" in reviewer
+    # #2220: the restricted reviewer is pointed at the read-only git wrapper.
+    assert "`agent-loop-review-git diff origin/main...HEAD`" in reviewer
+    assert "`rg`" in reviewer and "not" in reviewer
 
 
 # Issue #891: untrusted GitHub text that merely names a reserved protocol

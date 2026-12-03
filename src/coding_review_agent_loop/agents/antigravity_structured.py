@@ -63,7 +63,15 @@ STRUCTURED_OUTPUT_FLAGS = ("--output-format", "--json-schema")
 CAPABILITY_FLAGS = ("--output-format",)
 CAPABILITY_PROBE_TIMEOUT_SECONDS = 20.0
 
+# Per-run settings flag (#2220): when advertised, reviewer turns pass their
+# policy per run instead of rewriting the shared settings file.
+SETTINGS_FLAG = "--settings"
+
 _capability_cache: dict[str, bool] = {}
+# ``agy --help`` text per command key (None: the probe failed), shared by
+# every capability check so agy is probed at most once per command path.
+_help_text_cache: dict[str, str | None] = {}
+_settings_flag_cache: dict[str, bool] = {}
 _capability_lock = threading.Lock()
 
 
@@ -156,11 +164,7 @@ def antigravity_structured_output_supported(
     with _capability_lock:
         if key in _capability_cache:
             return _capability_cache[key]
-        try:
-            help_text = _probe_agy_help(runner, config)
-        except Exception as exc:  # noqa: BLE001 - the probe must never fail a turn
-            help_text = None
-            log(config, f"Antigravity structured-output capability probe failed: {exc}")
+        help_text = _cached_agy_help_locked(runner, config, key)
         supported = help_text is not None and help_text_supports_structured_output(help_text)
         if not supported:
             log(
@@ -172,9 +176,82 @@ def antigravity_structured_output_supported(
         return supported
 
 
+def _cached_agy_help_locked(runner: Runner, config: "AgentLoopConfig", key: str) -> str | None:
+    """``agy --help`` for this command key, probed once; call under the lock."""
+    if key in _help_text_cache:
+        return _help_text_cache[key]
+    try:
+        help_text = _probe_agy_help(runner, config)
+    except Exception as exc:  # noqa: BLE001 - the probe must never fail a turn
+        help_text = None
+        log(config, f"Antigravity capability probe failed: {exc}")
+    _help_text_cache[key] = help_text
+    return help_text
+
+
+def help_text_supports_settings_flag(help_text: str) -> bool:
+    return SETTINGS_FLAG in strip_ansi(help_text or "")
+
+
+def antigravity_settings_flag_supported(runner: Runner, config: "AgentLoopConfig") -> bool:
+    """Whether agy advertises ``--settings``; probed once per command path (#2220).
+
+    Independent of the structured-output mode.  A failed or timed-out probe
+    means unsupported, is cached, and never fails the turn: the reviewer then
+    uses the shared-file fallback.
+    """
+    key = _capability_cache_key(config)
+    with _capability_lock:
+        if key in _settings_flag_cache:
+            return _settings_flag_cache[key]
+        help_text = _cached_agy_help_locked(runner, config, key)
+        supported = help_text is not None and help_text_supports_settings_flag(help_text)
+        if not supported:
+            log(
+                config,
+                f"Antigravity {SETTINGS_FLAG} unavailable for {config.antigravity_cmd}; "
+                "reviewer policy uses the shared settings file under its lock",
+            )
+        _settings_flag_cache[key] = supported
+        return supported
+
+
 def reset_structured_output_capability_cache() -> None:
     with _capability_lock:
         _capability_cache.clear()
+        _help_text_cache.clear()
+        _settings_flag_cache.clear()
+
+
+@dataclass(frozen=True)
+class DeniedAction:
+    """One tool action agy refused under the turn's permission policy (#2220)."""
+
+    action: str
+    display_name: str = ""
+
+    def describe(self) -> str:
+        if self.display_name and self.display_name != self.action:
+            return f"{self.action} ({self.display_name})"
+        return self.action
+
+
+def parse_denied_actions(value: object) -> tuple[DeniedAction, ...]:
+    """Tolerantly parse an envelope's ``denied_actions`` list. Never raises."""
+    if not isinstance(value, list):
+        return ()
+    parsed: list[DeniedAction] = []
+    for item in value:
+        if isinstance(item, dict):
+            action = item.get("action")
+            display = item.get("display_name")
+            action_text = action.strip() if isinstance(action, str) else ""
+            display_text = display.strip() if isinstance(display, str) else ""
+            if action_text or display_text:
+                parsed.append(DeniedAction(action_text or display_text, display_text))
+        elif isinstance(item, str) and item.strip():
+            parsed.append(DeniedAction(item.strip()))
+    return tuple(parsed)
 
 
 @dataclass(frozen=True)
@@ -187,6 +264,8 @@ class AgyEnvelope:
     remainder: str = ""
     # Whether the envelope carries a top-level ``json_schema`` key (#2039).
     has_json_schema: bool = False
+    # Tool actions agy refused in this turn (#2220).
+    denied_actions: tuple[DeniedAction, ...] = ()
 
     @property
     def succeeded(self) -> bool:
@@ -240,6 +319,7 @@ def parse_agy_json_envelope(stdout: str) -> AgyEnvelope | None:
             error_text=_error_text(found),
             remainder=text[: span[0]] + text[span[1] :],
             has_json_schema=found.get("json_schema") is not None,
+            denied_actions=parse_denied_actions(found.get("denied_actions")),
         )
     except Exception:  # noqa: BLE001 - a malformed envelope is a missing channel
         return None
@@ -442,14 +522,33 @@ def render_structured_output_text(
     return f"{body}\n\n<!-- {footer}: {state.strip()} -->\n-- {signature}"
 
 
-def oversized_prompt_directive(response_path: Path, *, structured: bool) -> str:
-    """The short ``--print`` value used when the task moves into GEMINI.md."""
-    channel = (
-        "Return exactly one JSON object as your final answer, as the task describes; "
-        f"if you also write a file, write it to {response_path}."
-        if structured
-        else f"Write your complete answer to the public response file {response_path}."
-    )
+def oversized_prompt_directive(
+    response_path: Path, *, structured: bool, stdout_only: bool = False
+) -> str:
+    """The short ``--print`` value used when the task moves into GEMINI.md.
+
+    ``stdout_only`` is the restricted-reviewer variant (#2220): its policy
+    refuses every file write, so the answer travels on stdout only.
+    """
+    if stdout_only:
+        from ..protocol_common import PUBLIC_RESPONSE_MARKER
+
+        channel = (
+            "Return exactly one JSON object as your final answer, as the task describes; "
+            "do not write files."
+            if structured
+            else (
+                f"Print the line {PUBLIC_RESPONSE_MARKER} and then your complete answer "
+                "as the final output; do not write files."
+            )
+        )
+    else:
+        channel = (
+            "Return exactly one JSON object as your final answer, as the task describes; "
+            f"if you also write a file, write it to {response_path}."
+            if structured
+            else f"Write your complete answer to the public response file {response_path}."
+        )
     return (
         "Follow the complete task included in the Agent Loop Task section of GEMINI.md. "
         f"{channel} Do not answer in chat: chat prose is discarded and counts as no response."
