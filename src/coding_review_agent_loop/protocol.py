@@ -45,6 +45,7 @@ from .protocol_common import (
     ParseDegradation,
     SIGNATURE_RE,
     signed_body_shape_problem,
+    claim_signed_shape_report,
     TestObservationCitation,
     _bounded_single_line,
     _consume_structured_footer_and_signature,
@@ -1631,9 +1632,15 @@ def signed_human_requirement_rejection(text: str | None) -> str | None:
 
 
 def signed_record_shape_diagnostics(body: str | None, locator: str, kind: str) -> tuple[str, ...]:
-    """An ignored-record diagnostic when a ``kind`` record fails only the #2028 shape rule."""
+    """An ignored-record diagnostic when a ``kind`` record fails only the #2028 shape rule.
+
+    Reported once per comment body across channels: a body the loader already
+    logged, or an earlier collection already reported, yields nothing.
+    """
     reason = signed_human_requirement_rejection(body) if body and kind in body else None
-    return (f"{locator}: signed {kind} record ignored ({reason})",) if reason else ()
+    if not reason or not claim_signed_shape_report(body or ""):
+        return ()
+    return (f"{locator}: signed {kind} record ignored ({reason})",)
 
 
 def human_requirements_resolved(text: str) -> bool:

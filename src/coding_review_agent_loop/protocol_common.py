@@ -10,7 +10,7 @@ import re
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from .errors import AgentLoopError
-from .protocol_markers import sanitize_historical_text, scan_reserved_markers
+from .protocol_markers import sanitize_historical_text, scan_reserved_markers, strip_known_host_footer
 
 
 # Preserve the existing diagnostic channel across the ownership move.
@@ -78,23 +78,43 @@ def signed_body_shape_problem(text: str) -> str | None:
 
 
 _signed_shape_rejections_logged: set[tuple[str, str]] = set()
+# Canonical body digests already reported on any channel (loader log or record diagnostic).
+_signed_shape_reported_digests: set[str] = set()
 
 
 def reset_signed_shape_rejection_log() -> None:
     """Forget which signed-shape rejections were already logged (tests, new runs)."""
     _signed_shape_rejections_logged.clear()
+    _signed_shape_reported_digests.clear()
+
+
+def _signed_shape_digest(body: str) -> str:
+    """One digest per comment body across the raw, CRLF and host-footer projections."""
+    import hashlib
+
+    canonical, _footered = strip_known_host_footer(body.replace("\r\n", "\n"))
+    return hashlib.sha256(canonical.strip().encode("utf-8")).hexdigest()
+
+
+def claim_signed_shape_report(body: str) -> bool:
+    """True only the first time any channel reports this body's shape rejection (#2028)."""
+    digest = _signed_shape_digest(body)
+    if digest in _signed_shape_reported_digests:
+        return False
+    _signed_shape_reported_digests.add(digest)
+    return True
 
 
 def log_signed_shape_rejection(
     source_type: str, locator: str | None, body: str, reason: str
 ) -> None:
     """Warn once per (locator, body digest) that a signed body stopped counting."""
-    import hashlib
-
-    key = (locator or "no-locator", hashlib.sha256(body.encode("utf-8")).hexdigest())
+    digest = _signed_shape_digest(body)
+    key = (locator or "no-locator", digest)
     if key in _signed_shape_rejections_logged:
         return
     _signed_shape_rejections_logged.add(key)
+    _signed_shape_reported_digests.add(digest)
     _logger.warning(
         "%s %s no longer counts as a signed human requirement: %s "
         "(the standalone -- Human Reviewer signature must be the last line, with no "
