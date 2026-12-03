@@ -2088,7 +2088,11 @@ class AntigravityBackend:
                 # the private state directory (#2220).
                 agy_log_lookup, keep_home = _preserve_private_agy_log(agy_log_lookup, log_path)
                 if keep_home:
-                    log(config, f"Antigravity kept its private agy state directory {private_home.home}: the attempt log could not be copied")
+                    # Drop the credential copies now; the owner lock (one fd)
+                    # stays held until process exit, then a sweep removes it (#2222).
+                    problems = private_home.release_credentials()
+                    dropped = f"credential removal failed: {'; '.join(problems)}" if problems else "credential copies removed"
+                    log(config, f"Antigravity kept its private agy state directory {private_home.home}: the attempt log could not be copied ({dropped}; lock held until exit)")
                 else:
                     private_home.remove()
             if settings_restore_required:

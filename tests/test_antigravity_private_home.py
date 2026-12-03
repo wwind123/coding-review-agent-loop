@@ -297,3 +297,380 @@ def test_overlapping_backend_turns_lose_log_attribution_on_both_paths(tmp_path, 
     assert coder_result.antigravity_log_quota_evidence is None
     assert reviewer_result.antigravity_log_quota_evidence is None
     assert coder_result.antigravity_log_path is None and reviewer_result.antigravity_log_path is None
+
+
+# --- Owner lock and stale-home sweep (#2222) ------------------------------------
+
+import errno  # noqa: E402
+import fcntl  # noqa: E402
+import signal  # noqa: E402
+import subprocess  # noqa: E402
+import sys  # noqa: E402
+import threading  # noqa: E402
+import time  # noqa: E402
+
+from coding_review_agent_loop.agents import antigravity_private_home as private_home_module  # noqa: E402
+from coding_review_agent_loop.agents.antigravity_private_home import (  # noqa: E402
+    LEGACY_GRACE_SECONDS,
+    OWNER_LOCK_NAME,
+    sweep_stale_private_agy_homes,
+)
+
+SRC_DIR = Path(__file__).resolve().parent.parent / "src"
+
+
+def _shared(tmp_path):
+    shared = tmp_path / "shared"
+    shared.mkdir(exist_ok=True)
+    (shared / "antigravity-oauth-token").write_text("token", encoding="utf-8")
+    (shared / "installation_id").write_text("install", encoding="utf-8")
+    (shared / "settings.json").write_text("{}", encoding="utf-8")
+    return shared
+
+
+def _lock_is_held(home: Path) -> bool:
+    fd = os.open(home / OWNER_LOCK_NAME, os.O_RDWR)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    finally:
+        os.close(fd)
+    return False
+
+
+def _fd_closed(fd: int) -> bool:
+    try:
+        os.fstat(fd)
+    except OSError as exc:
+        return exc.errno == errno.EBADF
+    return False
+
+
+def _dead_owner_home(base: Path) -> Path:
+    """A turn home whose owner lock exists but nobody holds."""
+    home = base / "turn-dead"
+    (home / ".gemini" / "antigravity-cli").mkdir(parents=True)
+    (home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token").write_text("t", encoding="utf-8")
+    (home / OWNER_LOCK_NAME).write_text("", encoding="utf-8")
+    return home
+
+
+def test_prepare_holds_the_owner_lock_and_remove_releases_it(tmp_path):
+    """`normal-turn-cleanup`: the published lock is held while the home lives;
+    remove() deletes the home and closes the descriptor."""
+    private = prepare_private_agy_home(_shared(tmp_path), tmp_path / "root")
+    fd = private.owner_fd
+    assert fd is not None
+    assert _lock_is_held(private.home)
+    assert not [p for p in private.home.iterdir() if p.name.startswith(OWNER_LOCK_NAME + ".tmp-")]
+    assert not os.get_inheritable(fd)
+    private.remove()
+    assert not private.home.exists()
+    assert private.owner_fd is None and _fd_closed(fd)
+    private.remove()  # idempotent
+
+
+def test_sweep_skips_a_live_home(tmp_path):
+    """`live-home-protected`."""
+    base = tmp_path / "root"
+    private = prepare_private_agy_home(_shared(tmp_path), base)
+    try:
+        report = sweep_stale_private_agy_homes(base)
+        assert report.removed == []
+        assert (private.home.name, "owner alive") in report.skipped
+        assert (private.state_dir / "antigravity-oauth-token").read_text(encoding="utf-8") == "token"
+        assert (private.state_dir / "settings.json").is_file() and private.log_dir.is_dir()
+    finally:
+        private.remove()
+
+
+def test_sweep_removes_a_sigkilled_owners_home(tmp_path):
+    """`sigkill-recovery`: a real subprocess prepares a home and is SIGKILLed."""
+    base = tmp_path / "root"
+    shared = _shared(tmp_path)
+    script = (
+        "import sys, time\n"
+        f"sys.path.insert(0, {str(SRC_DIR)!r})\n"
+        "from pathlib import Path\n"
+        "from coding_review_agent_loop.agents.antigravity_private_home import prepare_private_agy_home\n"
+        f"home = prepare_private_agy_home(Path({str(shared)!r}), parent=Path({str(base)!r}))\n"
+        "print(home.home, flush=True)\n"
+        "time.sleep(600)\n"
+    )
+    child = subprocess.Popen(
+        [sys.executable, "-I", "-c", script], stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True,
+    )
+    try:
+        home = Path(child.stdout.readline().strip())
+        assert home.parent == base
+        assert (home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token").is_file()
+        # The live child's home is protected.
+        assert sweep_stale_private_agy_homes(base).removed == []
+        assert home.exists()
+    finally:
+        child.send_signal(signal.SIGKILL)
+        child.wait(timeout=30)
+        child.stdout.close()
+    report = sweep_stale_private_agy_homes(base)
+    assert report.removed == [home.name]
+    assert not home.exists()
+
+
+def test_sweep_uses_the_grace_period_for_lockless_homes(tmp_path):
+    """`legacy-lockless`."""
+    base = tmp_path / "root"
+    old = base / "turn-old"
+    fresh = base / "turn-fresh"
+    (old / "sub").mkdir(parents=True)
+    (fresh / "sub").mkdir(parents=True)
+    stamp = time.time() - LEGACY_GRACE_SECONDS - 60
+    os.utime(old, (stamp, stamp))
+    report = sweep_stale_private_agy_homes(base)
+    assert report.removed == ["turn-old"]
+    assert not old.exists() and fresh.is_dir()
+    assert ("turn-fresh", "no owner lock; within grace period") in report.skipped
+
+
+def test_sweep_skips_symlinks_files_foreign_names_and_uids(tmp_path, monkeypatch):
+    """`hostile-entries`."""
+    base = tmp_path / "root"
+    base.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep.txt").write_text("keep", encoding="utf-8")
+    (outside / OWNER_LOCK_NAME).write_text("", encoding="utf-8")
+    (base / "turn-x").symlink_to(outside)
+    (base / "turn-y").write_text("file", encoding="utf-8")
+    (base / "other").mkdir()
+    (base / "other" / OWNER_LOCK_NAME).write_text("", encoding="utf-8")
+    foreign = _dead_owner_home(base)
+    real_getuid = os.getuid
+    monkeypatch.setattr(private_home_module.os, "getuid", lambda: real_getuid() + 1)
+    report = sweep_stale_private_agy_homes(base)
+    monkeypatch.setattr(private_home_module.os, "getuid", real_getuid)
+    assert report.removed == []
+    assert dict(report.skipped) == {
+        "turn-x": "not a directory", "turn-y": "not a directory", "other": "not a turn home",
+        "turn-dead": "foreign owner",
+    }
+    assert (outside / "keep.txt").read_text(encoding="utf-8") == "keep"
+    assert (base / "turn-x").is_symlink() and (base / "turn-y").is_file() and (base / "other").is_dir()
+    assert foreign.is_dir()
+
+
+def test_sweep_failures_never_fail_the_turn(tmp_path, monkeypatch):
+    """`sweep-failure-nonfatal`."""
+    assert sweep_stale_private_agy_homes(tmp_path / "missing").removed == []
+    base = tmp_path / "root"
+    base.mkdir()
+    _dead_owner_home(base)
+    real_rmtree = private_home_module.shutil.rmtree
+
+    def broken_rmtree(path, ignore_errors=False, **kwargs):
+        if Path(path).name == "turn-dead":
+            raise OSError(errno.EIO, "I/O error", str(path))
+        return real_rmtree(path, ignore_errors=ignore_errors, **kwargs)
+
+    monkeypatch.setattr(private_home_module.shutil, "rmtree", broken_rmtree)
+    report = sweep_stale_private_agy_homes(base)
+    assert report.removed == [] and report.skipped[0][0] == "turn-dead"
+
+    def broken_scandir(path):
+        raise PermissionError(errno.EACCES, "Permission denied", str(path))
+
+    monkeypatch.setattr(private_home_module.os, "scandir", broken_scandir)
+    assert sweep_stale_private_agy_homes(base).removed == []
+
+    def broken_sweep(base, **kwargs):
+        raise RuntimeError("sweep exploded")
+
+    monkeypatch.setattr(private_home_module, "sweep_stale_private_agy_homes", broken_sweep)
+    private = prepare_private_agy_home(_shared(tmp_path), base)
+    try:
+        assert (private.state_dir / "antigravity-oauth-token").is_file()
+    finally:
+        private.remove()
+
+
+def test_prepare_runs_the_sweep_first(tmp_path):
+    base = tmp_path / "root"
+    base.mkdir()
+    stale = _dead_owner_home(base)
+    private = prepare_private_agy_home(_shared(tmp_path), base)
+    try:
+        assert not stale.exists()
+        assert private.home.is_dir()
+    finally:
+        private.remove()
+
+
+@pytest.mark.parametrize("pause_at", ["flock", "rename"])
+def test_a_home_still_being_prepared_is_never_swept(tmp_path, monkeypatch, pause_at):
+    """`publication-race`: preparation A pauses before flock or before its
+    rename; preparation B and a direct sweep run meanwhile and skip A."""
+    base = tmp_path / "root"
+    shared = _shared(tmp_path)
+    paused = threading.Event()
+    resume = threading.Event()
+    owner = threading.get_ident
+    a_thread: list[int] = []
+    real_flock = private_home_module.fcntl.flock
+    real_rename = private_home_module.os.rename
+    observed: dict[str, object] = {}
+
+    def maybe_pause(path_for_check: Path):
+        if a_thread and owner() == a_thread[0] and not paused.is_set():
+            observed["home"] = path_for_check
+            observed["copied_before_publish"] = (
+                path_for_check / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+            ).exists()
+            paused.set()
+            assert resume.wait(timeout=30)
+
+    class FcntlProxy:
+        LOCK_EX = fcntl.LOCK_EX
+        LOCK_NB = fcntl.LOCK_NB
+
+        @staticmethod
+        def flock(fd, op):
+            if pause_at == "flock":
+                target = Path(os.readlink(f"/proc/self/fd/{fd}")) if os.path.exists("/proc/self/fd") else None
+                if target is not None and target.name.startswith(OWNER_LOCK_NAME + ".tmp-"):
+                    maybe_pause(target.parent)
+            return real_flock(fd, op)
+
+    def rename(src, dst):
+        if pause_at == "rename" and Path(dst).name == OWNER_LOCK_NAME:
+            maybe_pause(Path(dst).parent)
+        return real_rename(src, dst)
+
+    if pause_at == "flock" and not os.path.exists("/proc/self/fd"):
+        pytest.skip("needs /proc/self/fd to identify the paused descriptor")
+    monkeypatch.setattr(private_home_module, "fcntl", FcntlProxy)
+    monkeypatch.setattr(private_home_module.os, "rename", rename)
+    results: dict[str, object] = {}
+
+    def prepare_a():
+        a_thread.append(threading.get_ident())
+        try:
+            results["a"] = prepare_private_agy_home(shared, base)
+        except BaseException as exc:  # pragma: no cover - surfaced below
+            results["a"] = exc
+
+    thread = threading.Thread(target=prepare_a)
+    thread.start()
+    try:
+        assert paused.wait(timeout=30)
+        a_home = observed["home"]
+        assert observed["copied_before_publish"] is False
+        report = sweep_stale_private_agy_homes(base)
+        assert a_home.name not in report.removed and a_home.exists()
+        b = prepare_private_agy_home(shared, base)
+        assert a_home.exists()
+    finally:
+        resume.set()
+        thread.join(timeout=30)
+    a = results["a"]
+    assert not isinstance(a, BaseException), a
+    try:
+        assert a.home == a_home and b.home != a.home
+        assert (a.state_dir / "antigravity-oauth-token").read_text(encoding="utf-8") == "token"
+        assert (b.state_dir / "antigravity-oauth-token").is_file()
+        assert _lock_is_held(a.home) and _lock_is_held(b.home)
+    finally:
+        a.remove()
+        b.remove()
+
+
+@pytest.mark.parametrize("failure", ["flock", "copy"])
+def test_a_failed_preparation_closes_its_owner_descriptor(tmp_path, monkeypatch, failure):
+    """`prepare-failure-closes-fd`: the original exception propagates."""
+    opened: list[int] = []
+    real_open = private_home_module.os.open
+
+    def recording_open(path, flags, mode=0o777, **kwargs):
+        fd = real_open(path, flags, mode, **kwargs)
+        if Path(path).name.startswith(OWNER_LOCK_NAME + ".tmp-"):
+            opened.append(fd)
+        return fd
+
+    monkeypatch.setattr(private_home_module.os, "open", recording_open)
+    if failure == "flock":
+        class FcntlProxy:
+            LOCK_EX = fcntl.LOCK_EX
+            LOCK_NB = fcntl.LOCK_NB
+
+            @staticmethod
+            def flock(fd, op):
+                if fd in opened:
+                    raise OSError(errno.ENOLCK, "No locks available")
+                return fcntl.flock(fd, op)
+
+        monkeypatch.setattr(private_home_module, "fcntl", FcntlProxy)
+        expected = OSError
+    else:
+        def broken_copy(source, target):
+            raise PermissionError(13, "Permission denied", str(target))
+
+        monkeypatch.setattr(private_home_module.shutil, "copyfile", broken_copy)
+        expected = PermissionError
+    with pytest.raises(expected) as caught:
+        prepare_private_agy_home(_shared(tmp_path), tmp_path / "root")
+    if failure == "flock":
+        assert caught.value.errno == errno.ENOLCK
+    assert list((tmp_path / "root").iterdir()) == []
+    [fd] = opened
+    assert _fd_closed(fd)
+
+
+def test_kept_home_drops_its_credentials_but_keeps_its_log_and_lock(
+    tmp_path, monkeypatch, _isolated_agy_log_dir, private_response_tempdir
+):
+    """`kept-home-credentials`: the attempt-log copy fails, so the home is
+    kept; its token and installation-id copies go at once, the log and
+    settings stay, the classification reads the private log, and the lock
+    stays held until the owner releases it."""
+    _help(monkeypatch, HELP_WITH_SETTINGS)
+    agy, settings_path, agy_dir = _operator_state(tmp_path)
+    prepared = []
+    real_prepare = agy.prepare_private_agy_home
+
+    def recording_prepare(*args, **kwargs):
+        prepared.append(real_prepare(*args, **kwargs))
+        return prepared[-1]
+
+    monkeypatch.setattr(agy, "prepare_private_agy_home", recording_prepare)
+    real_copyfile = agy.shutil.copyfile
+
+    def failing_log_copy(source, target, *args, **kwargs):
+        if str(target).endswith(".agy.log"):
+            raise PermissionError(13, "Permission denied", str(target))
+        return real_copyfile(source, target, *args, **kwargs)
+
+    monkeypatch.setattr(agy.shutil, "copyfile", failing_log_copy)
+    runner = AgyLogRunner(
+        antigravity_outputs=[(AGY_SILENT_WARNING, 0)], log_dir=_isolated_agy_log_dir, agy_logs=[AGY_429_LOG],
+    )
+    config = make_config(tmp_path, antigravity_dir=agy_dir)
+    with workdir_claims.workdir_claim_scope():
+        result = agy.AntigravityBackend().run(runner, config, "Review PR.", role="reviewer")
+    [private] = prepared
+    try:
+        assert private.home.is_dir()
+        assert not (private.state_dir / "antigravity-oauth-token").exists()
+        assert not (private.state_dir / "installation_id").exists()
+        assert (private.state_dir / "settings.json").is_file()
+        assert result.antigravity_log_quota_evidence is not None
+        kept = result.antigravity_log_path
+        assert kept is not None and private.log_dir in kept.parents
+        assert AGY_LOG_429_LINE in kept.read_text(encoding="utf-8")
+        assert private.owner_fd is not None and _lock_is_held(private.home)
+        # Once the owner releases the lock (as at process exit), a sweep
+        # removes the kept home.
+        os.close(private.owner_fd)
+        private.owner_fd = None
+        report = sweep_stale_private_agy_homes(private.home.parent)
+        assert private.home.name in report.removed and not private.home.exists()
+    finally:
+        private.remove()
