@@ -540,8 +540,8 @@ unavailable. See the
 
 **Antigravity reviewers (#2220)** run a `request-review` policy
 (`agents/antigravity_policy.py`), read git via `review_git_readonly.py`, and
-with `--settings` run agy in a private `HOME` of copied start files
-(`antigravity_private_home.py`), never writing the operator's file; see the
+with `--settings` run agy in a locked, stale-swept private `HOME` of copied
+start files (`antigravity_private_home.py`); see the
 [CLI guide](../local_agent_loop.md#restricted-reviewer-turns).
 
 **Quota reset wait.** `--wait-for-quota-reset DURATION` (off by default) turns

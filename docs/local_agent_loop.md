@@ -1295,8 +1295,27 @@ empty-allowlist policy.
   `~/.gemini/antigravity-cli/settings.json` stays byte- and mtime-identical.
   The turn's agy log, which the silent-quota lookup reads, is kept beside the
   agent log as `<agent log>.agy.log`, and the private directory is removed
-  after the turn. If it cannot be created the turn fails before launch with
-  `antigravity_reviewer_setup_failed`. An
+  after the turn. agy never writes the operator's settings file. If it cannot
+  be created the turn fails before launch with
+  `antigravity_reviewer_setup_failed`.
+  - **Stale private homes (#2222).** Each private `HOME`
+    (`$TMPDIR/coding-review-agent-loop/agy-home/turn-*`) holds an exclusive
+    `flock` on its `.owner.lock` for as long as its owner needs it; the
+    kernel drops the lock when the process dies, even on SIGKILL or a host
+    crash. The lock file is locked under a temporary name and only then
+    renamed into place, so a published lock is always held while its owner
+    lives, and credentials are copied only after that. Before each new
+    private home is created, a best-effort sweep removes `turn-*` homes
+    whose lock is free (dead owner) and homes with no lock file that are
+    older than a 24-hour grace period (the older layout, or an interrupted
+    creation). It leaves live, symlinked, non-directory and foreign-owned
+    entries alone, and a sweep error never fails the turn. When the attempt
+    log cannot be copied and the home is kept for this turn's log lookup,
+    its `antigravity-oauth-token` and `installation_id` copies are deleted
+    at once; the home stays locked (one open descriptor) until the process
+    exits, and a later sweep removes it.
+
+  An
   operator `--antigravity-arg=--settings` must be a
   single inline JSON object: it is merged underneath the policy, with
   `toolPermission`, `agentMode`, `allowNonWorkspaceAccess` and `permissions`
