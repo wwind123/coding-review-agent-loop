@@ -2319,8 +2319,13 @@ def _is_board_amendment_record(signed_body: str) -> bool:
 
 
 def _signed_body(source_type: str, raw: object, locator: object) -> str | None:
-    """Parse one signed body; log a last-line-rule rejection once (#2028)."""
-    raw = raw if isinstance(raw, str) else None
+    """Parse one signed body; log a last-line-rule rejection once (#2028).
+
+    This is a signed-requirement ingestion boundary: one byte-exact trailing
+    known host footer is removed before the strict last-line rule runs and
+    before the rejection log (#2226).  The parser itself never strips.
+    """
+    raw = strip_known_host_footer(raw)[0] if isinstance(raw, str) else None
     body = parse_signed_human_requirement_body(raw)
     if body is None and raw and (reason := signed_human_requirement_rejection(raw)):
         log_signed_shape_rejection(source_type, _optional_str(locator), raw, reason)
@@ -2808,6 +2813,17 @@ class _RestSignedRecord:
     body: str | None
 
 
+def _rest_signed_body(value: object) -> str | None:
+    """Project one REST body for signed-requirement verification (#2226).
+
+    Removes one byte-exact trailing known host footer so the author-drift
+    check and the waiver full body see the same text the loaders parsed.
+    ``None`` stays ``None``.
+    """
+    text = _optional_str(value)
+    return strip_known_host_footer(text)[0] if text is not None else None
+
+
 def _identity_login_key(login: str | None) -> str:
     """Normalize a login the way GraphQL and REST spellings are reconciled.
 
@@ -2900,7 +2916,7 @@ def _read_rest_issue_body_record(
     record = _RestSignedRecord(
         login=_author_login(raw.get("user")),
         user_id=_author_id(raw.get("user")),
-        body=_optional_str(raw.get("body")),
+        body=_rest_signed_body(raw.get("body")),
     )
     index: dict[tuple[str, str], _RestSignedRecord] = {}
     html_url = _optional_str(raw.get("html_url"))
@@ -2929,7 +2945,11 @@ def _read_rest_issue_comment_records(
         _index_rest_record(
             index,
             ("url", comment.url.strip()),
-            _RestSignedRecord(login=comment.author, user_id=comment.author_id, body=comment.body),
+            _RestSignedRecord(
+                login=comment.author,
+                user_id=comment.author_id,
+                body=_rest_signed_body(comment.body),
+            ),
             description=f"issue #{number} comment",
         )
     return index
@@ -2969,7 +2989,7 @@ def _read_rest_pr_review_records(
             record = _RestSignedRecord(
                 login=_author_login(raw_review.get("user")),
                 user_id=_author_id(raw_review.get("user")),
-                body=_optional_str(raw_review.get("body")),
+                body=_rest_signed_body(raw_review.get("body")),
             )
             html_url = _optional_str(raw_review.get("html_url"))
             if html_url:

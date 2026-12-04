@@ -374,14 +374,14 @@ Some hosts append a fixed footer to every posted comment (Claude Code cloud
 sessions). The one byte-exact suffix `KNOWN_HOST_COMMENT_FOOTER` in
 `protocol_markers.py` is tolerated once and nowhere else:
 
-- Read-back accepts the stored body when it equals the posted body, or the
-  posted body plus that suffix. Each write reports whether the footer was
+- Read-back accepts a stored body equal to the posted body, or the posted
+  body plus that suffix. Each write reports whether the footer was
   observed and the server's `updated_at`, never the comment's `created_at`.
-- The suffix is stripped exactly once, where a raw comment body enters a strict
-  reader. There are three such boundaries: `_authenticated_comment_from_rest`,
-  managed-CI `_normalized_comment_body`, and plan-validation diagnostic
-  recovery. Strict parsers never strip, so doubled or variant footers are still
-  rejected.
+- The suffix is stripped once where a raw body enters a strict reader: REST
+  comment authentication, managed-CI `_normalized_comment_body`, plan
+  diagnostic recovery, and signed-requirement ingestion (loaders, REST author
+  records, board lineage). Strict parsers never strip, so doubled or variant
+  footers are still rejected.
 - The managed-CI issue authorization parser requires the whole body to equal
   its canonical rendering, or the historical marker-only rendering.
 - The base workflow admits a footered intent only through a raw-body match, and

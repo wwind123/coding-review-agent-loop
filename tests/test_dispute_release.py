@@ -148,13 +148,13 @@ def _stop_after_dispute(tmp_path, runner):
     assert len(_coder_calls(runner)) == 1
 
 
-def _sign(runner, created_at=None):
+def _sign(runner, created_at=None, *, footer=""):
     comments = runner.pr_payload["comments"]
     comments.append({
         "author": {"login": "maintainer"},
         "createdAt": created_at or f"2026-05-23T00:00:{len(comments):02d}Z",
         "url": "https://github.com/OWNER/REPO/pull/77#issuecomment-2025",
-        "body": f"{HUMAN_TEXT}\n\n-- Human Reviewer",
+        "body": f"{HUMAN_TEXT}\n\n-- Human Reviewer{footer}",
     })
     return _parse_pr_human_requirements(runner.pr_payload)
 
@@ -371,6 +371,31 @@ def test_newer_signed_requirement_releases_dispute_on_rerun(tmp_path):
     assert _pointer_lines(reviewer_prompts[3])
     # Nothing about the release is persisted into the public records.
     assert not any("is released by newer" in c["body"] for c in runner.pr_payload["comments"])
+
+
+def test_footered_signed_answer_releases_dispute_on_rerun(tmp_path):
+    """`footered-dispute-release` (#2226): the known host footer does not hold a dispute."""
+    from coding_review_agent_loop.protocol_markers import KNOWN_HOST_COMMENT_FOOTER
+
+    twin = FakeRunner(pr_payload={"comments": []})
+    twin_ids = [r.requirement_id for r in _sign(twin, "2026-05-23T00:00:09Z")]
+    runner = _dispute_runner()
+    _stop_after_dispute(tmp_path, runner)
+    requirements = _sign(runner, "2026-05-23T00:00:09Z", footer=KNOWN_HOST_COMMENT_FOOTER)
+    hr_ids = [requirement.requirement_id for requirement in requirements]
+    assert hr_ids == twin_ids
+    runner.codex_outputs += [_still_blocking(requirements=requirements), _approve(requirements)]
+    runner.claude_outputs.append(structured_coder_followup(
+        addressed_items=["item-1"], summary="Applied the human decision.",
+        human_requirement_ids=hr_ids,
+    ))
+
+    assert run_pr_loop(runner, pr_number=77, config=_config(tmp_path)) == 0
+
+    coder_prompts = [cmd[-1] for cmd in _coder_calls(runner)]
+    assert len(coder_prompts) == 2
+    (pointer,) = _pointer_lines(coder_prompts[1])
+    assert hr_ids[0] in pointer
 
 
 def test_dispute_without_newer_requirement_still_stops(tmp_path):

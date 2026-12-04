@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
@@ -517,3 +518,41 @@ def test_round_metadata_round_trips_the_operator_waived_release_reason():
     )
     decoded = _decode_round_metadata(_encode_round_metadata(metadata))
     assert decoded.evidence_release.reason == "operator-waived"
+
+
+# --- known host footer (#2226) -----------------------------------------------
+
+
+def test_footered_waiver_is_applied_while_the_raw_full_body_stays_strict(tmp_path):
+    """`footered-waiver`: one footer is stripped at ingestion; full_body_problem is unchanged."""
+    from coding_review_agent_loop.protocol_markers import KNOWN_HOST_COMMENT_FOOTER
+
+    plan = _plan_context("row-a")
+    body = _body(_payload(ack=["row-a"]))
+    context = _verified(tmp_path, body + KNOWN_HOST_COMMENT_FOOTER)
+    [requirement] = context.human_requirements
+    assert requirement.author_verification == "verified"
+    assert requirement.full_body == body
+    projection = _project(context, plan)
+    assert projection.waived_row_ids == {"row-a"}
+    assert [o.status for o in projection.outcomes] == ["applied"]
+    # The strict full-body rule is not relaxed for a raw footered body.
+    assert ew.full_body_problem(body) is None
+    assert ew.full_body_problem(body + KNOWN_HOST_COMMENT_FOOTER) is not None
+
+
+def test_footered_waiver_excluded_by_author_verification_is_reported_ignored(tmp_path):
+    """`footered-waiver`: the unadmitted-waiver scan strips the same single footer."""
+    from coding_review_agent_loop.protocol_markers import KNOWN_HOST_COMMENT_FOOTER
+
+    plan = _plan_context("row-a")
+    body = _body(_payload(ack=["row-a"])) + KNOWN_HOST_COMMENT_FOOTER
+    context = _verified(tmp_path, body, login="drive-by", user_id=555)
+    assert context.human_requirements == ()
+    projection = _project(context, plan)
+    assert projection.waived_row_ids == frozenset()
+    [ignored] = projection.outcomes
+    assert ignored.status == "ignored" and "author verification" in ignored.diagnostic
+    # A doubled footer is still not waiver-shaped after the single strip.
+    doubled = SimpleNamespace(url="u", author="drive-by", body=body + KNOWN_HOST_COMMENT_FOOTER)
+    assert ew.unadmitted_waiver_outcomes([doubled], ()) == ()

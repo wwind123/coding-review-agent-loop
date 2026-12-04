@@ -2367,3 +2367,42 @@ def test_record_collection_alone_reports_a_rejected_amendment_once():
             [SimpleNamespace(body=body)], flow="plan", issue_number=942, ignored_sink=diagnostics
         )
     assert len([d for d in diagnostics if "record ignored" in d]) == 1
+
+
+# --- known host footer at signed ingestion (#2226) ----------------------------
+
+
+@pytest.mark.parametrize("flow", ["plan", "pr"])
+def test_footered_amendment_applies_and_the_loader_logs_no_warning(tmp_path, caplog, flow):
+    """`footered-records-no-warning`: records and requirement loaders agree on the footer."""
+    from agent_loop_helpers import FakeRunner, make_config
+    from coding_review_agent_loop import github
+    from coding_review_agent_loop.protocol_markers import KNOWN_HOST_COMMENT_FOOTER
+
+    caplog.set_level("WARNING")
+    body = _amendment_body(
+        flow=flow, issue=56 if flow == "plan" else None, pr_number=77 if flow == "pr" else None,
+        effective_from_round=1,
+    ) + KNOWN_HOST_COMMENT_FOOTER
+    url = "https://github.com/OWNER/REPO/issues/56#issuecomment-100"
+    rows = [dict(body=body, author={"login": "operator"}, _rest_author_id=81, url=url,
+                 createdAt="2026-01-01T00:00:00Z", id=100)]
+    runner = FakeRunner(authenticated_actor=("loop", 42), serve_rest_issue_comments=True,
+                        issue_comments=rows, pr_payload={"comments": rows})
+    config = make_config(tmp_path, reviewer=("codex", "claude", "antigravity"),
+                         human_reviewer_trusted_actors=(TrustedHumanActor("operator", 81),))
+    if flow == "plan":
+        comments = github.get_issue_context(runner, config=config, issue_number=56).comments
+        kwargs = {"issue_number": 56}
+    else:
+        comments = github.get_pr_review_context(runner, config=config, pr_number=77).comments
+        kwargs = {"pr_number": 77}
+    (record,) = collect_reviewer_board_amendments(comments, flow=flow, **kwargs)
+    assert record.removed_reviewers == ("Antigravity",)
+    # The requirement loader sees the same footered comment and stays silent:
+    # the amendment is an orchestration record, never a requirement.
+    projection = {"author": {"login": "operator"}, "url": url,
+                  "createdAt": "2026-01-01T00:00:00Z", "body": body}
+    assert github._parse_pr_human_requirements({"comments": [projection], "reviews": []}) == ()
+    assert github._parse_issue_human_requirements({"body": "", "comments": [projection]}) == ()
+    assert _shape_warnings(caplog) == []
