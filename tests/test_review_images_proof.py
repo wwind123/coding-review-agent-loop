@@ -232,3 +232,39 @@ def test_codex_known_non_tool_response_records_accepted(monkeypatch, shape):
         proof.require(images.binding)
     finally:
         images.close(); snapshot.close()
+
+
+@pytest.mark.parametrize("contract,cli_version,accepted", [
+    ("codex-native-v1", "0.166.0", True),
+    ("codex-native-v2", "0.168.0", True),
+    ("codex-native-v2", "0.166.0", False),
+    ("codex-native-v1", "0.168.0", False),
+    ("codex-native-v2", "0.167.2", False),
+    ("codex-native-v2", "0.168", False),
+    ("codex-native-v2", None, False),
+    ("codex-native-v2", 168, False),
+    ("codex-native-v2", "missing", False),
+    ("test", "0.166.0", False),
+    ("test", "0.168.0", False),
+    ("claude-stream-v1", "0.168.0", False),
+    ("", "0.168.0", False),
+])
+def test_codex_session_cli_version_is_bound_to_the_sealed_contract(monkeypatch, contract, cli_version, accepted):
+    snapshot, images = inputs("codex", contract_id=contract)
+    try:
+        assert images.binding.contract_id == contract
+        events = codex_records(images, ["gpt-6.1-sol"])
+        if cli_version == "missing":
+            del events[0]["payload"]["cli_version"]
+        else:
+            events[0]["payload"]["cli_version"] = cli_version
+        if accepted:
+            text, proof = parse("codex", events, images, monkeypatch)
+            assert text == "VISUAL_OK"
+            proof.require(images.binding)
+        else:
+            with pytest.raises(ValueError):
+                parse("codex", events, images, monkeypatch)
+    finally:
+        images.close(); snapshot.close()
+

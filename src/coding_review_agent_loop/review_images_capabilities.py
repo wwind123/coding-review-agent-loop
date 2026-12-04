@@ -18,11 +18,20 @@ from .reviewer_seats import SeatAgent, seat_backend
 CATALOG_VERSION = 1
 EXECUTABLE_DIGESTS = {
     "codex-native-v1": "b8a11fedf24b2dfb59a70c9e52b030f9a508dcd49cd2dd0d41956f4c785156b8",
+    "codex-native-v2": "a8cb58c528c76e7313d4a70294ec614757b0f4c7bf9683e11c88ecad8c3d421b",
     "claude-stream-v1": "fd13c70000fec3f2116dfbcbb6121210b4a29328bf0e46210a59dd594a67d824",
 }
 CONTRACTS = {
     ("codex", "codex-cli 0.166.0", "gpt-6.1-sol"): "codex-native-v1",
+    ("codex", "codex-cli 0.168.0", "gpt-6.1-sol"): "codex-native-v2",
+    ("codex", "codex-cli 0.168.0", "gpt-6.2-sol"): "codex-native-v2",
     ("claude", "2.1.316 (Claude Code)", "claude-sonnet-4-6"): "claude-stream-v1",
+}
+# The Codex proof binds each session record's exact cli_version to the sealed
+# acquisition's contract ID; an unlisted contract has no admitted session grammar.
+CODEX_SESSION_VERSIONS = {
+    "codex-native-v1": "0.166.0",
+    "codex-native-v2": "0.168.0",
 }
 
 

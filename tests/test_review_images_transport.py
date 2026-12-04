@@ -23,7 +23,16 @@ from coding_review_agent_loop.review_images_proof import claude_proof
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def inputs(provider="claude", *, multiple=True):
+DEFAULT_MODELS = {"claude": "claude-sonnet-4-6", "codex": "gpt-6.1-sol"}
+DEFAULT_CONTRACTS = {"claude": "claude-stream-v1", "codex": "codex-native-v1"}
+
+
+def admitted_models(provider):
+    from coding_review_agent_loop.review_images_capabilities import CONTRACTS
+    return sorted({model for backend, _version, model in CONTRACTS if backend == provider})
+
+
+def inputs(provider="claude", *, multiple=True, model=None, contract_id=None):
     value = manifest()
     if multiple:
         value["images"].append({**value["images"][0], "path": "twin.png", "id": "twin"})
@@ -31,8 +40,9 @@ def inputs(provider="claude", *, multiple=True):
     snapshot = publish(json.dumps(value).encode(), value["head_sha"], ImageLimits(),
                        {path: png() for path in paths}, {path: (2, 2) for path in paths}, "config")
     cap = SimpleNamespace(seat=provider, provider=provider,
-                          model="claude-sonnet-4-6" if provider == "claude" else "gpt-6.1-sol",
-                          effort="medium", contract_id="test", executable_digest="test")
+                          model=DEFAULT_MODELS[provider] if model is None else model, effort="medium",
+                          contract_id=DEFAULT_CONTRACTS[provider] if contract_id is None else contract_id,
+                          executable_digest="test")
     acquired = acquire_images(snapshot, cap, head_sha=snapshot.head_sha,
                               config_digest=snapshot.config_digest, snapshot_digest=snapshot.digest)
     return snapshot, acquired
@@ -156,16 +166,29 @@ def test_runner_redacts_stdin_log_without_changing_delivery(tmp_path):
     assert payload not in log.read_text() and "[redacted image stdin]" in log.read_text()
 
 
-@pytest.mark.parametrize("provider,scenario", [
-    (provider, scenario) for provider in ("claude", "codex") for scenario in ("", "-reasoning")
-] + [("codex", "-tool")])
-def test_committed_actual_cli_replay_and_dropped_equal_byte_twin(monkeypatch, provider, scenario):
+REPLAY_CASES = [
+    # (provider, fixture, scenario, model, contract)
+    ("claude", "claude-replay.json", "", "claude-sonnet-4-6", "claude-stream-v1"),
+    ("claude", "claude-reasoning-replay.json", "-reasoning", "claude-sonnet-4-6", "claude-stream-v1"),
+    ("codex", "codex-replay.json", "", "gpt-6.1-sol", "codex-native-v1"),
+    ("codex", "codex-reasoning-replay.json", "-reasoning", "gpt-6.1-sol", "codex-native-v1"),
+    ("codex", "codex-tool-replay.json", "-tool", "gpt-6.1-sol", "codex-native-v1"),
+    ("codex", "codex-0.168.0-replay.json", "", "gpt-6.2-sol", "codex-native-v2"),
+    ("codex", "codex-0.168.0-reasoning-replay.json", "-reasoning", "gpt-6.2-sol", "codex-native-v2"),
+    ("codex", "codex-0.168.0-tool-replay.json", "-tool", "gpt-6.2-sol", "codex-native-v2"),
+]
+
+
+@pytest.mark.parametrize("provider,name,scenario,model,contract", REPLAY_CASES,
+                         ids=[case[1] for case in REPLAY_CASES])
+def test_committed_actual_cli_replay_and_dropped_equal_byte_twin(monkeypatch, provider, name, scenario,
+                                                                 model, contract):
     import datetime
     import re
     import time
     from coding_review_agent_loop import review_images_proof as parser
-    snapshot, images = inputs(provider)
-    fixture = json.loads((ROOT / f"tests/fixtures/review_images/{provider}{scenario}-replay.json").read_text())
+    snapshot, images = inputs(provider, model=model, contract_id=contract)
+    fixture = json.loads((ROOT / "tests/fixtures/review_images" / name).read_text())
     raw = json.dumps(fixture).replace("<CWD>", str(ROOT))
     if provider == "claude":
         acquisition = next(e["uuid"] for e in fixture["records"] if e.get("type") == "user")
@@ -305,13 +328,38 @@ def test_clean_text_never_supplies_claude_image_proof(fault):
         images.close(); snapshot.close()
 
 
+def test_harness_unadmitted_model_fails_explicitly_instead_of_skipping(monkeypatch):
+    import importlib
+    monkeypatch.syspath_prepend(str(ROOT / "tests/fixtures/review_images"))
+    harness = importlib.import_module("harness")
+
+    def refuse(config, selection=None):
+        raise ValueError("unverified executable/model/fallback image contract")
+    monkeypatch.setattr(harness, "preflight_images", refuse)
+    with pytest.raises(SystemExit) as raised:
+        harness.admitted_capability(object(), "codex", "gpt-0-unlisted")
+    assert str(raised.value).startswith("UNADMITTED_IMAGE_CONTRACT: codex model 'gpt-0-unlisted'")
+    sentinel = object()
+    monkeypatch.setattr(harness, "preflight_images", lambda config, selection=None: sentinel)
+    assert harness.admitted_capability(object(), "codex", "gpt-6.2-sol") is sentinel
+
+
+def test_harness_models_are_derived_from_admitted_contracts():
+    assert admitted_models("codex") == ["gpt-6.1-sol", "gpt-6.2-sol"]
+    assert admitted_models("claude") == ["claude-sonnet-4-6"]
+
+
 @pytest.mark.image_cli_contract
-@pytest.mark.parametrize("provider,scenario", [
-    (provider, scenario) for provider in ("codex", "claude")
+@pytest.mark.parametrize("provider,scenario,model", [
+    (provider, scenario, model) for provider in ("codex", "claude")
     for scenario in ("single", "multiple", "reasoning-messages")
-] + [("codex", "tool-call")])
+    for model in admitted_models(provider)
+] + [("codex", "tool-call", model) for model in admitted_models("codex")])
 @pytest.mark.parametrize("mode", ["default", "sandboxed"])
-def test_real_cli_image_request_contract(tmp_path, provider, scenario, mode):
+def test_real_cli_image_request_contract(tmp_path, provider, scenario, model, mode):
+    # Each run qualifies the one release named by IMAGE_CONTRACT_<PROVIDER>
+    # against every model admitted for that provider. A model with no contract
+    # for the observed release fails with UNADMITTED_IMAGE_CONTRACT, never skips.
     binary = os.environ.get("IMAGE_CONTRACT_" + provider.upper())
     assert binary and Path(binary).is_file(), f"IMAGE_CONTRACT_{provider.upper()} must name the pinned CLI"
     bwrap = shutil.which("bwrap")
@@ -327,11 +375,12 @@ def test_real_cli_image_request_contract(tmp_path, provider, scenario, mode):
                "--bind", str(scratch), str(scratch),
                "--ro-bind", str(Path(binary).resolve()), str(target), "--proc", "/proc", "--dev", "/dev",
                "--", sys.executable, str(ROOT / "tests/fixtures/review_images/harness.py"),
-               provider, str(target), str(scratch), scenario, mode]
+               provider, str(target), str(scratch), scenario, mode, model]
     run = subprocess.run(command, cwd=ROOT, stdin=subprocess.DEVNULL, capture_output=True,
                          text=True, timeout=60, env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"})
     assert run.returncode == 0, run.stdout + run.stderr
     evidence = json.loads(run.stdout)
+    assert evidence["model"] == model
     if scenario == "tool-call":
         assert evidence["tool_refused"] is True
         return
