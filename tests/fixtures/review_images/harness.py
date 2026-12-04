@@ -47,8 +47,17 @@ def image_blocks(value, provider):
     return result
 
 
+def admitted_capability(config, provider, model):
+    """Exact preflight; an unadmitted (version, model) pair fails, never skips."""
+    try:
+        return preflight_images(config, provider)
+    except ValueError as exc:
+        raise SystemExit(f"UNADMITTED_IMAGE_CONTRACT: {provider} model {model!r} has no admitted "
+                         f"contract for this executable ({exc})") from None
+
+
 def main():
-    provider, binary, scratch, scenario, mode = sys.argv[1:]
+    provider, binary, scratch, scenario, mode, model = sys.argv[1:]
     scratch = Path(scratch)
     home = scratch / "home"
     home.mkdir()
@@ -59,7 +68,6 @@ def main():
     server = fake.ThreadingHTTPServer(("127.0.0.1", 0), fake.Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    model = "gpt-6.1-sol" if provider == "codex" else "claude-sonnet-4-6"
     value = manifest()
     if scenario != "single":
         value["images"].append({**value["images"][0], "path": "twin.png", "id": "twin"})
@@ -91,7 +99,7 @@ def main():
                             f"reviewer_{provider}_model": model,
                             f"{provider}_args": (("--skip-git-repo-check",) if provider == "codex" and mode == "default"
                                                    else (("--dangerously-skip-permissions",) if mode == "default" else ()))})
-    capability = preflight_images(config, provider)
+    capability = admitted_capability(config, provider, model)
     images = acquire_images(snapshot, capability, head_sha=snapshot.head_sha,
                             config_digest=snapshot.config_digest, snapshot_digest=snapshot.digest)
     snapshot.close()
@@ -125,7 +133,8 @@ def main():
             assert '"type":"function_call_output"' in replay
             assert '"type":"task_complete"' in replay
             (scratch / "replay.json").write_text(json.dumps({"stdout": runner.result.stdout, "records": replay}))
-            print(json.dumps({"provider": provider, "mode": mode, "tool_refused": True}))
+            print(json.dumps({"provider": provider, "mode": mode, "model": capability.model,
+                              "tool_refused": True}))
             return
         assert result.returncode == 0, (runner.result.stderr[:500], result.text)
         assert result.image_delivery_proof is not None, result.text

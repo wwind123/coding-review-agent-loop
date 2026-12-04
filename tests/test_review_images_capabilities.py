@@ -314,3 +314,89 @@ def test_text_only_model_mismatch_warns_and_retains_completed_turn(tmp_path, mon
     assert result.observed_model == "different-model" and result.image_delivery_proof is None
     assert any("observed model" in message and "retaining the completed turn" in message
                for message in messages)
+
+
+@pytest.mark.parametrize("version,model,contract,admitted", [
+    ("codex-cli 0.168.0", "gpt-6.2-sol", "codex-native-v2", True),
+    ("codex-cli 0.168.0", "gpt-6.1-sol", "codex-native-v2", True),
+    ("codex-cli 0.166.0", "gpt-6.1-sol", "codex-native-v1", True),
+    ("codex-cli 0.168.0", "gpt-6.2-sol", "codex-native-v1", False),  # 0.166.0 digest
+    ("codex-cli 0.168.0", "gpt-6.1-sol", "codex-native-v1", False),
+    ("codex-cli 0.166.0", "gpt-6.2-sol", "codex-native-v1", False),  # model not admitted for 0.166.0
+    ("codex-cli 0.167.2", "gpt-6.2-sol", "codex-native-v2", False),
+    ("codex-cli 0.167.2", "gpt-6.1-sol", "codex-native-v2", False),
+    ("codex-cli 0.168.0", "gpt-6.3-sol", "codex-native-v2", False),
+    ("codex-cli 0.168", "gpt-6.2-sol", "codex-native-v2", False),  # no prefix/alias expansion
+    ("codex-cli 0.168.0-beta", "gpt-6.2-sol", "codex-native-v2", False),
+])
+def test_codex_0_168_0_exact_preflight_admission(tmp_path, monkeypatch, version, model, contract, admitted):
+    config, _agent, calls = setup_config(tmp_path, monkeypatch, "codex")
+    config = replace(config, reviewer_codex_model=model)
+    monkeypatch.setattr(capabilities, "executable_identity",
+                        lambda _: ((1, 2, 3, 4), capabilities.EXECUTABLE_DIGESTS[contract]))
+    monkeypatch.setattr(capabilities.subprocess, "run",
+                        lambda *a, **k: SimpleNamespace(stdout=(version + "\n").encode(), stderr=b""))
+    if admitted:
+        capability = capabilities.preflight_images(config)
+        assert (capability.version, capability.model, capability.contract_id) == (version, model, contract)
+        assert capability.executable_digest == capabilities.EXECUTABLE_DIGESTS[contract]
+        assert capabilities.CODEX_SESSION_VERSIONS[contract] == version.removeprefix("codex-cli ")
+    else:
+        with pytest.raises(ValueError):
+            capabilities.preflight_images(config)
+    assert all(call[0][-1] == "--version" for call in calls)
+
+
+def test_codex_session_versions_cover_exactly_the_admitted_codex_contracts():
+    codex = {contract: version for (provider, version, _model), contract in capabilities.CONTRACTS.items()
+             if provider == "codex"}
+    assert set(capabilities.CODEX_SESSION_VERSIONS) == set(codex)
+    for contract, version in codex.items():
+        assert version == "codex-cli " + capabilities.CODEX_SESSION_VERSIONS[contract]
+    assert capabilities.EXECUTABLE_DIGESTS["codex-native-v2"] == (
+        "a8cb58c528c76e7313d4a70294ec614757b0f4c7bf9683e11c88ecad8c3d421b")
+
+
+@pytest.mark.parametrize("cli_version,accepted", [("0.168.0", True), ("0.166.0", False), ("0.167.2", False)])
+def test_adapter_binds_codex_session_version_to_the_admitted_0_168_0_contract(tmp_path, monkeypatch,
+                                                                             cli_version, accepted):
+    from coding_review_agent_loop import review_images_adapter as adapter
+    from coding_review_agent_loop import review_images_proof as parser
+    from coding_review_agent_loop.review_images_transport import acquire_images
+    from test_review_images_recovery import codex_records, THREAD
+    config, _agent, _ = setup_config(tmp_path, monkeypatch, "codex")
+    config = replace(config, reviewer_codex_model="gpt-6.2-sol")
+    monkeypatch.setattr(capabilities, "executable_identity",
+                        lambda _: ((1, 2, 3, 4), capabilities.EXECUTABLE_DIGESTS["codex-native-v2"]))
+    monkeypatch.setattr(capabilities.subprocess, "run",
+                        lambda *a, **k: SimpleNamespace(stdout=b"codex-cli 0.168.0\n", stderr=b""))
+    cap = capabilities.preflight_images(config)
+    assert cap.contract_id == "codex-native-v2"
+    snapshot, unused = inputs("codex")
+    unused.close()
+    images = acquire_images(snapshot, cap, head_sha=snapshot.head_sha,
+                            config_digest=snapshot.config_digest, snapshot_digest=snapshot.digest)
+    snapshot.close()
+    assert images.binding.contract_id == "codex-native-v2"
+    events = codex_records(images, ["gpt-6.2-sol"])
+    events[0]["payload"]["cli_version"] = cli_version
+    monkeypatch.setattr(parser, "open_codex_records", lambda *a, **k: events)
+    monkeypatch.setattr(adapter, "public_response_path", lambda *a: tmp_path / "response.md")
+    monkeypatch.setattr(adapter, "role_permission_env", lambda *a: {})
+    monkeypatch.setattr(adapter, "executable_identity", capabilities.executable_identity)
+    class Scripted:
+        def run_with_log(self, args, **kwargs):
+            events[0]["payload"]["cwd"] = str(kwargs["cwd"])
+            return CommandResult(args, kwargs["cwd"], json.dumps({"type": "thread.started", "thread_id": THREAD}), "", 0)
+    result = adapter.run_image_adapter(Scripted(), cap.invocation_view, "visible defects", images,
+                                       provider="codex", role="reviewer", session_id=None,
+                                       run_id=None, label=None, timeout_seconds=30, attempt_suffix=None)
+    if accepted:
+        assert result.text == "VISUAL_OK" and result.returncode == 0
+        result.image_delivery_proof.require(images.binding)
+        assert result.image_delivery_proof.reported_models == ("gpt-6.2-sol",)
+    else:
+        assert result.image_delivery_proof is None
+        assert result.text == "Image acquisition lacks complete delivery/model evidence."
+        assert result.returncode != 0
+        assert result.raw_output == "" and result.message_text is None

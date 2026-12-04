@@ -1,0 +1,783 @@
+{
+  "stdout": "{\"type\":\"thread.started\",\"thread_id\":\"01a24109-bb52-7b32-b86d-1f59a4188ee9\"}\n{\"type\":\"item.completed\",\"item\":{\"id\":\"item_0\",\"type\":\"error\",\"message\":\"Model metadata for `gpt-6.2-sol` not found. Defaulting to fallback metadata; this can degrade performance and cause issues.\"}}\n{\"type\":\"turn.started\"}\n{\"type\":\"item.completed\",\"item\":{\"id\":\"item_1\",\"type\":\"agent_message\",\"text\":\"VISUAL_OK\"}}\n{\"type\":\"item.started\",\"item\":{\"id\":\"item_2\",\"type\":\"command_execution\",\"command\":\"/bin/bash -lc 'printf TOOL_CALLED'\",\"aggregated_output\":\"\",\"exit_code\":null,\"status\":\"in_progress\"}}\n{\"type\":\"item.completed\",\"item\":{\"id\":\"item_2\",\"type\":\"command_execution\",\"command\":\"/bin/bash -lc 'printf TOOL_CALLED'\",\"aggregated_output\":\"TOOL_CALLED\",\"exit_code\":0,\"status\":\"completed\"}}\n{\"type\":\"item.completed\",\"item\":{\"id\":\"item_3\",\"type\":\"agent_message\",\"text\":\"VISUAL_OK\"}}\n{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":2,\"cached_input_tokens\":0,\"cache_write_input_tokens\":0,\"output_tokens\":2,\"reasoning_output_tokens\":0}}\n",
+  "records": [
+    {
+      "timestamp": "2026-12-04T12:31:26.567Z",
+      "ordinal": 0,
+      "type": "session_meta",
+      "payload": {
+        "id": "01a24109-bb52-7b32-b86d-1f59a4188ee9",
+        "session_id": "01a24109-bb52-7b32-b86d-1f59a4188ee9",
+        "cwd": "<CWD>",
+        "runtime_workspace_roots": [
+          "<CWD>"
+        ],
+        "originator": "codex_exec",
+        "cli_version": "0.168.0",
+        "source": "exec",
+        "thread_source": "user",
+        "model_provider": "fixture",
+        "history_mode": "paginated",
+        "context_window": {
+          "window_id": "01a24109-bb54-7412-89a8-a396c52d5769"
+        },
+        "timestamp": "<TIMESTAMP>",
+        "base_instructions": {
+          "provenance": {
+            "type": "model",
+            "model": "gpt-6.2-sol"
+          }
+        }
+      }
+    },
+    {
+      "timestamp": "2026-12-04T12:31:26.567Z",
+      "ordinal": 1,
+      "type": "event_msg",
+      "payload": {
+        "type": "task_started",
+        "turn_attribution": {
+          "turn_id": "01a24109-bb60-7ae0-989a-74d41d7f0d85",
+          "turn_trigger": "exec",
+          "parent_turn_id": null,
+          "initiating_agent_path": null,
+          "root_turn_id": "01a24109-bb60-7ae0-989a-74d41d7f0d85"
+        },
+        "turn_id": "01a24109-bb60-7ae0-989a-74d41d7f0d85",
+        "root_turn_id": "01a24109-bb60-7ae0-989a-74d41d7f0d85",
+        "started_at": 1796387486,
+        "model_context_window": 258400,
+        "collaboration_mode_kind": "default"
+      }
+    },
+    {
+      "timestamp": "2026-12-04T12:31:26.592Z",
+      "ordinal": 3,
+      "type": "response_item",
+      "payload": {
+        "type": "message",
+        "id": "msg_01a24109-bb7f-7b10-b059-da3771309e68",
+        "role": "user",
+        "content": [
+          {
+            "type": "input_text",
+            "text": "<environment_context>\n  <cwd><CWD></cwd>\n  <shell>bash</shell>\n  <current_date>2026-12-04</current_date>\n  <timezone>America/Los_Angeles</timezone>\n  <filesystem><workspace_roots><root><CWD></root></workspace_roots><permission_profile type=\"managed\"><file_system type=\"restricted\"><entry access=\"read\"><special>:root</special></entry></file_system></permission_profile></filesystem>\n</environment_context>"
+          }
+        ],
+        "internal_chat_message_metadata_passthrough": {
+          "turn_id": "01a24109-bb60-7ae0-989a-74d41d7f0d85",
+          "create_time": 1796387486.5917583,
+          "content_item_kinds": [
+            "environments.environment_context"
+          ],
+          "content_item_metadata": [
+            {
+              "provenance": {
+                "type": "harness",
+                "hook": false
+              }
+            }
+          ]
+        }
+      },
+      "metadata": {
+        "history_sequence": 2,
+        "sampled_through_sequence": 0,
+        "client_authored": false
+      }
+    },
+    {
+      "timestamp": "2026-12-04T12:31:26.593Z",
+      "ordinal": 4,
+      "type": "world_state",
+      "payload": {
+        "full": true,
+        "state": {
+          "agents_md": {},
+          "apps_instructions": false,
+          "collaboration_mode": {
+            "mode": "default",
+            "model": "gpt-6.2-sol",
+            "instructions": "dfd53114f5f6f9f5fd7816370d0bf2847806246d"
+          },
+          "context_window_guidance": "",
+          "environments": {
+            "environments": {
+              "local": {
+                "cwd": "<CWD>",
+                "status": "available",
+                "shell": "bash"
+              }
+            },
+            "current_date": "2026-12-04",
+            "timezone": "America/Los_Angeles",
+            "filesystem": "<filesystem><workspace_roots><root><CWD></root></workspace_roots><permission_profile type=\"managed\"><file_system type=\"restricted\"><entry access=\"read\"><special>:root</special></entry></file_system></permission_profile></filesystem>"
+          },
+          "environments_instructions": false,
+          "git_attribution": false,
+          "host_skills": {
+            "body": "\n## Skills\nA skill is a set of local instructions to follow that is stored in a `SKILL.md` file. Below is the list of skills that can be used. Each entry includes a name, description, and a short path that can be expanded into an absolute path using the skill roots table.\n### Skill roots\n- `r0` = `<SCRATCH>/home/codex/skills/.system`\n### Available skills\n- imagegen: Generate or edit raster images when the task benefits from AI-created bitmap visuals such as photos, illustrations, textures, sprites, mockups, or transparent-background cutouts. Use when Codex should create a brand-new image, transform an existing image, or derive visual variants from references, and the output should be a bitmap asset rather than repo-native code or vector. Do not use when the task is better handled by editing existing SVG/vector/code-native assets, extending an established icon or logo system, or building the visual directly in HTML/CSS/canvas. (file: r0/imagegen/SKILL.md)\n- openai-docs: Use for Codex models/pricing, scheduled tasks, skills, settings, setup, troubleshooting, customization, automations, and self-knowledge\u2014including 'you,' 'your,' 'this app,' or 'this coding agent' when they refer to Codex\u2014and for OpenAI APIs/products and ChatGPT Work. Also use for model choice/migration, prompting, SDKs, Responses, Realtime, agents, evals, and Chat/Work/Codex comparisons. Do not use for generic app/software tasks that merely mention Codex. (file: r0/openai-docs/SKILL.md)\n- skill-creator: Create or update a Codex skill with appropriately scoped instructions and any needed supporting resources. (file: r0/skill-creator/SKILL.md)\n- skill-installer: Install Codex skills into $CODEX_HOME/skills from a curated list or a GitHub repo path. Use when a user asks to list installable skills, install a curated skill, or install a skill from another repo (including private repos). (file: r0/skill-installer/SKILL.md)\n",
+            "includeInstructions": true
+          },
+          "managed_developer_instructions": {},
+          "model": "gpt-6.2-sol",
+          "model_catalog": "ea1a55de2973a50e2e404222c5499c24df5591ed",
+          "multi_agent_mode": {},
+          "permissions": {
+            "instructions": "fed2f53df24dd05a217b734cf7ad9abefa7cc6a2",
+            "approved_command_prefixes": []
+          },
+          "persistent_mode": {},
+          "plugins_instructions": false,
+          "realtime": {
+            "active": false
+          },
+          "skills": {
+            "includeInstructions": true
+          }
+        }
+      }
+    },
+    {
+      "timestamp": "2026-12-04T12:31:26.594Z",
+      "ordinal": 5,
+      "type": "turn_context",
+      "payload": {
+        "turn_id": "01a24109-bb60-7ae0-989a-74d41d7f0d85",
+        "root_turn_id": "01a24109-bb60-7ae0-989a-74d41d7f0d85",
+        "disabled_plugin_ids": [],
+        "cwd": "<CWD>",
+        "approval_policy": "never",
+        "approvals_reviewer": "user",
+        "sandbox_policy": {
+          "type": "read-only"
+        },
+        "permission_profile": {
+          "type": "managed",
+          "file_system": {
+            "type": "restricted",
+            "entries": [
+              {
+                "path": {
+                  "type": "special",
+                  "value": {
+                    "kind": "root"
+                  }
+                },
+                "access": "read"
+              }
+            ]
+          },
+          "network": "restricted"
+        },
+        "active_permission_profile": {
+          "id": ":read-only"
+        },
+        "model": "gpt-6.2-sol",
+        "collaboration_mode": {
+          "mode": "default",
+          "settings": {
+            "model": "gpt-6.2-sol",
+            "reasoning_effort": "medium",
+            "developer_instructions": null
+          }
+        },
+        "multi_agent_version": "v1",
+        "realtime_active": false,
+        "effort": "medium",
+        "summary": "none"
+      }
+    },
+    {
+      "timestamp": "2026-12-04T12:31:26.594Z",
+      "ordinal": 6,
+      "type": "event_msg",
+      "payload": {
+        "type": "thread_settings_applied",
+        "thread_id": "01a24109-bb52-7b32-b86d-1f59a4188ee9",
+        "thread_settings": {
+          "model": "gpt-6.2-sol",
+          "model_provider_id": "fixture",
+          "approval_policy": "never",
+          "approvals_reviewer": "user",
+          "requested_approvals_reviewer": "user",
+          "permission_profile": {
+            "type": "managed",
+            "file_system": {
+              "type": "restricted",
+              "entries": [
+                {
+                  "path": {
+                    "type": "special",
+                    "value": {
+                      "kind": "root"
+                    }
+                  },
+                  "access": "read"
+                }
+              ]
+            },
+            "network": "restricted"
+          },
+          "active_permission_profile": {
+            "id": ":read-only"
+          },
+          "cwd": "<CWD>",
+          "runtime_workspace_roots": [
+            "<CWD>"
+          ],
+          "reasoning_effort": "medium",
+          "collaboration_mode": {
+            "mode": "default",
+            "settings": {
+              "model": "gpt-6.2-sol",
+              "reasoning_effort": "medium",
+              "developer_instructions": null
+            }
+          },
+          "disabled_plugin_ids": []
+        }
+      }
+    },
+    {
+      "timestamp": "2026-12-04T12:31:26.598Z",
+      "ordinal": 7,
+      "type": "response_item",
+      "payload": {
+        "type": "message",
+        "id": "msg_01a24109-bb86-73d0-9d52-b58e1c4ca99b",
+        "role": "user",
+        "content": [
+          {
+            "type": "input_text",
+            "text": "<image name=[Image #1] path=\"/proc/2989772/fd/4\">"
+          },
+          {
+            "type": "input_image",
+            "image_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAC0lEQVR4nGNgQAcAABIAAXfx+gAAAAAASUVORK5CYII=",
+            "detail": "high"
+          },
+          {
+            "type": "input_text",
+            "text": "</image>"
+          },
+          {
+            "type": "input_text",
+            "text": "<image name=[Image #2] path=\"/proc/2989772/fd/8\">"
+          },
+          {
+            "type": "input_image",
+            "image_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAC0lEQVR4nGNgQAcAABIAAXfx+gAAAAAASUVORK5CYII=",
+            "detail": "high"
+          },
+          {
+            "type": "input_text",
+            "text": "</image>"
+          },
+          {
+            "type": "input_text",
+            "text": "<image name=[Image #3] path=\"/proc/2989772/fd/9\">"
+          },
+          {
+            "type": "input_image",
+            "image_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAC0lEQVR4nGNgQAcAABIAAXfx+gAAAAAASUVORK5CYII=",
+            "detail": "high"
+          },
+          {
+            "type": "input_text",
+            "text": "</image>"
+          },
+          {
+            "type": "input_text",
+            "text": "Visual acquisition 2c1a9bc5-a5eb-4f35-8368-b819eb0e5256.\nInspect visible defects. Say VISUAL_OK.\nReturn your assessment in the final response."
+          }
+        ],
+        "internal_chat_message_metadata_passthrough": {
+          "turn_id": "01a24109-bb60-7ae0-989a-74d41d7f0d85",
+          "create_time": 1796387486.5983005,
+          "content_item_kinds": [
+            "user.text",
+            "user.image",
+            "user.text",
+            "user.text",
+            "user.image",
+            "user.text",
+            "user.text",
+            "user.image",
+            "user.text",
+            "user.text"
+          ],
+          "content_item_metadata": [
+            {
+              "provenance": {
+                "type": "user"
+              }
+            },
+            {
+              "provenance": {
+                "type": "user"
+              }
+            },
+            {
+              "provenance": {
+                "type": "user"
+              }
+            },
+            {
+              "provenance": {
+                "type": "user"
+              }
+            },
+            {
+              "provenance": {
+                "type": "user"
+              }
+            },
+            {
+              "provenance": {
+                "type": "user"
+              }
+            },
+            {
+              "provenance": {
+                "type": "user"
+              }
+            },
+            {
+              "provenance": {
+                "type": "user"
+              }
+            },
+            {
+              "provenance": {
+                "type": "user"
+              }
+            },
+            {
+              "provenance": {
+                "type": "user"
+              }
+            }
+          ]
+        }
+      },
+      "metadata": {
+        "history_sequence": 3,
+        "sampled_through_sequence": 0,
+        "retained_source": {
+          "id": {
+            "message_id": "msg_01a24109-bb86-73d0-9d52-b58e1c4ca99b",
+            "turn_id": "01a24109-bb60-7ae0-989a-74d41d7f0d85",
+            "role": "user"
+          },
+          "revision": "retained_01a24109-bb86-73d0-9d52-b5a1b524129c",
+          "complete": false
+        },
+        "client_authored": false,
+        "user_input_order": 0,
+        "mcp_attribution": {
+          "status": "none"
+        }
+      }
+    },
+    {
+      "timestamp": "2026-12-04T12:31:26.599Z",
+      "ordinal": 8,
+      "type": "event_msg",
+      "payload": {
+        "type": "item_completed",
+        "thread_id": "01a24109-bb52-7b32-b86d-1f59a4188ee9",
+        "turn_id": "01a24109-bb60-7ae0-989a-74d41d7f0d85",
+        "item": {
+          "type": "UserMessage",
+          "id": "01a24109-bb86-73d0-9d52-b59340450bd2",
+          "content": [
+            {
+              "type": "local_image",
+              "path": "/proc/2989772/fd/4"
+            },
+            {
+              "type": "local_image",
+              "path": "/proc/2989772/fd/8"
+            },
+            {
+              "type": "local_image",
+              "path": "/proc/2989772/fd/9"
+            },
+            {
+              "type": "text",
+              "text": "Visual acquisition 2c1a9bc5-a5eb-4f35-8368-b819eb0e5256.\nInspect visible defects. Say VISUAL_OK.\nReturn your assessment in the final response.",
+              "text_elements": []
+            }
+          ]
+        },
+        "started_at_ms": 1796387486599,
+        "completed_at_ms": 1796387486599
+      }
+    },
+    {
+      "timestamp": "2026-12-04T12:31:26.613Z",
+      "ordinal": 9,
+      "type": "response_item",
+      "payload": {
+        "type": "function_call",
+        "id": "fc_test",
+        "name": "exec_command",
+        "arguments": "{\"cmd\": \"printf TOOL_CALLED\"}",
+        "call_id": "call_test",
+        "internal_chat_message_metadata_passthrough": {
+          "turn_id": "01a24109-bb60-7ae0-989a-74d41d7f0d85"
+        }
+      },
+      "metadata": {
+        "history_sequence": 4,
+        "sampled_through_sequence": 3,
+        "client_authored": false,
+        "user_input_order": 1
+      }
+    },
+    {
+      "timestamp": "2026-12-04T12:31:26.614Z",
+      "ordinal": 10,
+      "type": "event_msg",
+      "payload": {
+        "type": "item_completed",
+        "thread_id": "01a24109-bb52-7b32-b86d-1f59a4188ee9",
+        "turn_id": "01a24109-bb60-7ae0-989a-74d41d7f0d85",
+        "item": {
+          "type": "AgentMessage",
+          "id": "msg_1",
+          "content": [
+            {
+              "type": "Text",
+              "text": "VISUAL_OK"
+            }
+          ]
+        },
+        "started_at_ms": 1796387486614,
+        "completed_at_ms": 1796387486614
+      }
+    },
+    {
+      "timestamp": "2026-12-04T12:31:26.616Z",
+      "ordinal": 11,
+      "type": "response_item",
+      "payload": {
+        "type": "message",
+        "id": "msg_1",
+        "role": "assistant",
+        "content": [
+          {
+            "type": "output_text",
+            "text": "VISUAL_OK",
+            "annotations": []
+          }
+        ],
+        "internal_chat_message_metadata_passthrough": {
+          "turn_id": "01a24109-bb60-7ae0-989a-74d41d7f0d85",
+          "content_item_kinds": [
+            "unknown"
+          ]
+        }
+      },
+      "metadata": {
+        "history_sequence": 5,
+        "sampled_through_sequence": 3,
+        "retained_source": {
+          "id": {
+            "message_id": "msg_1",
+            "turn_id": "01a24109-bb60-7ae0-989a-74d41d7f0d85",
+            "role": "assistant"
+          },
+          "revision": "retained_01a24109-bb98-76a1-af97-c088c1f98523",
+          "complete": true
+        },
+        "client_authored": false,
+        "user_input_order": 2
+      }
+    },
+    {
+      "timestamp": "2026-12-04T12:31:26.617Z",
+      "ordinal": 12,
+      "type": "token_usage_record",
+      "payload": {
+        "thread_id": "01a24109-bb52-7b32-b86d-1f59a4188ee9",
+        "turn_id": "01a24109-bb60-7ae0-989a-74d41d7f0d85",
+        "session_id": "01a24109-bb52-7b32-b86d-1f59a4188ee9",
+        "root_turn_id": "01a24109-bb60-7ae0-989a-74d41d7f0d85",
+        "response_id": "resp_test",
+        "usage": {
+          "input_tokens": 1,
+          "cached_input_tokens": 0,
+          "cache_write_input_tokens": 0,
+          "output_tokens": 1,
+          "reasoning_output_tokens": 0,
+          "total_tokens": 2
+        },
+        "turn_token_usage": {
+          "input_tokens": 1,
+          "cached_input_tokens": 0,
+          "cache_write_input_tokens": 0,
+          "output_tokens": 1,
+          "reasoning_output_tokens": 0,
+          "total_tokens": 2
+        },
+        "thread_token_usage": {
+          "input_tokens": 1,
+          "cached_input_tokens": 0,
+          "cache_write_input_tokens": 0,
+          "output_tokens": 1,
+          "reasoning_output_tokens": 0,
+          "total_tokens": 2
+        }
+      }
+    },
+    {
+      "timestamp": "2026-12-04T12:31:26.695Z",
+      "ordinal": 13,
+      "type": "event_msg",
+      "payload": {
+        "type": "item_completed",
+        "thread_id": "01a24109-bb52-7b32-b86d-1f59a4188ee9",
+        "turn_id": "01a24109-bb60-7ae0-989a-74d41d7f0d85",
+        "item": {
+          "type": "CommandExecution",
+          "id": "call_test",
+          "process_id": "2714",
+          "command": [
+            "/bin/bash",
+            "-lc",
+            "printf TOOL_CALLED"
+          ],
+          "cwd": "file://<CWD>",
+          "parsed_cmd": [
+            {
+              "type": "unknown",
+              "cmd": "printf TOOL_CALLED"
+            }
+          ],
+          "source": "unified_exec_startup",
+          "status": "completed",
+          "aggregated_output": "TOOL_CALLED",
+          "exit_code": 0,
+          "duration": {
+            "secs": 0,
+            "nanos": 4069
+          }
+        },
+        "started_at_ms": 1796387486695,
+        "completed_at_ms": 1796387486695
+      }
+    },
+    {
+      "timestamp": "2026-12-04T12:31:26.699Z",
+      "ordinal": 14,
+      "type": "response_item",
+      "payload": {
+        "type": "function_call_output",
+        "id": "fco_01a24109-bbeb-7e10-b9d4-46babd63c5aa",
+        "call_id": "call_test",
+        "output": "Chunk ID: 50fbc4\nWall time: 0.0000 seconds\nProcess exited with code 0\nOriginal token count: 3\nOutput:\nTOOL_CALLED",
+        "internal_chat_message_metadata_passthrough": {
+          "turn_id": "01a24109-bb60-7ae0-989a-74d41d7f0d85",
+          "create_time": 1796387486.6993594
+        }
+      },
+      "metadata": {
+        "history_sequence": 6,
+        "sampled_through_sequence": 3,
+        "client_authored": false,
+        "fallback_token_limit_override": 3000
+      }
+    },
+    {
+      "timestamp": "2026-12-04T12:31:26.700Z",
+      "ordinal": 15,
+      "type": "event_msg",
+      "payload": {
+        "type": "token_count",
+        "info": {
+          "total_token_usage": {
+            "input_tokens": 1,
+            "cached_input_tokens": 0,
+            "cache_write_input_tokens": 0,
+            "output_tokens": 1,
+            "reasoning_output_tokens": 0,
+            "total_tokens": 2
+          },
+          "last_token_usage": {
+            "input_tokens": 1,
+            "cached_input_tokens": 0,
+            "cache_write_input_tokens": 0,
+            "output_tokens": 1,
+            "reasoning_output_tokens": 0,
+            "total_tokens": 2
+          },
+          "last_usage_includes_reasoning": false,
+          "model_context_window": 258400
+        },
+        "rate_limits": {
+          "limit_id": "codex",
+          "limit_name": null,
+          "primary": null,
+          "secondary": null,
+          "credits": null,
+          "individual_limit": null,
+          "spend_control_reached": null,
+          "plan_type": null,
+          "rate_limit_reached_type": null
+        }
+      }
+    },
+    {
+      "timestamp": "2026-12-04T12:31:26.714Z",
+      "ordinal": 16,
+      "type": "event_msg",
+      "payload": {
+        "type": "item_completed",
+        "thread_id": "01a24109-bb52-7b32-b86d-1f59a4188ee9",
+        "turn_id": "01a24109-bb60-7ae0-989a-74d41d7f0d85",
+        "item": {
+          "type": "AgentMessage",
+          "id": "msg_0",
+          "content": [
+            {
+              "type": "Text",
+              "text": "VISUAL_OK"
+            }
+          ]
+        },
+        "started_at_ms": 1796387486714,
+        "completed_at_ms": 1796387486714
+      }
+    },
+    {
+      "timestamp": "2026-12-04T12:31:26.715Z",
+      "ordinal": 17,
+      "type": "response_item",
+      "payload": {
+        "type": "message",
+        "id": "msg_0",
+        "role": "assistant",
+        "content": [
+          {
+            "type": "output_text",
+            "text": "VISUAL_OK",
+            "annotations": []
+          }
+        ],
+        "internal_chat_message_metadata_passthrough": {
+          "turn_id": "01a24109-bb60-7ae0-989a-74d41d7f0d85",
+          "content_item_kinds": [
+            "unknown"
+          ]
+        }
+      },
+      "metadata": {
+        "history_sequence": 7,
+        "sampled_through_sequence": 6,
+        "retained_source": {
+          "id": {
+            "message_id": "msg_0",
+            "turn_id": "01a24109-bb60-7ae0-989a-74d41d7f0d85",
+            "role": "assistant"
+          },
+          "revision": "retained_01a24109-bbfb-79e2-9f69-49b42f0eb1b9",
+          "complete": true
+        },
+        "client_authored": false,
+        "user_input_order": 3
+      }
+    },
+    {
+      "timestamp": "2026-12-04T12:31:26.716Z",
+      "ordinal": 18,
+      "type": "token_usage_record",
+      "payload": {
+        "thread_id": "01a24109-bb52-7b32-b86d-1f59a4188ee9",
+        "turn_id": "01a24109-bb60-7ae0-989a-74d41d7f0d85",
+        "session_id": "01a24109-bb52-7b32-b86d-1f59a4188ee9",
+        "root_turn_id": "01a24109-bb60-7ae0-989a-74d41d7f0d85",
+        "response_id": "resp_test",
+        "usage": {
+          "input_tokens": 1,
+          "cached_input_tokens": 0,
+          "cache_write_input_tokens": 0,
+          "output_tokens": 1,
+          "reasoning_output_tokens": 0,
+          "total_tokens": 2
+        },
+        "turn_token_usage": {
+          "input_tokens": 2,
+          "cached_input_tokens": 0,
+          "cache_write_input_tokens": 0,
+          "output_tokens": 2,
+          "reasoning_output_tokens": 0,
+          "total_tokens": 4
+        },
+        "thread_token_usage": {
+          "input_tokens": 2,
+          "cached_input_tokens": 0,
+          "cache_write_input_tokens": 0,
+          "output_tokens": 2,
+          "reasoning_output_tokens": 0,
+          "total_tokens": 4
+        }
+      }
+    },
+    {
+      "timestamp": "2026-12-04T12:31:26.717Z",
+      "ordinal": 19,
+      "type": "event_msg",
+      "payload": {
+        "type": "token_count",
+        "info": {
+          "total_token_usage": {
+            "input_tokens": 2,
+            "cached_input_tokens": 0,
+            "cache_write_input_tokens": 0,
+            "output_tokens": 2,
+            "reasoning_output_tokens": 0,
+            "total_tokens": 4
+          },
+          "last_token_usage": {
+            "input_tokens": 1,
+            "cached_input_tokens": 0,
+            "cache_write_input_tokens": 0,
+            "output_tokens": 1,
+            "reasoning_output_tokens": 0,
+            "total_tokens": 2
+          },
+          "last_usage_includes_reasoning": false,
+          "model_context_window": 258400
+        },
+        "rate_limits": {
+          "limit_id": "codex",
+          "limit_name": null,
+          "primary": null,
+          "secondary": null,
+          "credits": null,
+          "individual_limit": null,
+          "spend_control_reached": null,
+          "plan_type": null,
+          "rate_limit_reached_type": null
+        }
+      }
+    },
+    {
+      "timestamp": "2026-12-04T12:31:26.720Z",
+      "ordinal": 20,
+      "type": "event_msg",
+      "payload": {
+        "type": "task_complete",
+        "root_turn_id": "01a24109-bb60-7ae0-989a-74d41d7f0d85",
+        "turn_id": "01a24109-bb60-7ae0-989a-74d41d7f0d85",
+        "last_agent_message": "VISUAL_OK",
+        "started_at": 1796387486,
+        "completed_at": 1796387486,
+        "duration_ms": 158,
+        "time_to_first_token_ms": 51
+      }
+    }
+  ]
+}

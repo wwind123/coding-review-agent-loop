@@ -8,11 +8,13 @@ import os
 from pathlib import Path
 import stat
 
+from .review_images_capabilities import CODEX_SESSION_VERSIONS
 from .review_images_transport import ImageDeliveryProof, digest
 
 MAX_STREAM_BYTES = 96 * 1024**2
 
-# Pinned 0.166.0 non-tool rollout grammar. Check before attribution: native
+# Pinned 0.166.0 and 0.168.0 non-tool rollout grammar; the session cli_version
+# must equal the one bound to the acquisition's contract ID. Check before attribution: native
 # tool records may have no turn_id. Unknown release shapes fail closed too.
 CODEX_RECORD_TYPES = frozenset({
     "session_meta", "world_state", "turn_context", "token_usage_record",
@@ -209,10 +211,13 @@ def codex_proof(raw, images, *, session_root, cwd, started, ended):
     events = open_codex_records(session_root, thread, started=started, ended=ended)
     for event in events:
         require_codex_non_tool_record(event)
+    expected_version = CODEX_SESSION_VERSIONS.get(images.binding.contract_id)
+    if expected_version is None:
+        raise ValueError("no admitted Codex session grammar for this contract")
     metadata = [e["payload"] for e in events if e.get("type") == "session_meta"]
     if (len(metadata) != 1 or metadata[0].get("id") != thread
             or metadata[0].get("cwd") != str(cwd)
-            or metadata[0].get("cli_version") != "0.166.0"):
+            or metadata[0].get("cli_version") != expected_version):
         raise ValueError("wrong Codex session identity")
     timestamp = datetime.datetime.fromisoformat(metadata[0]["timestamp"].replace("Z", "+00:00")).timestamp()
     if not started - 1 <= timestamp <= ended + 1:

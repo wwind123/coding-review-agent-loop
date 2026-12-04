@@ -11355,8 +11355,12 @@ untrusted-content-aware visible-defects prompt. Pass optional `image_inputs` to
 an explicit bounded timeout at most 1800 seconds. No session resume is permitted.
 Both direct and validated calls close their acquired descriptors on every exit.
 
-The catalog currently admits concrete Codex 0.166.0 / `gpt-6.1-sol` and Claude
-2.1.316 / `claude-sonnet-4-6` executable contracts, including executable hashes.
+The catalog currently admits concrete Codex 0.166.0 / `gpt-6.1-sol`, Codex
+0.168.0 / `gpt-6.1-sol` and `gpt-6.2-sol`, and Claude 2.1.316 /
+`claude-sonnet-4-6` executable contracts, including executable hashes. Versions
+and models are exact, with no alias or minimum-version expansion. The Codex
+proof also requires the session record's `cli_version` to equal the release
+bound to the sealed acquisition's contract.
 Inputs are bounded PNGs at most 768 pixels per dimension and 2 MiB each.
 Claude receives structured base64 blocks without new filesystem grants; Codex's
 native loader receives exact owned parent descriptor paths without expanding
@@ -11392,7 +11396,11 @@ The harness requires Linux bubblewrap network isolation, inert credentials and
 isolated configuration, runs production preflight and adapters with real role
 permissions in both modes, exercises reasoning and multiple messages, inspects
 actual loopback-only model requests and refuses
-missing prerequisites rather than skipping. Default collection deselects this
+missing prerequisites rather than skipping. Each case is parametrized over every
+model the catalog admits for its provider, and the harness takes that model as
+an argument. One run qualifies the single release named by
+`IMAGE_CONTRACT_<PROVIDER>`, and a model with no contract for that release fails
+explicitly instead of skipping. To qualify Codex alone, add `-k codex`. Default collection deselects this
 marker before managed sharding, including direct file selection. Replay tests
 remain in ordinary CI. See `tests/fixtures/review_images/README.md` for provenance.
 

@@ -8,6 +8,7 @@ namespace's loopback interface. No remote provider is reachable.
 | CLI | Explicit model | Executable SHA-256 |
 | --- | --- | --- |
 | Codex 0.166.0 | `gpt-6.1-sol` | `b8a11fedf24b2dfb59a70c9e52b030f9a508dcd49cd2dd0d41956f4c785156b8` |
+| Codex 0.168.0 | `gpt-6.1-sol`, `gpt-6.2-sol` | `a8cb58c528c76e7313d4a70294ec614757b0f4c7bf9683e11c88ecad8c3d421b` |
 | Claude 2.1.316 | `claude-sonnet-4-6` | `fd13c70000fec3f2116dfbcbb6121210b4a29328bf0e46210a59dd594a67d824` |
 
 Codex's released source revision is
@@ -74,3 +75,38 @@ declarations have their descriptions removed. The fake provider emits the
 harmless command once, then final text; production adapters refuse this turn in
 both permission modes despite complete image requests and completion. The
 explicit harness now covers fourteen cases, including these two refusals.
+
+## Codex 0.168.0 re-qualification (#2027)
+
+Captured on 2026-12-04 with the same harness, inert configuration and
+bubblewrap network isolation. The executable is the standalone release
+`0.168.0-x86_64-unknown-linux-musl` (installed under
+`~/.codex/packages/standalone/releases/`; `codex --version` reports
+`codex-cli 0.168.0`; SHA-256 above, contract `codex-native-v2`). No npm
+integrity or source revision was recorded, because this was a standalone
+install. The executable digest is the admission identity.
+
+The real harness checked the 0.168.0 session grammar; it was not inferred. All
+16 explicit Codex cases passed: single, multiple, reasoning-messages and
+tool-call, in both permission modes, for both `gpt-6.1-sol` and `gpt-6.2-sol`.
+The only proof change 0.168.0 needed was the session `cli_version`. The proof
+now binds it to the sealed acquisition's contract (`codex-native-v1` to
+`0.166.0`, `codex-native-v2` to `0.168.0`), so a record from one release cannot
+satisfy the other's acquisition. The record allowlist, turn attribution,
+inventory, digest and completion checks are unchanged. Unlike 0.166.0, the
+0.168.0 `gpt-6.2-sol` session carries no `additional_tools` developer record.
+Its stdout reports fallback model metadata for that unlisted catalog model.
+
+`codex-0.168.0-replay.json`, `codex-0.168.0-reasoning-replay.json` and
+`codex-0.168.0-tool-replay.json` are the default-mode `gpt-6.2-sol` captures of
+the multiple, reasoning-messages and tool-call scenarios. Sanitization follows
+the rules above: checkout and session timestamps are placeholders; the scratch
+home is `<SCRATCH>`; developer prompts, base instruction text and Git metadata
+are omitted. Proof-bearing records, inventory order and envelope shapes are
+preserved. The tool capture retains the same three tool records as 0.166.0.
+
+The harness model is an explicit argument, and the explicit test is
+parametrized over every model the catalog admits for the provider. A run
+qualifies the one release named by `IMAGE_CONTRACT_CODEX`. The 0.166.0 binary
+is no longer installed, so its regression coverage is the unchanged committed
+0.166.0 replays, parsed under `codex-native-v1`.
