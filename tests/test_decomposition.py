@@ -5012,3 +5012,60 @@ def test_signed_override_and_supersession_followed_by_tool_text_are_ignored(trai
         assert records == ()
         (diagnostic,) = ignored
         assert diagnostic.startswith(f"c1: signed {kind} record ignored (")
+
+
+# --- known host footer at signed ingestion (#2226) ----------------------------
+
+
+@pytest.mark.parametrize("kind", ["override", "supersession"])
+def test_footered_decomposition_record_applies_and_the_loader_logs_no_warning(tmp_path, caplog, kind):
+    """`footered-records-no-warning`: one footer is stripped on both channels."""
+    from coding_review_agent_loop import github
+    from coding_review_agent_loop.decomposition import (
+        collect_child_disposition_overrides,
+        collect_child_plan_supersessions,
+        format_child_disposition_override_comment,
+        format_child_plan_supersession_comment,
+    )
+    from coding_review_agent_loop.protocol_markers import KNOWN_HOST_COMMENT_FOOTER
+
+    caplog.set_level("WARNING")
+    if kind == "override":
+        body = format_child_disposition_override_comment(
+            parent_issue=55, plan_hash="plan-hash", stage_id="stage-one",
+            disposition=EXECUTION_DISPOSITION_DIRECT, rationale="Ready to implement.",
+        )
+    else:
+        body = format_child_plan_supersession_comment(
+            child_issue=55, parent_issue=54, stage_id="stage-one",
+            superseded_plan_hash="old-hash", rationale="Replan after scope change.",
+        )
+    body += KNOWN_HOST_COMMENT_FOOTER
+    url = "https://github.com/OWNER/REPO/issues/55#issuecomment-100"
+    rows = [dict(body=body, author={"login": "operator"}, _rest_author_id=81, url=url,
+                 createdAt="2026-01-01T00:00:00Z", id=100)]
+    runner = FakeRunner(authenticated_actor=_ACTOR, serve_rest_issue_comments=True, issue_comments=rows)
+    config = make_config(
+        tmp_path, human_reviewer_trusted_actors=(github.TrustedHumanActor("operator", 81),)
+    )
+    context = github.get_issue_context(runner, config=config, issue_number=55)
+    if kind == "override":
+        (record,) = collect_child_disposition_overrides(
+            parent_comments=context.comments, parent_issue=55, plan_hash="plan-hash",
+            topology_stage_ids=("stage-one",), routed_stage_id="stage-one",
+        )
+        assert record.disposition == EXECUTION_DISPOSITION_DIRECT
+    else:
+        (record,) = collect_child_plan_supersessions(
+            context.comments, child_issue=55, parent_issue=54, stage_id="stage-one",
+        )
+        assert record.superseded_plan_hash == "old-hash"
+    # The requirement loader parses the same footered comment without a warning.
+    projection = {"author": {"login": "operator"}, "url": url,
+                  "createdAt": "2026-01-01T00:00:00Z", "body": body}
+    (requirement,) = github._parse_issue_human_requirements({"body": "", "comments": [projection]})
+    assert requirement.body == github.parse_signed_human_requirement_body(
+        body[: -len(KNOWN_HOST_COMMENT_FOOTER)]
+    )
+    assert not [r for r in caplog.records
+                if "no longer counts as a signed human requirement" in r.getMessage()]

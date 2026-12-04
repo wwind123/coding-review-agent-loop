@@ -2183,6 +2183,7 @@ def lineage_binding_resolver(
         return ()
 
     from .pr_round_ingestion import AdmittedPrComment, owned_rest_protocol_bodies, human_control_eligibility, board_control_candidate
+    from .protocol_markers import strip_known_host_footer
     try:
         owned_bodies = owned_rest_protocol_bodies(comments, actor_id=actor_id, config=config)
     except AgentLoopError:
@@ -2204,7 +2205,11 @@ def lineage_binding_resolver(
             body=raw, author=user.get("login"), author_id=user.get("id"),
             created_at=comment.get("created_at"), comment_id=comment.get("id"),
             invocation_actor_id=actor_id, admitted_body=raw,
-            admitted_protocol_body=owned_body if user.get("id") == actor_id else raw,
+            # Strip one known host footer after visual masking on both
+            # branches, as admit_pr_comments does (#2226); body and
+            # admitted_body stay raw.
+            admitted_protocol_body=strip_known_host_footer(
+                owned_body if user.get("id") == actor_id else raw)[0],
             amendment_eligible=eligible))
     try:
         match = next(

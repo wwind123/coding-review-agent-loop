@@ -5458,3 +5458,59 @@ def test_managed_ci_source_authority_fallback_keeps_a_human_decision_stop(monkey
     assert handlers, "source-authority handler not found"
     first = handlers[0].body[0]
     assert isinstance(first, ast.Expr) and getattr(first.value.func, "id", "") == "reraise_human_decision"
+
+
+@pytest.mark.parametrize("author", ["actor", "trusted-human"])
+def test_lineage_resolver_strips_one_host_footer_from_amendments(tmp_path, monkeypatch, author):
+    """`footered-lineage-actor` (#2226): a footered amendment is collected for either author."""
+    from coding_review_agent_loop import board_amendment
+    from coding_review_agent_loop import board_change as board_change_module
+    from coding_review_agent_loop.board_amendment import format_reviewer_board_amendment_comment
+    from coding_review_agent_loop.board_change import lineage_binding_resolver
+    from coding_review_agent_loop.errors import AgentLoopError
+    from coding_review_agent_loop.github import TrustedHumanActor
+    from coding_review_agent_loop.protocol_markers import KNOWN_HOST_COMMENT_FOOTER
+
+    root = _identity(("codex", "codex"), ("gemini", "gemini"))
+    link, _digest = _link_body(root, root.digest, root, _identity(("codex", "codex")), anchor=1, advance=True)
+    amendment = format_reviewer_board_amendment_comment(
+        flow="pr", issue=None, pr_number=77, original_required_reviewers=("codex", "gemini"),
+        policy="all-reviewers", primary_reviewer=None, removed_reviewers=("gemini",),
+        effective_from_round=2, rationale="Gemini quota exhausted.",
+    )
+    footered = amendment + KNOWN_HOST_COMMENT_FOOTER
+    actor = {"login": "orchestrator", "id": _ACTOR_ID}
+    human = {"login": "operator", "id": 81}
+    comments = [
+        {"id": 1, "body": _record_body(1, root, root), "user": actor},
+        {"id": 2, "body": link, "user": actor},
+        {"id": 3, "body": footered, "user": actor if author == "actor" else human},
+    ]
+    config = make_config(tmp_path, human_reviewer_trusted_actors=(TrustedHumanActor("operator", 81),))
+    seen = {}
+    real_collect = board_amendment.collect_reviewer_board_amendments
+
+    def spy(namespaced, **kwargs):
+        seen["comments"] = list(namespaced)
+        seen["records"] = real_collect(namespaced, **kwargs)
+        return seen["records"]
+
+    def capture_lineage(_records, _comments, *, amendments, **_kwargs):
+        seen["lineage_amendments"] = amendments
+        raise AgentLoopError("lineage stub")
+
+    monkeypatch.setattr(board_amendment, "collect_reviewer_board_amendments", spy)
+    monkeypatch.setattr(board_change_module, "resolve_board_lineage", capture_lineage)
+    resolver = lineage_binding_resolver(comments, actor_id=_ACTOR_ID, config=config)
+    assert resolver is not None and resolver(0, 1) == ()
+
+    admitted = seen["comments"][2]
+    assert admitted.amendment_eligible is True
+    assert admitted.body == admitted.admitted_body == footered
+    assert admitted.admitted_protocol_body == amendment
+    (record,) = seen["records"]
+    assert record.removed_reviewers == ("gemini",)
+    # The footered amendment reaches lineage resolution as an applied input.
+    assert seen["lineage_amendments"] == seen["records"]
+    # Masking and index joins are unchanged for the other comments.
+    assert [c.body for c in seen["comments"][:2]] == [comments[0]["body"], link]

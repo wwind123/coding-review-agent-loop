@@ -760,3 +760,142 @@ def test_rest_body_failing_the_shape_rule_fails_closed(tmp_path, rest_body):
     )
     with pytest.raises(AgentLoopError, match="changed during author verification"):
         get_pr_review_context(runner, config=_config(tmp_path), pr_number=PR)
+
+
+# --- known host footer at signed-requirement ingestion (#2226) --------------
+
+from coding_review_agent_loop.github import _parse_issue_human_requirements  # noqa: E402
+from coding_review_agent_loop.protocol import parse_signed_human_requirement_body  # noqa: E402
+from coding_review_agent_loop.protocol_common import signed_body_shape_problem  # noqa: E402
+from coding_review_agent_loop.protocol_markers import KNOWN_HOST_COMMENT_FOOTER  # noqa: E402
+
+FOOTER = KNOWN_HOST_COMMENT_FOOTER
+_REVIEW_URL = f"https://github.com/{REPO}/pull/{PR}#pullrequestreview-1"
+
+
+def _shape_warnings(caplog):
+    return [r.getMessage() for r in caplog.records
+            if "no longer counts as a signed human requirement" in r.getMessage()]
+
+
+def _load(source: str, body: str):
+    """Load one signed record from ``source`` through the requirement loader."""
+    if source == "PR comment":
+        data = {"comments": [_gql_comment(1, "maintainer", body)], "reviews": []}
+        return _parse_pr_human_requirements(data)
+    if source == "PR review":
+        review = {"id": "PRR_1", "author": {"login": "maintainer"}, "body": body,
+                  "url": _REVIEW_URL, "submittedAt": "2026-09-02T00:00:00Z"}
+        return _parse_pr_human_requirements({"comments": [], "reviews": [review]})
+    if source == "Issue body":
+        return _parse_issue_human_requirements(_issue_projection(body=body))
+    assert source == "Issue comment"
+    comment = _gql_comment(5, "maintainer", body, url=_issue_comment_url(5))
+    return _parse_issue_human_requirements(_issue_projection(body="plain", comments=[comment]))
+
+
+@pytest.mark.parametrize("source", ["PR comment", "PR review", "Issue body", "Issue comment"])
+def test_footered_signed_requirement_loads_like_its_unfootered_twin(caplog, source):
+    """`footered-loader-admit`: one footer is stripped before the strict rule."""
+    caplog.set_level("WARNING")
+    body = "Use absolute URLs." + SIGNATURE
+    # The strict parser itself still rejects the raw footered body.
+    assert parse_signed_human_requirement_body(body + FOOTER) is None
+    assert signed_body_shape_problem(body + FOOTER) is not None
+
+    (twin,) = _load(source, body)
+    (footered,) = _load(source, body + FOOTER)
+
+    assert footered.source_type == source
+    assert footered.body == twin.body == "Use absolute URLs."
+    assert footered.requirement_id == twin.requirement_id
+    assert _shape_warnings(caplog) == []
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "Use absolute URLs." + SIGNATURE + FOOTER + FOOTER,
+        "Use absolute URLs." + SIGNATURE + FOOTER + "\n\nMore text.",
+        "Use absolute URLs." + SIGNATURE + "\n-- OpenAI Codex" + FOOTER,
+        "Use absolute URLs.\n<!-- note -->" + SIGNATURE + FOOTER,
+    ],
+    ids=["doubled-footer", "footer-plus-trailing-text", "agent-signature", "html-comment"],
+)
+@pytest.mark.parametrize("source", ["PR comment", "PR review", "Issue body", "Issue comment"])
+def test_malformed_footered_body_is_still_rejected_and_warned_once(caplog, source, body):
+    """`footered-shape-rejects`: the single strip never relaxes the #2028 rule."""
+    caplog.set_level("WARNING")
+    for _ in range(3):
+        assert _load(source, body) == ()
+    assert len(_shape_warnings(caplog)) == 1
+
+
+def test_footered_pr_comment_passes_author_verification(tmp_path):
+    """`footered-author-verify`: REST and loaded bodies are compared after one strip."""
+    body = "Use absolute URLs." + SIGNATURE
+    runner = RoutedRunner(
+        projection=_pr_projection(comments=[_gql_comment(1, "maintainer", body + FOOTER)]),
+        rest={_comments_path(): [_rest_comment(1, "maintainer", 101, body + FOOTER)]},
+    )
+    twin = get_pr_review_context(
+        RoutedRunner(projection=_pr_projection(comments=[_gql_comment(1, "maintainer", body)])),
+        config=make_config(tmp_path), pr_number=PR,
+    )
+
+    context = get_pr_review_context(runner, config=_config(tmp_path), pr_number=PR)
+
+    (requirement,) = context.human_requirements
+    assert requirement.author_verification == "verified"
+    assert requirement.full_body == body
+    assert requirement.requirement_id == twin.human_requirements[0].requirement_id
+
+
+def test_footered_pr_review_passes_author_verification(tmp_path):
+    body = "Keep the API stable." + SIGNATURE + FOOTER
+    review = {"id": "PRR_1", "author": {"login": "maintainer"}, "body": body,
+              "submittedAt": "2026-09-02T00:00:00Z"}
+    rest_review = {"id": 1, "node_id": "PRR_1", "user": {"login": "maintainer", "id": 101},
+                   "body": body, "html_url": _REVIEW_URL}
+    runner = RoutedRunner(
+        projection=_pr_projection(reviews=[review]),
+        rest={f"repos/{REPO}/pulls/{PR}/reviews": [rest_review]},
+    )
+    context = get_pr_review_context(runner, config=_config(tmp_path), pr_number=PR)
+    (requirement,) = context.human_requirements
+    assert requirement.author_verification == "verified"
+    assert requirement.full_body == "Keep the API stable." + SIGNATURE
+
+
+def test_footered_issue_body_and_comment_pass_author_verification(tmp_path):
+    issue_body = "Do the thing." + SIGNATURE
+    comment_body = "Ship it today." + SIGNATURE
+    runner = RoutedRunner(
+        projection=_issue_projection(
+            body=issue_body + FOOTER,
+            comments=[_gql_comment(5, "maintainer", comment_body + FOOTER, url=_issue_comment_url(5))],
+        ),
+        rest={
+            f"repos/{REPO}/issues/{ISSUE}": _rest_issue(body=issue_body + FOOTER),
+            _comments_path(ISSUE): [
+                _rest_comment(5, "maintainer", 101, comment_body + FOOTER, url=_issue_comment_url(5))
+            ],
+        },
+    )
+    context = get_issue_context(runner, config=_config(tmp_path), issue_number=ISSUE)
+    by_source = {r.source_type: r for r in context.human_requirements}
+    assert set(by_source) == {"Issue body", "Issue comment"}
+    assert all(r.author_verification == "verified" for r in by_source.values())
+    assert by_source["Issue body"].full_body == issue_body
+    assert by_source["Issue comment"].full_body == comment_body
+
+
+def test_rest_body_with_doubled_footer_still_fails_closed(tmp_path):
+    """Only one footer is stripped from the REST record too."""
+    body = "Use absolute URLs." + SIGNATURE
+    runner = RoutedRunner(
+        projection=_pr_projection(comments=[_gql_comment(1, "maintainer", body + FOOTER)]),
+        rest={_comments_path(): [_rest_comment(1, "maintainer", 101, body + FOOTER + FOOTER)]},
+    )
+    with pytest.raises(AgentLoopError, match="changed during author verification"):
+        get_pr_review_context(runner, config=_config(tmp_path), pr_number=PR)

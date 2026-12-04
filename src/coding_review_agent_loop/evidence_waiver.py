@@ -454,12 +454,17 @@ def unadmitted_waiver_outcomes(
 ) -> tuple[WaiverOutcome, ...]:
     """Signed waiver-shaped PR comments that author verification excluded."""
     from .protocol import parse_signed_human_requirement_body
+    from .protocol_markers import strip_known_host_footer
 
     admitted = {str(locator).strip() for locator in admitted_locators if locator}
     outcomes = []
     for comment in comments:
         url = getattr(comment, "url", None)
-        signed = parse_signed_human_requirement_body(getattr(comment, "body", None))
+        raw = getattr(comment, "body", None)
+        # Same single footer strip as the requirement loaders (#2226).
+        signed = parse_signed_human_requirement_body(
+            strip_known_host_footer(raw)[0] if isinstance(raw, str) else raw
+        )
         if signed is None or not has_waiver_block(signed) or (url and url.strip() in admitted):
             continue
         outcomes.append(WaiverOutcome(
