@@ -4140,3 +4140,240 @@ def test_a_coder_reported_waived_row_status_is_rejected_by_the_existing_status_s
         forged = {**payload, "rows": [{**payload["rows"][0], "status": status}]}
         with pytest.raises(AgentLoopError):
             parse_risk_test_matrix_evidence(forged, matrix=matrix)
+
+
+# --- #2229: census-limited receipts and same-head carry-forward ------------------
+
+import census_2229_helpers as c2229  # noqa: E402
+from coding_review_agent_loop.local_test_evidence import (  # noqa: E402
+    ENVIRONMENT_DIFFERS_CAVEAT,
+    RESTORED_ENVIRONMENT_UNKNOWN_CAVEAT,
+    reconcile_test_observations,
+)
+from coding_review_agent_loop.protocol_risk import (  # noqa: E402
+    _authoritative_receipt_passes,
+    substantive_row_diagnostics,
+)
+
+
+def test_census_limited_pass_never_supersedes_a_failure_and_never_verifies_2229() -> None:
+    """Matrix row `census-pass-no-supersede`."""
+    failure = c2229.observation("receiptfail", outcome="failed", fixture=c2229.fixture_record(setup=0),
+                                command="tests/test_admission_redis.py", timestamp="2026-12-08T09:00:00Z")
+    census = c2229.observation("receiptredis", ref="turn-2:observation-7", fixture=c2229.census_limited_record(),
+                               command="tests/test_admission_redis.py")
+    reconciled = reconcile_test_observations([failure, census])
+    by_receipt = {row.receipt_id: row for row in reconciled.observations}
+    assert by_receipt["receiptfail"].superseded_by is None
+    assert "receiptfail" in reconciled.authoritative_failures
+    result = c2229.derive([c2229.claim(c2229.REDIS_ROW, "turn-2:observation-7")], [census],
+                          journal=[census], rows=(c2229.REDIS_ROW,))
+    [row] = result.evidence.rows
+    assert row.status == "stale/unverified" and row.evidence_citations == ()
+    [diagnostic] = result.diagnostics
+    assert diagnostic.code == "census-limited-execution" and diagnostic.receipt_id == "receiptredis"
+    assert not _authoritative_receipt_passes(census, claim="current-result")
+
+
+def test_census_limited_receipt_does_not_flag_every_row_2229() -> None:
+    """Matrix rows `no-journal-failure-spread` and `incident-replay` (round 2)."""
+    catalog = c2229.round_two_catalog()
+    result = c2229.derive(c2229.round_two_claims(), catalog)
+    statuses = c2229.statuses(result)
+    assert all(statuses[row] == "verified" for row in c2229.CLEAN_ROWS)
+    assert statuses[c2229.REDIS_ROW] == "stale/unverified"
+    assert [(d.row_id, d.code) for d in result.diagnostics] == [(c2229.REDIS_ROW, "census-limited-execution")]
+    for row_id, entry in result.row_capture_classifications.items():
+        assert "journal-failure" not in entry["disqualifiers"], row_id
+    assert not any(d.code == "unsuperseded-journal-failure" for d in result.diagnostics)
+
+
+def test_incident_replay_round_three_empty_claims_carries_all_rows_2229() -> None:
+    """Matrix row `incident-replay`: round 3 is derived in a fresh process from the decoded record."""
+    catalog = c2229.round_two_catalog()
+    round_two = c2229.derive(c2229.round_two_claims(), catalog)
+    record = c2229.persisted_coder_record(round_two, catalog)
+    assert record.risk_test_matrix_diagnostics[0]["receipt_id"] == "receiptredis"
+    journal = c2229.restored_journal(record)
+    assert all(item.restored and item.environment_state == "identity-unknown" for item in journal)
+    round_three = c2229.derive([], [], invocation_id="turn-3", **c2229.carry_inputs(record, journal))
+    statuses = c2229.statuses(round_three)
+    assert all(statuses[row] == "verified" for row in c2229.CLEAN_ROWS)
+    assert statuses[c2229.REDIS_ROW] == "stale/unverified"
+    assert not any(d.code in {"missing-claim", "unsuperseded-journal-failure"} for d in round_three.diagnostics)
+    [census] = substantive_row_diagnostics(round_three.diagnostics, c2229.REDIS_ROW)
+    assert census["code"] == "census-limited-execution" and census["receipt_id"] == "receiptredis"
+    rows = {row.row_id: row for row in round_three.evidence.rows}
+    assert rows[c2229.REDIS_ROW].evidence_citations == ()
+    assert any(caveat.startswith("Carried forward from the coder record of round 3") for caveat in rows["row-clean-1"].caveats)
+
+
+@pytest.mark.parametrize("variant", ["live", "restored-no-caveat", "restored-with-caveat"])
+def test_same_head_empty_claims_keep_prior_verified_rows_2229(variant) -> None:
+    """Matrix row `carry-forward-same-head` (live and resumed variants)."""
+    catalog = c2229.round_two_catalog()
+    round_two = c2229.derive(c2229.round_two_claims(), catalog)
+    record = c2229.persisted_coder_record(round_two, catalog)
+    if variant == "live":
+        journal = tuple(catalog)
+    else:
+        journal = c2229.restored_journal(record)
+        if variant == "restored-with-caveat":
+            journal = tuple(dataclasses.replace(item, caveats=(*item.caveats, RESTORED_ENVIRONMENT_UNKNOWN_CAVEAT))
+                            for item in journal)
+    result = c2229.derive([], [], invocation_id="turn-3", **c2229.carry_inputs(record, journal))
+    assert all(c2229.statuses(result)[row] == "verified" for row in c2229.CLEAN_ROWS)
+    assert all(c2229.codes(result, row) == ["carried-forward-claim"] for row in c2229.CLEAN_ROWS)
+    assert response_validation._NON_ACTIONABLE_RISK_DIAGNOSTICS >= {"carried-forward-claim", "census-limited-execution"}
+
+
+def _refusal_journal(variant, catalog, record):
+    restored = list(c2229.restored_journal(record))
+    first = restored[0]
+    if variant == "environment-different":
+        restored[0] = dataclasses.replace(first, environment_state="different")
+    elif variant == "environment-differs-caveat":
+        restored[0] = dataclasses.replace(first, caveats=(ENVIRONMENT_DIFFERS_CAVEAT,))
+    elif variant == "non-restored-identity-unknown":
+        restored[0] = dataclasses.replace(catalog[0], environment_state="identity-unknown")
+    elif variant == "other-caveat":
+        restored[0] = dataclasses.replace(first, caveats=("tracked tree changed during the run",))
+    elif variant == "superseded":
+        restored[0] = dataclasses.replace(first, superseded_by="receipt-later")
+    elif variant == "digest-mismatch":
+        restored[0] = dataclasses.replace(
+            first, attribution=dataclasses.replace(first.attribution, tracked_digest="c" * 64))
+    elif variant == "missing-receipt":
+        restored.pop(0)
+    return restored
+
+
+@pytest.mark.parametrize("variant", [
+    "environment-different", "environment-differs-caveat", "non-restored-identity-unknown",
+    "other-caveat", "superseded", "digest-mismatch", "missing-receipt",
+])
+def test_carry_forward_refuses_a_receipt_that_no_longer_passes_2229(variant) -> None:
+    """Matrix row `carry-forward-same-head` (refusal variants)."""
+    catalog = c2229.round_two_catalog()
+    round_two = c2229.derive(c2229.round_two_claims(), catalog)
+    record = c2229.persisted_coder_record(round_two, catalog)
+    journal = _refusal_journal(variant, catalog, record)
+    result = c2229.derive([], [], invocation_id="turn-3", **c2229.carry_inputs(record, journal))
+    assert c2229.statuses(result)["row-clean-1"] == "missing"
+    assert c2229.codes(result, "row-clean-1") == ["missing-claim"]
+    assert c2229.statuses(result)["row-clean-2"] == "verified"
+
+
+def test_fresh_claims_still_reject_a_restored_identity_unknown_receipt_2229() -> None:
+    catalog = c2229.round_two_catalog()
+    record = c2229.persisted_coder_record(c2229.derive(c2229.round_two_claims(), catalog), catalog)
+    restored = c2229.restored_journal(record)[0]
+    assert restored.restored and restored.environment_state == "identity-unknown"
+    assert not _authoritative_receipt_passes(restored, claim="current-result")
+    selectable = dataclasses.replace(restored, execution_ref="turn-3:observation-1", turn_id="turn-3")
+    result = c2229.derive([c2229.claim("row-clean-1", "turn-3:observation-1")], [selectable],
+                          invocation_id="turn-3", rows=("row-clean-1",))
+    assert c2229.statuses(result)["row-clean-1"] == "stale/unverified"
+    assert c2229.codes(result, "row-clean-1") == ["inadmissible-execution"]
+
+
+@pytest.mark.parametrize("variant", [
+    "head-differs", "tree-differs", "identity-differs", "digest-absent", "unauthenticated-head", "dirty-tree",
+])
+def test_carry_forward_refused_when_identity_moved_or_unauthenticated_2229(variant) -> None:
+    """Matrix row `carry-forward-refused`."""
+    catalog = c2229.round_two_catalog()
+    record = c2229.persisted_coder_record(c2229.derive(c2229.round_two_claims(), catalog), catalog)
+    carry = c2229.carry_inputs(record, catalog)
+    kwargs: dict[str, object] = {}
+    if variant == "head-differs":
+        carry["prior_head"] = "f" * 40
+    elif variant == "tree-differs":
+        kwargs["tree"] = "d" * 64
+    elif variant == "identity-differs":
+        carry["prior_risk_evidence"] = {**carry["prior_risk_evidence"], "matrix_identity": "e" * 64}
+    elif variant == "digest-absent":
+        kwargs["tree"] = None
+    elif variant == "unauthenticated-head":
+        kwargs["checkout_head"] = "f" * 40
+    elif variant == "dirty-tree":
+        kwargs["clean"] = False
+    result = c2229.derive([], [], invocation_id="turn-3", **kwargs, **carry)
+    assert set(c2229.statuses(result).values()) == {"missing"}
+    assert not any(d.code == "carried-forward-claim" for d in result.diagnostics)
+
+
+def _census_record(*, extra_diagnostics=(), drop_receipt=False, prior_informational=False):
+    catalog = c2229.round_two_catalog()
+    round_two = c2229.derive(c2229.round_two_claims(), catalog)
+    diagnostics = list(round_two.diagnostics)
+    if drop_receipt:
+        diagnostics = [dataclasses.replace(item, receipt_id=None) for item in diagnostics]
+    if prior_informational:
+        diagnostics.insert(0, type(diagnostics[0])(c2229.REDIS_ROW, "carried-forward-claim", "carried"))
+    diagnostics.extend(extra_diagnostics)
+    return catalog, c2229.persisted_coder_record(dataclasses.replace(round_two, diagnostics=tuple(diagnostics)), catalog)
+
+
+@pytest.mark.parametrize("prior_informational", [False, True])
+def test_prior_census_only_row_carries_non_verified_2229(prior_informational) -> None:
+    """Matrix row `carry-forward-census-row` (base case, with or without the informational code)."""
+    _catalog, record = _census_record(prior_informational=prior_informational)
+    result = c2229.derive([], [], invocation_id="turn-3", **c2229.carry_inputs(record, c2229.restored_journal(record)))
+    rows = {row.row_id: row for row in result.evidence.rows}
+    redis = rows[c2229.REDIS_ROW]
+    assert redis.status == "stale/unverified" and redis.evidence_citations == ()
+    assert any(caveat.startswith("Carried forward") for caveat in redis.caveats)
+    assert c2229.codes(result, c2229.REDIS_ROW) == ["carried-forward-claim", "census-limited-execution"]
+    [census] = substantive_row_diagnostics(result.diagnostics, c2229.REDIS_ROW)
+    assert census["receipt_id"] == "receiptredis"
+
+
+@pytest.mark.parametrize("variant", ["no-receipt-id", "second-substantive", "receipt-missing", "receipt-superseded",
+                                     "digest-differs"])
+def test_prior_census_row_variants_carry_nothing_2229(variant) -> None:
+    """Matrix row `carry-forward-census-row` (variants)."""
+    from coding_review_agent_loop.protocol_risk import PostAuthClaimDiagnostic
+
+    extra = (PostAuthClaimDiagnostic(c2229.REDIS_ROW, "semantic-correction-exhausted", "exhausted"),) \
+        if variant == "second-substantive" else ()
+    _catalog, record = _census_record(extra_diagnostics=extra, drop_receipt=variant == "no-receipt-id")
+    journal = list(c2229.restored_journal(record))
+    index = next(i for i, item in enumerate(journal) if item.receipt_id == "receiptredis")
+    if variant == "receipt-missing":
+        journal.pop(index)
+    elif variant == "receipt-superseded":
+        journal[index] = dataclasses.replace(journal[index], superseded_by="receipt-later")
+    elif variant == "digest-differs":
+        journal[index] = dataclasses.replace(
+            journal[index], attribution=dataclasses.replace(journal[index].attribution, tracked_digest="c" * 64))
+    result = c2229.derive([], [], invocation_id="turn-3", **c2229.carry_inputs(record, journal))
+    assert c2229.statuses(result)[c2229.REDIS_ROW] == "missing"
+    assert c2229.codes(result, c2229.REDIS_ROW) == ["missing-claim"]
+
+
+def test_a_current_claim_wins_over_a_carried_row_2229() -> None:
+    """Matrix row `reclaim-overrides-prior`."""
+    catalog = c2229.round_two_catalog()
+    record = c2229.persisted_coder_record(c2229.derive(c2229.round_two_claims(), catalog), catalog)
+    bad = c2229.observation("receiptbad", ref="turn-3:observation-1", turn="turn-3", environment="different",
+                            command="tests/test_clean_1.py")
+    result = c2229.derive([c2229.claim("row-clean-1", "turn-3:observation-1")], [bad], invocation_id="turn-3",
+                          **c2229.carry_inputs(record, (*catalog, bad)))
+    rows = {row.row_id: row for row in result.evidence.rows}
+    assert rows["row-clean-1"].status == "stale/unverified"
+    assert rows["row-clean-1"].evidence_citations == ()
+    assert "carried-forward-claim" not in c2229.codes(result, "row-clean-1")
+    assert rows["row-clean-2"].status == "verified"
+
+
+def test_unsuperseded_failure_in_either_journal_blocks_carry_forward_2229() -> None:
+    """Matrix row `carry-forward-later-failure` (derivation level)."""
+    catalog = c2229.round_two_catalog()
+    record = c2229.persisted_coder_record(c2229.derive(c2229.round_two_claims(), catalog), catalog)
+    failure = c2229.observation("receiptfailed", outcome="failed", turn="turn-1", command="tests/test_other.py")
+    blocked = c2229.derive([], [], invocation_id="turn-3", **c2229.carry_inputs(record, (*catalog, failure)))
+    assert set(c2229.statuses(blocked).values()) == {"missing"}
+    current = c2229.observation("receiptnow", outcome="timed_out", turn="turn-3", command="tests/test_other.py")
+    blocked_now = c2229.derive([], [], journal=[current], invocation_id="turn-3", **c2229.carry_inputs(record, catalog))
+    assert set(c2229.statuses(blocked_now).values()) == {"missing"}

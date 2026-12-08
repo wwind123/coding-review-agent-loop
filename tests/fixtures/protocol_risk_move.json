@@ -2094,7 +2094,7 @@
         "retained_driver_lookup_sites": []
       },
       "PostAuthClaimDiagnostic": {
-        "sha256": "d595b1eaddafb3b7b745f3f034bf5f1e11785198dbe0b55b42e0579c128f4d96",
+        "sha256": "4c964686fa9f7c7fa2246df0d2af468c9b46b16710e39563d04761f7936353bc",
         "original_lines": [
           2441,
           2454
@@ -2698,7 +2698,7 @@
         "retained_driver_lookup_sites": []
       },
       "derive_risk_test_matrix_evidence": {
-        "sha256": "efa8e355a39a1a8304fc52aa07f431b8ac1fba25eb5487a9692f098993f2da84",
+        "sha256": "aa2683a9a94b7135d23499cee09b0d7ea381a62202b2418c90e496f650516d17",
         "original_lines": [
           2752,
           3120
@@ -2981,7 +2981,7 @@
         "retained_driver_lookup_sites": []
       },
       "_observation_semantics": {
-        "sha256": "34679c52479cd1bed25aeedc18b2a7ecd50ee5e2ac4d83b5bade5ea5ad5eb259",
+        "sha256": "3306abe9d6d20b44d2b0b83cdc896ef315dd30f4170db24aee762f5f5f377347",
         "original_lines": [
           3461,
           3534
@@ -3005,7 +3005,7 @@
         "retained_driver_lookup_sites": []
       },
       "_authoritative_receipt_passes": {
-        "sha256": "c61beda416ce49369881c5e57590582f131995bbaa2d2b58dc2b4bf543d1bfeb",
+        "sha256": "c111363efa7893f2e8c02d574ad19b7be843428c5eec7a215b581655c0c07f57",
         "original_lines": [
           3552,
           3589

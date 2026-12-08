@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from .errors import render_human_decision
+from .protocol_risk import INFORMATIONAL_RISK_DIAGNOSTICS
 from .review_scope import is_complete_code_review
 from .round_closure import (
     closed_round_reviewer_indexes,
@@ -455,7 +456,8 @@ def render_evidence_only_section(
         if not isinstance(diagnostic, Mapping):
             continue
         row_id, code = diagnostic.get("row_id"), diagnostic.get("code")
-        if isinstance(row_id, str) and isinstance(code, str) and code.strip():
+        # Informational codes (#2229) never stand in for a substantive diagnostic.
+        if isinstance(row_id, str) and isinstance(code, str) and code.strip() and code.strip() not in INFORMATIONAL_RISK_DIAGNOSTICS:
             latest[row_id] = (code.strip(), str(diagnostic.get("message") or ""))
     ordered = sorted(rows)
     lines = [

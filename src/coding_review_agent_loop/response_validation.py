@@ -427,8 +427,47 @@ def _parse_fresh_correction_claims(
 _NON_ACTIONABLE_RISK_DIAGNOSTICS = frozenset({
     "missing-claim",
     "unsuperseded-journal-failure",
+    # Issue #2229: re-selecting a census-limited receipt cannot make it
+    # admissible, and a carried row needs no new claim.
+    "census-limited-execution",
+    "carried-forward-claim",
     UNAPPROVED_ROW_CLAIM_DIAGNOSTIC,
     DEGRADED_ROW_CLAIM_DIAGNOSTIC,
+})
+
+
+def coder_carry_forward_inputs(
+    runner: Runner, metadata: object, *, head_sha: str | None, cwd: Path,
+) -> dict[str, object] | None:
+    """Carry-forward inputs from the previous coder record bound to ``head_sha`` (#2229).
+
+    ``None`` (carry nothing) when the record is absent, bound to another head,
+    has no derived evidence, or the cumulative journal cannot be built.
+    """
+    try:
+        if (
+            metadata is None or not head_sha or getattr(metadata, "role", None) != "coder"
+            or getattr(metadata, "subject", None) != head_sha
+            or not isinstance(getattr(metadata, "risk_test_matrix_evidence", None), Mapping)
+        ):
+            return None
+        journal = runner.cumulative_reconciled_observations(
+            current_head=head_sha, cwd=cwd,
+            prior_local_test_evidence=getattr(metadata, "local_test_evidence", None),
+        )
+    except Exception:  # noqa: BLE001 - carry-forward fails closed
+        return None
+    return {
+        "prior_risk_evidence": metadata.risk_test_matrix_evidence,  # type: ignore[attr-defined]
+        "prior_risk_diagnostics": tuple(getattr(metadata, "risk_test_matrix_diagnostics", ()) or ()),
+        "prior_head": head_sha,
+        "prior_round": getattr(metadata, "round_number", None),
+        "carry_forward_journal": journal,
+    }
+
+
+_CARRY_FORWARD_KEYS = frozenset({
+    "prior_risk_evidence", "prior_risk_diagnostics", "prior_head", "prior_round", "carry_forward_journal",
 })
 
 
@@ -502,6 +541,7 @@ def _derive_authenticated_risk_evidence_for_coder(
     _closed_execution_catalog: Sequence[object] | None = None,
     _journal_observations: Sequence[object] | None = None,
     _correction_attempted: bool = False,
+    carry_forward: Mapping[str, object] | None = None,
 ) -> tuple[StructuredIssueImplementation | StructuredCoderFollowup, DerivedRiskEvidenceResult | None]:
     """Attach canonical evidence only after the PR head is authenticated.
 
@@ -512,6 +552,11 @@ def _derive_authenticated_risk_evidence_for_coder(
     that boundary stable across the one permitted post-authentication repair
     continuation, whose own broker observations must not silently become
     selectors for the original response.
+
+    ``carry_forward`` (issue #2229) holds the previous same-head coder
+    record's ``prior_risk_evidence``, ``prior_risk_diagnostics``,
+    ``prior_head`` and ``prior_round`` plus the cumulative reconciled
+    ``carry_forward_journal``; it is forwarded unchanged through correction.
     """
     if approved_plan_context is None or not approved_plan_context.matrix_available:
         return parsed, None
@@ -589,6 +634,7 @@ def _derive_authenticated_risk_evidence_for_coder(
         authenticated_tree_clean=authenticated_tree_clean,
         expected_identity=identity,
         execution_owner=approved_plan_context.risk_test_matrix_execution_owner,
+        **{key: value for key, value in (carry_forward or {}).items() if key in _CARRY_FORWARD_KEYS},
     )
     # A dropped unapproved-row claim (#920) is an audit record, not something
     # a correction may relabel onto another row, so it never triggers or
@@ -656,6 +702,7 @@ def _derive_authenticated_risk_evidence_for_coder(
                     _closed_execution_catalog=closed_catalog,
                     _journal_observations=journal_observations,
                     _correction_attempted=True,
+                    carry_forward=carry_forward,
                 )
                 if corrected_result is not None and any(
                     diagnostic.code not in _NON_ACTIONABLE_RISK_DIAGNOSTICS
@@ -689,6 +736,7 @@ def _derive_authenticated_risk_evidence_for_coder(
                     _closed_execution_catalog=closed_catalog,
                     _journal_observations=journal_observations,
                     _correction_attempted=True,
+                    carry_forward=carry_forward,
                 )
                 if raced_result is not None:
                     # A remote-head race terminates correction.  Even if the

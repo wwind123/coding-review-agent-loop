@@ -2955,6 +2955,31 @@ still `escaped` as `run`. Declaring a scope asserts that nothing the run asks
 for executes in it: do not declare a tmux scope when the fixture itself uses
 tmux, or a service scope the fixture delegates to.
 
+**Census-limited passes.** When the only problem with a fixture run is
+escaped processes the census cannot attribute, and each sits in a cgroup
+outside the run with no structural tie to it (`external-unscoped`), the
+receipt keeps outcome `passed` but is marked census-limited. This applies only
+when the inner command, setup and teardown all exited 0, the run cgroup was
+readable and the escaped list is complete. A census-limited receipt is still
+not citable and never supersedes a failure. Its risk-matrix row is reported as
+`census-limited-execution` with the receipt id, and the PR loop stops for a
+human decision at the first review where such rows are the only remaining
+blockers, instead of waiting for `--no-progress-rounds`. The stop names each
+escaped process (`comm`, `pid`, `ppid`, cgroup) and a suggested
+`--fixture-foreign-scope`. When a generalized `<prefix>-*.scope` pattern would
+survive the start-up scope checks it is suggested; otherwise the exact cgroup
+is. Either way it is checked by dry run against the escape's own cgroup.
+Declare the scope, waive the rows, or stop the other processes, then rerun the
+same command. A process whose ownership cannot be proved structurally (an
+unreadable cgroup, an incomplete ancestry, or a tie to the run) stays a plain
+`escaped` failure.
+
+While the head and tracked tree are unchanged, a coder follow-up that cites no
+new receipts keeps the prior turn's verified and census-limited rows (shown
+with the informational `carried-forward-claim` diagnostic) instead of
+reporting them missing. Any unsuperseded failed or timed-out receipt in the
+journal blocks the carry.
+
 The cleanup authority covers the local host's process table. Work requested
 from a daemon on another machine over the network is outside it.
 
@@ -6456,7 +6481,8 @@ ignored and only counted in `ignored_foreign_records`. Each row reports:
   plan no-progress (`plan-no-progress`) text or the legacy step-back or
   primary-stall human-decision text, and the PR scheduling
   diagnostics that carry the PR no-progress (`pr-no-progress`), evidence-stall
-  (`pr-evidence-stall`) or evidence-freeze (`pr-evidence-freeze`) text, plus the
+  (`pr-evidence-stall`), evidence-freeze (`pr-evidence-freeze`) or census-only
+  (`pr-census-only`) text, plus the
   retired PR step-back sibling (`pr-step-back-sibling`), non-convergence
   (`pr-non-convergence`) and approach-alternative
   (`pr-step-back-approach-alternative`) text that older comments carry; step-back

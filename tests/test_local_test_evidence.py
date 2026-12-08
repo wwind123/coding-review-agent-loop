@@ -8274,3 +8274,135 @@ def test_cli_prints_the_replaced_link_refusal_and_never_runs_locally_2036(tmp_pa
     assert code != 0
     assert "agent-loop: no test ran (cancelled): agent-loop: worktree link `node_modules` was replaced" in err
     assert local == [] and server.journal == ()
+
+
+# --- #2229: census facts on the fixture record -------------------------------------
+
+import dataclasses as _dataclasses_2229  # noqa: E402
+
+import census_2229_helpers as c2229  # noqa: E402
+from coding_review_agent_loop import fixture_census as census_2229  # noqa: E402
+from coding_review_agent_loop.local_test_evidence import (  # noqa: E402
+    FixtureRecord as _FixtureRecord2229,
+    LocalTestEvidence as _Evidence2229,
+    _can_supersede,
+    _reference_eligible,
+    bounded_evidence_for_round as _bounded2229,
+    decode_bounded_evidence as _decode2229,
+    decode_fixture_record as _decode_fixture2229,
+)
+
+_LONG_USER_SCOPE_2229 = (
+    "/user.slice/user-1001.slice/user@1001.service/app.slice/"
+    "tmux-spawn-6c3e1f7a-91b2-4c55-8f2e-9b0d3c7e5a14.scope"
+)
+
+
+def test_census_fact_round_trips_through_bounded_round_evidence_2229():
+    """Matrix rows `census-facts-roundtrip` and `census-only-pass` (persisted fact)."""
+    glob = _LONG_USER_SCOPE_2229.rsplit("-", 5)[0] + "-*.scope"
+    event = c2229.cleanup_event(
+        c2229.escape_item(cgroup=_LONG_USER_SCOPE_2229, suggested=glob), declared=True,
+    )
+    record = c2229.census_limited_record(event)
+    observation = c2229.observation("receiptredis", fixture=record)
+    encoded = _bounded2229(_Evidence2229(observations=(observation,)))
+    decoded = _decode2229(encoded)
+    [restored] = decoded.observations
+    assert restored.fixture.census == record.census
+    assert restored.fixture.census.foreign_scopes_declared is True
+    assert len(json.dumps(record.census.to_dict())) < 2560
+    assert census_2229.observation_is_census_limited(restored)
+    lines = census_2229.census_limitation_lines(encoded)
+    assert any(f"--fixture-foreign-scope '{glob}'" in line for line in lines)
+    assert any("declared foreign scopes did not cover" in line for line in lines)
+
+
+def test_truncated_cgroup_or_missing_census_renders_incomplete_guidance_2229():
+    """Matrix row `census-facts-roundtrip` (truncated and historical records)."""
+    huge = "/user.slice/" + "x" * 700 + ".scope"
+    record = c2229.census_limited_record(c2229.cleanup_event(c2229.escape_item(cgroup=huge, suggested=None)))
+    [entry] = record.census.entries
+    assert entry.cgroup_truncated and len(entry.unified_cgroup.encode()) <= census_2229.MAX_CENSUS_CGROUP_BYTES
+    lines = census_2229.census_receipt_lines(c2229.observation("receipt-t", fixture=record))
+    assert census_2229.INCOMPLETE_REMEDY in "\n".join(lines)
+    assert "--fixture-foreign-scope '" not in "\n".join(lines)
+    legacy = c2229.fixture_record(census=None)
+    payload = legacy.to_dict()
+    assert "census" not in payload
+    decoded, problems = _decode_fixture2229(payload)
+    assert problems == () and decoded == legacy
+    assert census_2229.INCOMPLETE_REMEDY in census_2229.census_receipt_lines(
+        c2229.observation("receipt-l", fixture=legacy))[0]
+
+
+def test_census_fact_decoding_is_strict_2229():
+    record = c2229.census_limited_record()
+    payload = record.to_dict()
+    for broken in (
+        {**payload, "census": {**payload["census"], "extra": 1}},
+        {**payload, "census": {**payload["census"], "census_limited": "yes"}},
+        {**payload, "census": {**payload["census"], "entries": [{**payload["census"]["entries"][0], "ownership": "x"}]}},
+        {**payload, "census": {**payload["census"], "entries": [
+            {**payload["census"]["entries"][0], "suggested_scope": "relative/glob"}]}},
+        {**payload, "unknown": 1},
+    ):
+        with pytest.raises(ValueError):
+            _FixtureRecord2229.from_mapping(broken)
+        decoded, problems = _decode_fixture2229(broken)
+        assert problems and decoded.digest == "unreadable"
+
+
+def test_historical_failed_census_receipt_is_not_reclassified_on_resume_2229():
+    """Matrix row `historical-failed-preserved`."""
+    historical = c2229.observation(
+        "receipt-old", outcome="failed",
+        fixture=c2229.fixture_record(census=None),
+        caveats=("fixture cleanup escaped",),
+    )
+    decoded = _decode2229(_bounded2229(_Evidence2229(observations=(historical,))))
+    [restored] = decoded.observations
+    assert restored.outcome == "failed"
+    assert restored.fixture.census is None
+    assert not census_2229.observation_is_census_limited(restored)
+    assert census_2229.census_limited_observations(decoded) == []
+    lines = census_2229.census_receipt_lines(restored)
+    assert census_2229.INCOMPLETE_REMEDY in lines[0]
+    entry = census_2229.CensusEntry(
+        comm="sleep", pid=7, ppid=None, unified_cgroup="/user.slice/a.scope", cgroup_truncated=False,
+        ownership="external-unscoped", glob_clearable=False, proof_failure=None, suggested_scope=None,
+    )
+    fact = census_2229.CensusFact(census_limited=True, entries_total=1, entries=(entry,))
+    unknown_ppid = c2229.observation("receipt-u", fixture=c2229.fixture_record(census=fact))
+    assert any("parent pid unknown" in line for line in census_2229.census_receipt_lines(unknown_ppid))
+
+
+def test_census_limited_pass_cannot_supersede_or_become_a_reference_2229():
+    """Matrix row `census-pass-no-supersede` (supersession and reference guards)."""
+    failure = c2229.observation("receipt-f", outcome="failed", fixture=c2229.fixture_record(cleanup="confirmed"),
+                                timestamp="2026-12-08T09:00:00Z")
+    census = c2229.observation("receipt-c", fixture=c2229.census_limited_record())
+    clean = c2229.observation("receipt-ok", fixture=c2229.fixture_record(cleanup="confirmed"))
+    from coding_review_agent_loop.local_test_evidence import REASON_NOT_A_FAILURE_PASS_PAIR
+
+    # The census guard rejects before any identity comparison, live and restored.
+    assert _can_supersede(failure, census, registry=None) == (False, REASON_NOT_A_FAILURE_PASS_PAIR)
+    restored_failure = _dataclasses_2229.replace(failure, restored=True)
+    assert _can_supersede(restored_failure, census, registry=None) == (False, REASON_NOT_A_FAILURE_PASS_PAIR)
+    # A clean fixture pass gets past the guard to the ordinary checks.
+    assert _can_supersede(failure, clean, registry=None)[1] != REASON_NOT_A_FAILURE_PASS_PAIR
+    projection = census.public_projection()
+    assert projection["outcome"] == "passed"
+    assert _reference_eligible(projection) is False
+    assert _reference_eligible(clean.public_projection()) is True
+
+
+def test_fold_keeps_census_limited_only_for_a_fully_zero_lifecycle_2229():
+    fact = census_2229.census_fact_from_event(c2229.cleanup_event())
+    record = c2229.fixture_record(census=fact)
+    assert census_2229.fold_fixture_outcome("passed", record, inner_rc=0)[0] == "passed"
+    assert census_2229.fold_fixture_outcome("passed", record, inner_rc=2)[0] == "failed"
+    assert census_2229.fold_fixture_outcome("passed", c2229.fixture_record(census=fact, setup=1))[0] == "failed"
+    assert census_2229.fold_fixture_outcome("passed", c2229.fixture_record(census=None))[0] == "failed"
+    clean = c2229.fixture_record(cleanup="confirmed")
+    assert census_2229.fold_fixture_outcome("passed", clean) == ("passed", clean, ())

@@ -32,6 +32,7 @@ from dataclasses import (
 from pathlib import Path
 from typing import Literal, NoReturn
 from .local_test_evidence import tool_identity_clause, unsuperseded_receipts_sentence
+from .fixture_census import census_cause_clause, census_stall_text
 from .agents.base import AgentName
 from .agents.registry import agent_display_name
 from .review_scope import is_complete_code_review, is_visual_item, is_visual_review, visual_candidate, authority_records
@@ -4256,7 +4257,7 @@ def _pr_evidence_only_section(
         bound = _head_bound_coder_record(records, head_sha)
         assert bound is not None
         local = bound.metadata.local_test_evidence
-        cause = (unsuperseded_receipts_sentence(local) + tool_identity_clause(local)) if local else ""
+        cause = (census_cause_clause(local) or (unsuperseded_receipts_sentence(local) + tool_identity_clause(local))) if local else ""
         if cause and cause == base_evidence:
             cause = "the failed or flagged receipts listed under 'Latest coder turn evidence' below."
         return render_evidence_only_section(
@@ -4691,7 +4692,7 @@ def _tool_identity_line(evidence: object) -> str:
     from .local_test_evidence import tool_identity_clause
 
     clause = tool_identity_clause(evidence).strip() if evidence else ""
-    return f"{clause}\n" if clause else ""
+    return (f"{clause}\n" if clause else "") + census_stall_text(evidence)
 
 
 def _head_bound_coder_record(

@@ -2229,12 +2229,7 @@ class Runner:
         acquisition_test_observations: Sequence[object] = (),
         accepted_test_citations: Sequence[object] = (),
     ) -> str | None:
-        from .local_test_evidence import (
-            bounded_evidence_for_round,
-            decode_bounded_evidence,
-            mark_out_of_checkout_context,
-            stable_tracked_tree_snapshot,
-        )
+        from .local_test_evidence import bounded_evidence_for_round
 
         self.last_reconciled_local_test_evidence = None
         observations = list(self.local_test_observations())
@@ -2251,30 +2246,10 @@ class Runner:
         # repair turns. Live rows still win so genuine conflicts are rejected.
         live_ids = {item.receipt_id for item in observations}
         observations.extend(item for item in frozen if item.receipt_id not in live_ids)
-        if cwd is not None:
-            observations = list(
-                mark_out_of_checkout_context(observations, assigned_workdir=cwd)
-            )
-        prior = decode_bounded_evidence(prior_local_test_evidence)
-        if prior is not None:
-            live_receipts = {
-                item.receipt_id for item in observations if item.receipt_id is not None
-            }
-            observations = [
-                *(item for item in prior.observations if item.receipt_id not in live_receipts),
-                *observations,
-            ]
+        observations = self._merge_prior_observations(observations, cwd, prior_local_test_evidence)
         if not observations and not legacy_tests_run:
             return None
-        current_snapshot = stable_tracked_tree_snapshot(cwd) if cwd is not None else None
-        evidence = reconcile_test_observations(
-            observations,
-            current_head=current_head,
-            current_snapshot=current_snapshot,
-            registry=self._environment_registry,
-            legacy_tests_run=legacy_tests_run,
-            cwd=cwd,
-        )
+        evidence = self._reconcile_cumulative(observations, current_head, cwd, legacy_tests_run)
         self.last_reconciled_local_test_evidence = evidence
         protected = {
             item.receipt_id for item in frozen
@@ -2283,6 +2258,53 @@ class Runner:
                    and row.provenance == "parent-observed" for row in evidence.observations)
         }
         return bounded_evidence_for_round(evidence, protected_receipt_ids=protected)
+
+    @staticmethod
+    def _merge_prior_observations(
+        observations: Sequence[object], cwd: Path | None, prior_local_test_evidence: str | None,
+    ) -> list:
+        """Live observations (confined to ``cwd``) after the restored prior rows they do not repeat."""
+        from .local_test_evidence import decode_bounded_evidence, mark_out_of_checkout_context
+
+        merged = list(observations)
+        if cwd is not None:
+            merged = list(mark_out_of_checkout_context(merged, assigned_workdir=cwd))
+        prior = decode_bounded_evidence(prior_local_test_evidence)
+        if prior is not None:
+            live_receipts = {item.receipt_id for item in merged if item.receipt_id is not None}
+            merged = [
+                *(item for item in prior.observations if item.receipt_id not in live_receipts),
+                *merged,
+            ]
+        return merged
+
+    def _reconcile_cumulative(
+        self, observations: Sequence[object], current_head: str | None, cwd: Path | None,
+        legacy_tests_run: Sequence[str] | None = None,
+    ) -> LocalTestEvidence:
+        from .local_test_evidence import stable_tracked_tree_snapshot
+
+        return reconcile_test_observations(
+            observations,
+            current_head=current_head,
+            current_snapshot=stable_tracked_tree_snapshot(cwd) if cwd is not None else None,
+            registry=self._environment_registry,
+            legacy_tests_run=legacy_tests_run,
+            cwd=cwd,
+        )
+
+    def cumulative_reconciled_observations(
+        self, *, current_head: str | None, cwd: Path | None, prior_local_test_evidence: str | None,
+    ) -> tuple[LocalTestObservation, ...]:
+        """The cumulative reconciled journal used for same-head carry-forward (issue #2229).
+
+        The same merge and reconcile as :meth:`render_local_test_evidence`: every
+        live observation of this process plus the prior record's restored rows.
+        """
+        merged = self._merge_prior_observations(
+            self.local_test_observations(), cwd, prior_local_test_evidence,
+        )
+        return self._reconcile_cumulative(merged, current_head, cwd).observations
 
     def remember_agent_command(
         self,

@@ -7,7 +7,7 @@ import json
 import hashlib
 import re
 import shlex
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 import dataclasses
 from dataclasses import dataclass, field
 from .errors import (
@@ -1164,13 +1164,62 @@ class PostAuthClaimDiagnostic:
     row_id: str
     code: str
     message: str
+    # Issue #2229: tool-set, only for ``census-limited-execution``; kept apart
+    # from ``evidence_citations``, which stay admissible-only.
+    receipt_id: str | None = None
 
     def to_payload(self) -> dict[str, str]:
-        return {
+        payload = {
             "row_id": sanitize_historical_text(self.row_id),
             "code": sanitize_historical_text(self.code),
             "message": sanitize_historical_text(self.message),
         }
+        if self.receipt_id is not None:
+            payload["receipt_id"] = sanitize_historical_text(self.receipt_id)
+        return payload
+
+
+# Issue #2229: diagnostics that never drive a decision; every sole-cause and
+# carry decision reads :func:`substantive_row_diagnostics` instead.
+CARRIED_FORWARD_DIAGNOSTIC = "carried-forward-claim"
+CENSUS_LIMITED_DIAGNOSTIC = "census-limited-execution"
+INFORMATIONAL_RISK_DIAGNOSTICS = frozenset({CARRIED_FORWARD_DIAGNOSTIC})
+CARRIED_FORWARD_CAVEAT_PREFIX = "Carried forward from the coder record of round"
+_RECEIPT_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+
+
+def _diagnostic_field(diagnostic: object, name: str) -> object:
+    if isinstance(diagnostic, Mapping):
+        return diagnostic.get(name)
+    return getattr(diagnostic, name, None)
+
+
+def substantive_row_diagnostics(
+    diagnostics: Iterable[object] | None, row_id: str,
+) -> tuple[Mapping[str, object], ...]:
+    """One row's diagnostics without informational codes, as plain mappings."""
+    found: list[Mapping[str, object]] = []
+    for diagnostic in diagnostics or ():
+        code = _diagnostic_field(diagnostic, "code")
+        if _diagnostic_field(diagnostic, "row_id") != row_id or not isinstance(code, str):
+            continue
+        if code in INFORMATIONAL_RISK_DIAGNOSTICS:
+            continue
+        found.append({
+            "row_id": row_id, "code": code,
+            "message": str(_diagnostic_field(diagnostic, "message") or ""),
+            "receipt_id": _diagnostic_field(diagnostic, "receipt_id"),
+        })
+    return tuple(found)
+
+
+def sole_census_receipt(diagnostics: Iterable[object] | None, row_id: str) -> str | None:
+    """The receipt of a row whose only substantive diagnostic is census-limited."""
+    substantive = substantive_row_diagnostics(diagnostics, row_id)
+    if len(substantive) != 1 or substantive[0]["code"] != CENSUS_LIMITED_DIAGNOSTIC:
+        return None
+    receipt = substantive[0]["receipt_id"]
+    return receipt if isinstance(receipt, str) and _RECEIPT_ID_RE.match(receipt) else None
 
 
 @dataclass(frozen=True)
@@ -1481,8 +1530,20 @@ def derive_risk_test_matrix_evidence(
     authenticated_tree_clean: bool | None = None,
     expected_identity: str | None = None,
     execution_owner: str | None = None,
+    prior_risk_evidence: RiskTestMatrixEvidence | Mapping[str, object] | None = None,
+    prior_risk_diagnostics: Sequence[object] = (),
+    prior_head: str | None = None,
+    prior_round: int | None = None,
+    carry_forward_journal: Sequence[object] | None = None,
 ) -> DerivedRiskEvidenceResult:
     """Derive canonical evidence from trusted matrix/journal/head inputs.
+
+    Issue #2229: ``prior_*`` and ``carry_forward_journal`` describe the
+    previous coder record bound to the same PR head.  A row the coder does not
+    re-claim inherits that record's derived row only at an authenticated,
+    unchanged head and tree with no unsuperseded authoritative failure in
+    either journal; see :func:`_carried_rows`.  Fresh selectors still resolve
+    only through ``execution_catalog``.
 
     Model claims can select only live execution handles.  Receipt IDs,
     canonical rows, statuses, ordering, and mappings are all produced here.
@@ -1637,10 +1698,29 @@ def derive_risk_test_matrix_evidence(
     result_rows: list[RiskTestMatrixEvidenceRow] = []
     capture_classifications: dict[str, dict[str, object]] = {}
     journal_disqualifies = _journal_disqualifies(observations)
+    carried = _carried_rows(
+        identity=identity,
+        prior_risk_evidence=prior_risk_evidence,
+        prior_risk_diagnostics=prior_risk_diagnostics,
+        prior_head=prior_head,
+        prior_round=prior_round,
+        carry_forward_journal=carry_forward_journal,
+        unclaimed_row_ids=enforceable_row_ids - set(claim_by_row),
+        current_head=current_head,
+        current_tree_digest=current_tree_digest,
+        checkout_authenticated=not (checkout_head_mismatch or checkout_tree_unavailable),
+        journal_disqualifies=journal_disqualifies,
+    )
     for row in parsed_matrix.rows:
         if row.applicability not in {"applicable", "required"}:
             continue
         claim = claim_by_row.get(row.row_id)
+        if claim is None and row.row_id in carried:
+            carried_row, carried_diagnostics, carried_class = carried[row.row_id]
+            result_rows.append(carried_row)
+            diagnostics.extend(carried_diagnostics)
+            capture_classifications[row.row_id] = carried_class
+            continue
         caveats: list[str] = list(claim.caveats if claim is not None else ())
         citations: list[TestObservationCitation] = []
         valid_selected = True
@@ -1776,7 +1856,25 @@ def derive_risk_test_matrix_evidence(
                         row.row_id, "tree-mismatch",
                         f"Execution selector `{execution_ref}` was attributed to a different tracked tree.",
                     ))
-                if not _authoritative_receipt_passes(observation, claim="current-result"):
+                census_receipt = _observation_value(observation, "receipt_id")
+                if (
+                    selected_observation_valid
+                    and isinstance(census_receipt, str) and _RECEIPT_ID_RE.match(census_receipt)
+                    and _observation_is_census_limited(observation)
+                    and _receipt_passes_core(observation, claim="current-result", allow_census_fixture=True)
+                ):
+                    # Issue #2229: a census-limited pass is not citable, and
+                    # re-selecting it cannot make it admissible.
+                    valid_selected = False
+                    diagnostics.append(PostAuthClaimDiagnostic(
+                        row.row_id, CENSUS_LIMITED_DIAGNOSTIC,
+                        f"Execution selector `{execution_ref}` passed, but its fixture census found "
+                        "escaped processes it could not prove foreign (census-limited), so it cannot "
+                        "be cited. Rerunning does not change this; only the operator can clear it "
+                        "with --fixture-foreign-scope, a waiver or human evidence.",
+                        receipt_id=census_receipt,
+                    ))
+                elif not _authoritative_receipt_passes(observation, claim="current-result"):
                     if selected_observation_valid:
                         receipt_only_refs.append(execution_ref)
                     valid_selected = False
@@ -1882,6 +1980,128 @@ def derive_risk_test_matrix_evidence(
         diagnostics=tuple(diagnostics),
         row_capture_classifications=capture_classifications,
     )
+
+
+def _observation_is_census_limited(observation: object) -> bool:
+    from .fixture_census import observation_is_census_limited
+
+    return observation_is_census_limited(observation)
+
+
+def _carried_rows(
+    *,
+    identity: str,
+    prior_risk_evidence: RiskTestMatrixEvidence | Mapping[str, object] | None,
+    prior_risk_diagnostics: Sequence[object],
+    prior_head: str | None,
+    prior_round: int | None,
+    carry_forward_journal: Sequence[object] | None,
+    unclaimed_row_ids: Iterable[str],
+    current_head: str | None,
+    current_tree_digest: str | None,
+    checkout_authenticated: bool,
+    journal_disqualifies: bool,
+) -> dict[str, tuple[RiskTestMatrixEvidenceRow, tuple[PostAuthClaimDiagnostic, ...], dict[str, object]]]:
+    """Rows inherited from the previous same-head coder record (issue #2229).
+
+    Fail closed: nothing carries unless the checkout is authenticated, the
+    prior record is bound to ``current_head`` and to this matrix identity, a
+    tree digest is known, and neither journal holds an unsuperseded
+    authoritative failure or timeout.  A prior ``verified`` row carries as
+    ``verified`` only when every cited receipt still resolves in the
+    cumulative journal to a passing, unsuperseded, current-head receipt at
+    ``current_tree_digest``.  A prior row whose only substantive diagnostic is
+    ``census-limited-execution`` carries non-verified when its receipt still
+    decodes census-limited at that digest.  No other status carries.
+    """
+    if (
+        prior_risk_evidence is None or carry_forward_journal is None or not checkout_authenticated
+        or journal_disqualifies or _journal_disqualifies(carry_forward_journal)
+        or not current_head or prior_head != current_head or not current_tree_digest
+    ):
+        return {}
+    try:
+        prior = (
+            prior_risk_evidence if isinstance(prior_risk_evidence, RiskTestMatrixEvidence)
+            else parse_risk_test_matrix_evidence(prior_risk_evidence, context="prior_risk_test_matrix_evidence")
+        )
+    except Exception:
+        return {}
+    if prior.matrix_identity != identity:
+        return {}
+    by_receipt: dict[str, object] = {}
+    for observation in carry_forward_journal:
+        receipt = _observation_value(observation, "receipt_id")
+        if isinstance(receipt, str) and receipt:
+            by_receipt[receipt] = observation
+
+    def at_current_tree(observation: object) -> bool:
+        attribution = _observation_attribution(observation)
+        return (
+            attribution.get("tracked_digest") == current_tree_digest
+            and attribution.get("head") in {None, current_head}
+        )
+
+    source = f"{prior_round}" if prior_round is not None else "an earlier round"
+    caveat = (
+        f"{CARRIED_FORWARD_CAVEAT_PREFIX} {source} at the unchanged head and tracked tree; "
+        "the coder did not re-claim this row."
+    )
+    marker = PostAuthClaimDiagnostic
+    carried: dict[str, tuple[RiskTestMatrixEvidenceRow, tuple[PostAuthClaimDiagnostic, ...], dict[str, object]]] = {}
+    unclaimed = set(unclaimed_row_ids)
+    for prior_row in prior.rows:
+        if prior_row.row_id not in unclaimed:
+            continue
+        caveats = tuple(dict.fromkeys((
+            *(item for item in prior_row.caveats if not item.startswith(CARRIED_FORWARD_CAVEAT_PREFIX)),
+            caveat,
+        )))
+        informational = marker(
+            prior_row.row_id, CARRIED_FORWARD_DIAGNOSTIC,
+            f"Row carried forward from the coder record of round {source}; no new claim was needed.",
+        )
+        if (
+            prior_row.status == "verified"
+            and prior_row.evidence_source == EVIDENCE_SOURCE_TOOL_CAPTURED
+            and prior_row.evidence_citations
+        ):
+            resolved = [by_receipt.get(item.receipt_id) for item in prior_row.evidence_citations]
+            if all(
+                observation is not None and _carry_receipt_still_passes(observation) and at_current_tree(observation)
+                for observation in resolved
+            ):
+                carried[prior_row.row_id] = (
+                    dataclasses.replace(prior_row, caveats=caveats),
+                    (informational,),
+                    _row_capture_classification(
+                        status="verified", observation_classes=("admissible-pass",), disqualifiers=set(),
+                    ),
+                )
+            continue
+        receipt = sole_census_receipt(prior_risk_diagnostics, prior_row.row_id)
+        if prior_row.status != "stale/unverified" or receipt is None:
+            continue
+        observation = by_receipt.get(receipt)
+        if (
+            observation is None
+            or _observation_value(observation, "superseded_by")
+            or not _observation_is_census_limited(observation)
+            or not at_current_tree(observation)
+        ):
+            continue
+        census_message = next(
+            (str(item["message"]) for item in substantive_row_diagnostics(prior_risk_diagnostics, prior_row.row_id)),
+            "The selected receipt is census-limited and cannot be cited.",
+        )
+        carried[prior_row.row_id] = (
+            dataclasses.replace(prior_row, evidence_citations=(), caveats=caveats),
+            (informational, marker(prior_row.row_id, CENSUS_LIMITED_DIAGNOSTIC, census_message, receipt_id=receipt)),
+            _row_capture_classification(
+                status="stale/unverified", observation_classes=("pass-unauthoritative",), disqualifiers=set(),
+            ),
+        )
+    return carried
 
 
 # Public aliases used by integrations and tests that describe the operation as
@@ -2293,6 +2513,8 @@ def _observation_semantics(observation: object) -> tuple[dict[str, object], bool
             or (projected_value is not None and "fixture" in projected_value)
         ),
         "fixture": value("fixture"),
+        # Issue #2229: only decode_bounded_evidence marks a row restored.
+        "restored": value("restored"),
     }
     rich = isinstance(attribution, (Mapping,)) or attribution is not None or any(
         name in (projected_value or {})
@@ -2324,21 +2546,63 @@ def _authoritative_receipt_passes(
     *,
     claim: str,
 ) -> bool:
+    return _receipt_passes_core(observation, claim=claim)
+
+
+def _census_fixture_passes(value: object) -> bool:
+    """A census-limited record whose setup and teardown both exited 0 (#2229)."""
+    from .fixture_census import record_is_census_limited
+    from .local_test_evidence import FixtureRecord
+
+    try:
+        record = value if isinstance(value, FixtureRecord) else FixtureRecord.from_mapping(value)
+    except Exception:
+        return False
+    return (
+        record_is_census_limited(record)
+        and record.setup_status == 0 and not isinstance(record.setup_status, bool)
+        and record.teardown_status == 0 and not isinstance(record.teardown_status, bool)
+    )
+
+
+def _carry_receipt_still_passes(observation: object) -> bool:
+    """A receipt cited by a prior verified row still passes for carry-forward (#2229).
+
+    Identical to the fresh-claim check except that a *restored* row may have
+    the restart's ``identity-unknown`` environment and its exact restore caveat.
+    """
+    return _receipt_passes_core(observation, claim="current-head", allow_restored_environment=True)
+
+
+def _receipt_passes_core(
+    observation: object,
+    *,
+    claim: str,
+    allow_restored_environment: bool = False,
+    allow_census_fixture: bool = False,
+) -> bool:
+    from .local_test_evidence import RESTORED_ENVIRONMENT_UNKNOWN_CAVEAT
+
     semantics, rich = _observation_semantics(observation)
     if semantics["outcome"] != "passed" or semantics["provenance"] != "parent-observed":
         return False
     if not rich:
         return True
+    restored_relaxed = allow_restored_environment and semantics["restored"] is True
     expected_attribution = "base-reproduction" if claim == "base-reproduction" else "current-head"
     if semantics["attribution_state"] != expected_attribution:
         return False
     if semantics["attribution_stable"] is not True or semantics["untracked_input"]:
         return False
-    if semantics["environment"] not in {None, "equivalent", "not-compared"}:
+    if semantics["environment"] not in {None, "equivalent", "not-compared"} and not (
+        restored_relaxed and semantics["environment"] == "identity-unknown"
+    ):
         return False
     if semantics["superseded_by"]:
         return False
-    if semantics["fixture_present"] and not _fixture_lifecycle_is_clean(semantics["fixture"]):
+    if semantics["fixture_present"] and not _fixture_lifecycle_is_clean(semantics["fixture"]) and not (
+        allow_census_fixture and _census_fixture_passes(semantics["fixture"])
+    ):
         return False
     if (
         semantics["wrapper_bootstrap"] != "verified"
@@ -2349,6 +2613,7 @@ def _authoritative_receipt_passes(
     caveats = " ".join(
         str(item).casefold()
         for item in (*semantics["attribution_caveats"], *semantics["caveats"])
+        if not (restored_relaxed and item == RESTORED_ENVIRONMENT_UNKNOWN_CAVEAT)
     )
     return not any(
         token in caveats

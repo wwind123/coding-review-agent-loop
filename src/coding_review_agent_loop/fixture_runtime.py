@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 from .errors import AgentLoopError
+from .fixture_census import census_fact_from_event
 from .fixture_supervisor import (
     HostAuthority,
     HostAuthorityError,
@@ -629,6 +630,8 @@ class FixtureSupervisor:
             swept=min(max(0, swept), 1_000_000),
             escaped=min(max(0, escaped_count), 1_000_000),
             escaped_processes=tuple(escaped),
+            # Issue #2229: present only for a positively external census-only escape.
+            census=census_fact_from_event(cleanup_event, forced=self.forced) if cleanup_event is not None else None,
         )
         excerpts = (
             f"fixture setup log (redacted):\n{setup_excerpt}\n"

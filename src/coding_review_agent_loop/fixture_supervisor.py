@@ -332,6 +332,19 @@ MAX_DIAGNOSTIC_CHARS = 400
 MAX_FOREIGN_REPORTED = MAX_ESCAPED_REPORTED
 ATTRIBUTION_RUN = "run"
 ATTRIBUTION_UNDETERMINED = "undetermined"
+# Issue #2229: why an undetermined escape is (or is not) positively external.
+OWNERSHIP_RUN = "run"
+OWNERSHIP_EXTERNAL = "external-unscoped"
+OWNERSHIP_CGROUP_UNREADABLE = "cgroup-unreadable"
+OWNERSHIP_ANCESTRY_INCOMPLETE = "ancestry-incomplete"
+# Issue #2229: why a declared scope could not clear an external escape.
+PROOF_PID1_PARENT = "pid1-or-delegated-parent"
+PROOF_PARENT_CGROUP = "parent-cgroup-differs"
+PROOF_NO_ANCHOR = "no-pre-window-anchor"
+PROOF_RECYCLED = "recycled-identity"
+PROOF_IDENTITY_CHANGED = "identity-changed"
+PROOF_SCOPE_DISCARDED = "scope-discarded"
+MAX_UNIFIED_CGROUP_CHARS = 4096
 
 
 def unified_cgroup_path(text: str) -> str | None:
@@ -410,6 +423,144 @@ class _CensusExpired(Exception):
     pass
 
 
+def _structural_proof(
+    entry: ProcEntry,
+    cgroup: str,
+    *,
+    table: dict[int, ProcEntry],
+    window_start: int,
+    proc_root: Path,
+    check: Callable[[], None],
+) -> str | None:
+    """The bounded, self-consistent foreign-scope proof; ``None`` when it holds.
+
+    Otherwise the reason it fails (issue #2229).  The caller has already
+    matched ``cgroup`` against a declared scope.
+    """
+    chain: list[ProcEntry] = [entry]
+    seen = {entry.pid}
+    current = entry
+    anchor: ProcEntry | None = None
+    for _ in range(MAX_ANCESTRY_DEPTH):
+        check()
+        if current.ppid <= 0:
+            return PROOF_PID1_PARENT
+        parent = table.get(current.ppid)
+        if parent is None or parent.pid in seen:
+            return PROOF_NO_ANCHOR
+        if parent.start > current.start:
+            # Impossible order: the parent PID was recycled.
+            return PROOF_RECYCLED
+        if parent.pid == 1 or parent.ppid <= 0:
+            # Reparented to init, or delegated to a unit/shim: origin unknown.
+            return PROOF_PID1_PARENT
+        check()
+        if read_unified_cgroup(parent.pid, proc_root) != cgroup:
+            return PROOF_PARENT_CGROUP
+        chain.append(parent)
+        seen.add(parent.pid)
+        if parent.start < window_start:
+            anchor = parent
+            break
+        current = parent
+    if anchor is None:
+        return PROOF_NO_ANCHOR
+    # Re-verify every identity of the proof after its cgroup was read.
+    for item in chain:
+        check()
+        again = read_entry(item.pid, proc_root)
+        if again is None or (again.pid, again.start) != (item.pid, item.start) or again.ppid != item.ppid:
+            return PROOF_IDENTITY_CHANGED
+    return None
+
+
+def _ancestry_ownership(
+    entry: ProcEntry,
+    *,
+    table: dict[int, ProcEntry],
+    roots: set[tuple[int, int]],
+    check: Callable[[], None],
+) -> str:
+    """``external-unscoped`` only for a complete, time-ordered walk to init (#2229)."""
+    seen = {entry.pid}
+    current = entry
+    for _ in range(MAX_ANCESTRY_DEPTH):
+        check()
+        if current.pid == 1 or current.ppid <= 0:
+            return OWNERSHIP_EXTERNAL
+        parent = table.get(current.ppid)
+        if (
+            parent is None or parent.pid in seen or parent.start > current.start
+            or (parent.pid, parent.start) in roots
+        ):
+            return OWNERSHIP_ANCESTRY_INCOMPLETE
+        seen.add(parent.pid)
+        current = parent
+    return OWNERSHIP_ANCESTRY_INCOMPLETE
+
+
+def fnmatch_escape(text: str) -> str:
+    """Escape fnmatch metacharacters so a pattern matches ``text`` literally."""
+    return "".join(f"[{char}]" if char in "*?[" else char for char in text)
+
+
+def scope_pattern_is_valid(pattern: object) -> bool:
+    """The stdlib twin of ``config.validate_fixture_foreign_scopes`` (#2229)."""
+    return (
+        isinstance(pattern, str) and pattern.startswith("/")
+        and not any(char in pattern for char in ("\x00", "\n", "\r"))
+        and ".." not in pattern.split("/")
+    )
+
+
+def suggest_scope(cgroup: str, run_cgroup: str) -> str:
+    """A generalized ``<prefix>-*.scope`` pattern, else the escaped exact path (#2229).
+
+    The generalized pattern is kept only when it is valid, survives
+    :func:`effective_foreign_scopes` against the run cgroup and still matches
+    ``cgroup``; the exact path was already proven to survive by the caller.
+    """
+    import fnmatch
+
+    exact = fnmatch_escape(cgroup)
+    parent, _sep, leaf = cgroup.rpartition("/")
+    if leaf.endswith(".scope") and "-" in leaf[: -len(".scope")]:
+        prefix = leaf[: -len(".scope")].rpartition("-")[0]
+        if prefix:
+            pattern = fnmatch_escape(parent + "/" + prefix) + "-*.scope"
+            kept, _warnings = effective_foreign_scopes((pattern,), run_cgroup)
+            if scope_pattern_is_valid(pattern) and kept == (pattern,) and fnmatch.fnmatchcase(cgroup, pattern):
+                return pattern
+    return exact
+
+
+def glob_dry_run(
+    entry: ProcEntry,
+    cgroup: str,
+    *,
+    table: dict[int, ProcEntry],
+    window_start: int,
+    run_cgroup: str,
+    proc_root: Path,
+    check: Callable[[], None],
+) -> tuple[bool, str | None, str | None]:
+    """``(clearable, proof failure, suggested scope)`` for one external escape.
+
+    Runs the structural proof with the escape's own escaped unified cgroup as
+    the only declared scope (#2229).  Facts only: never changes attribution.
+    """
+    exact = fnmatch_escape(cgroup)
+    kept, _warnings = effective_foreign_scopes((exact,), run_cgroup)
+    if kept != (exact,) or not scope_pattern_is_valid(exact):
+        return False, PROOF_SCOPE_DISCARDED, None
+    failure = _structural_proof(
+        entry, cgroup, table=table, window_start=window_start, proc_root=proc_root, check=check,
+    )
+    if failure is not None:
+        return False, failure, None
+    return True, None, suggest_scope(cgroup, run_cgroup)
+
+
 def _classify_candidate(
     entry: ProcEntry,
     *,
@@ -449,41 +600,47 @@ def _classify_candidate(
         return ATTRIBUTION_UNDETERMINED, cgroup
     if not any(fnmatch.fnmatchcase(cgroup, pattern) for pattern in foreign_scopes):
         return ATTRIBUTION_UNDETERMINED, cgroup
-    chain: list[ProcEntry] = [entry]
-    seen = {entry.pid}
-    current = entry
-    anchor: ProcEntry | None = None
-    for _ in range(MAX_ANCESTRY_DEPTH):
-        check()
-        if current.ppid <= 0:
-            return ATTRIBUTION_UNDETERMINED, cgroup
-        parent = table.get(current.ppid)
-        if parent is None or parent.pid in seen:
-            return ATTRIBUTION_UNDETERMINED, cgroup
-        if parent.start > current.start:
-            # Impossible order: the parent PID was recycled.
-            return ATTRIBUTION_UNDETERMINED, cgroup
-        if parent.pid == 1 or parent.ppid <= 0:
-            # Reparented to init, or delegated to a unit/shim: origin unknown.
-            return ATTRIBUTION_UNDETERMINED, cgroup
-        check()
-        if read_unified_cgroup(parent.pid, proc_root) != cgroup:
-            return ATTRIBUTION_UNDETERMINED, cgroup
-        chain.append(parent)
-        seen.add(parent.pid)
-        if parent.start < window_start:
-            anchor = parent
-            break
-        current = parent
-    if anchor is None:
+    failure = _structural_proof(
+        entry, cgroup, table=table, window_start=window_start, proc_root=proc_root, check=check,
+    )
+    if failure is not None:
         return ATTRIBUTION_UNDETERMINED, cgroup
-    # Re-verify every identity of the proof after its cgroup was read.
-    for item in chain:
-        check()
-        again = read_entry(item.pid, proc_root)
-        if again is None or (again.pid, again.start) != (item.pid, item.start) or again.ppid != item.ppid:
-            return ATTRIBUTION_UNDETERMINED, cgroup
     return "foreign", cgroup
+
+
+def _escape_facts(
+    entry: ProcEntry,
+    cgroup: str | None,
+    attribution: str,
+    *,
+    table: dict[int, ProcEntry],
+    window_start: int,
+    roots: set[tuple[int, int]],
+    run_cgroup: str | None,
+    proc_root: Path,
+    check: Callable[[], None],
+) -> dict[str, object]:
+    """Census facts of one escaped process (issue #2229), diagnostic only."""
+    if attribution == ATTRIBUTION_RUN:
+        ownership = OWNERSHIP_RUN
+    elif run_cgroup is None or cgroup is None:
+        ownership = OWNERSHIP_CGROUP_UNREADABLE
+    else:
+        ownership = _ancestry_ownership(entry, table=table, roots=roots, check=check)
+    clearable, failure, suggested = False, ownership, None
+    if ownership == OWNERSHIP_EXTERNAL and run_cgroup is not None and cgroup is not None:
+        clearable, failure, suggested = glob_dry_run(
+            entry, cgroup, table=table, window_start=window_start, run_cgroup=run_cgroup,
+            proc_root=proc_root, check=check,
+        )
+    return {
+        "ppid": entry.ppid,
+        "unified_cgroup": cgroup[:MAX_UNIFIED_CGROUP_CHARS] if cgroup is not None else None,
+        "ownership": ownership,
+        "glob_clearable": clearable,
+        "proof_failure": failure,
+        "suggested_scope": suggested,
+    }
 
 
 def census(
@@ -594,6 +751,10 @@ def census(
                 foreign.append(item)
             else:
                 item["attribution"] = attribution
+                item.update(_escape_facts(
+                    entry, _path, attribution, table=table, window_start=window_start,
+                    roots=roots, run_cgroup=run_cgroup, proc_root=proc_root, check=check,  # type: ignore[arg-type]
+                ))
                 escaped.append(item)
     except _CensusExpired:
         # Never a partial classification.
@@ -885,6 +1046,8 @@ class _Supervisor:
                 "foreign_count": len(result.foreign),
                 "scope_warnings": list(self.scope_warnings),
                 "foreign_scopes_declared": bool(self.foreign_scopes),
+                # Issue #2229: census-only escapes need a known run cgroup.
+                "run_cgroup_known": self.run_cgroup is not None,
             }
         )
 

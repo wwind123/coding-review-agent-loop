@@ -22,6 +22,7 @@ from agent_loop_helpers import make_config
 from coding_review_agent_loop.cli import build_parser, main
 from coding_review_agent_loop.errors import AgentLoopError
 from coding_review_agent_loop.runner import run_foreground_test
+from coding_review_agent_loop.fixture_census import FIXTURE_CLEANUP_CENSUS_ONLY_CAVEAT
 
 
 def _now() -> datetime:
@@ -6409,7 +6410,16 @@ def test_fixture_cleanup_escape_is_flagged_without_exemption(tmp_path, monkeypat
     err = capsys.readouterr().err
     assert row.fixture.cleanup == "escaped", row.fixture
     assert row.fixture.escaped >= 1
-    assert row.outcome == "failed" and fx_runtime.FIXTURE_CLEANUP_ESCAPED_CAVEAT in row.caveats
+    assert fx_runtime.FIXTURE_CLEANUP_ESCAPED_CAVEAT in row.caveats
+    if row.outcome == "passed":
+        # Issue #2229: a transient user-manager unit is outside the run cgroup
+        # with a complete ancestry to init, so it is census-limited: the run
+        # keeps ``passed`` but its record stays unclean and never authoritative.
+        assert case == "systemd-run-user", row
+        assert row.fixture.census is not None and row.fixture.census.census_limited
+        assert FIXTURE_CLEANUP_CENSUS_ONLY_CAVEAT in row.caveats
+    else:
+        assert row.outcome == "failed"
     assert code != 0
     assert "agent-loop fixture: escaped process pid=" in err
     if extras and row.fixture.escaped <= len(row.fixture.escaped_processes):
@@ -8724,3 +8734,250 @@ def test_every_orchestrator_shell_fact_is_an_environment_identity_exclusion(tmp_
     env = runtime.agent_shell_environment(config, provider, role, ambient={})
     assert set(env) <= ENVIRONMENT_EXCLUSIONS
     assert runtime.CLAUDE_DISABLE_BACKGROUND_TASKS_ENV in ENVIRONMENT_EXCLUSIONS
+
+
+# --- #2229: census-only escapes ----------------------------------------------------
+
+from coding_review_agent_loop import fixture_census as fx_census  # noqa: E402
+from coding_review_agent_loop import local_test_evidence as fx_evidence_2229  # noqa: E402
+from coding_review_agent_loop.config import validate_fixture_foreign_scopes  # noqa: E402
+
+
+def _event_2229(result, *, run_cgroup_known=True, declared=False):
+    """The cleanup event exactly as ``_Supervisor.emit_cleanup`` builds it."""
+    return {
+        "event": "cleanup", "cleanup": result.cleanup, "reason": result.reason, "inventoried": 0, "swept": 0,
+        "escaped": result.escaped[:fx_supervisor.MAX_ESCAPED_REPORTED], "escaped_count": len(result.escaped),
+        "foreign": result.foreign, "foreign_count": len(result.foreign), "scope_warnings": [],
+        "foreign_scopes_declared": declared, "run_cgroup_known": run_cgroup_known,
+    }
+
+
+def _fold_2229(event, *, setup=0, teardown=0, inner_rc=0, outcome="passed", forced=False, shutdown=False,
+               action="proceed"):
+    """Fold a supervisor cleanup event through the broker's real fold step."""
+    from types import SimpleNamespace
+
+    provenance = fx_runtime.FixtureProvenance("tests/fx.sh", Path("/nonexistent/fx.sh"), "100755", "a" * 40)
+    handle = fx_runtime.FixtureSupervisor(provenance, SimpleNamespace(pid=1), 5.0, None)
+    handle.setup_event = {"event": "setup", "status": setup, "duration": 0.1, "log": "", "ran": True}
+    handle.teardown_event = {"event": "teardown", "status": teardown, "duration": 0.1, "log": "", "ran": True}
+    handle.cleanup_event = event
+    handle.forced = forced
+    run = fx_evidence_2229._FixtureRun(provenance=provenance, mount_id="1", timeout_seconds=60)
+    try:
+        run.supervisor = handle
+        run.decision = fx_runtime.SetupDecision(action)
+        record, _excerpts, folded, caveats = run.fold(
+            outcome, inner_exec="started", shutdown=shutdown, diagnostic="", inner_rc=inner_rc,
+        )
+    finally:
+        run.close()
+    return record, folded, caveats
+
+
+_TMUX_SLEEP_2229 = {
+    20: {"start": 20, "ppid": 10, "comm": "bash", "cgroup": f"0::{_SCOPE_SIBLING}"},
+    302: {"start": 152, "ppid": 20, "comm": "sleep", "cgroup": f"0::{_SCOPE_SIBLING}"},
+}
+
+
+def test_positively_external_census_only_escape_keeps_passed_2229(tmp_path):
+    """Matrix row `census-only-pass` (census, then the broker fold step)."""
+    result = _census_1995(_proc_1995(tmp_path / "proc", dict(_TMUX_SLEEP_2229)), scopes=())
+    assert result.cleanup == "escaped"
+    [item] = result.escaped
+    assert item["attribution"] == "undetermined" and item["ownership"] == "external-unscoped"
+    assert item["unified_cgroup"] == _SCOPE_SIBLING and item["ppid"] == 20
+    assert item["cgroup"] == f"0::{_SCOPE_SIBLING}"
+    event = _event_2229(result)
+    assert fx_census.census_only_escape(event)
+    record, folded, caveats = _fold_2229(event)
+    assert folded == "passed"
+    assert fx_census.FIXTURE_CLEANUP_CENSUS_ONLY_CAVEAT in caveats
+    assert fx_runtime.FIXTURE_CLEANUP_ESCAPED_CAVEAT in caveats
+    assert record.census is not None and record.census.census_limited is True
+    assert record.clean is False
+    assert not fx_census.authoritative_fixture_pass(record)
+    assert _authoritative_receipt_passes(SimpleNamespace_2229(record), claim="current-result") is False
+
+
+def SimpleNamespace_2229(record):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        outcome="passed", provenance="parent-observed", receipt_id="r", fixture=record,
+        attribution={"state": "current-head", "stable": True, "untracked_input": False, "caveats": []},
+        environment_state="not-compared", superseded_by=None, caveats=(),
+        wrapper_bootstrap="verified", inner_exec="started", suite_start="verified",
+    )
+
+
+@pytest.mark.parametrize("case", [
+    "attributed-run", "cgroup-unreadable", "missing-parent", "recycled-parent", "depth-bound",
+])
+def test_census_ownership_short_of_positive_proof_fails_closed_2229(tmp_path, monkeypatch, case):
+    """Matrix row `census-fail-closed` (census ownership reasons)."""
+    tree = dict(_TMUX_SLEEP_2229)
+    expected = "ancestry-incomplete"
+    if case == "attributed-run":
+        tree[302] = {**tree[302], "ppid": 100}
+        expected = "run"
+    elif case == "missing-parent":
+        tree[302] = {**tree[302], "ppid": 4242}
+    elif case == "recycled-parent":
+        tree[20] = {**tree[20], "start": 200}
+    elif case == "depth-bound":
+        monkeypatch.setattr(fx_supervisor, "MAX_ANCESTRY_DEPTH", 2)
+    proc = _proc_1995(tmp_path / "proc", tree)
+    if case == "cgroup-unreadable":
+        (proc / "302" / "cgroup").unlink()
+        expected = "cgroup-unreadable"
+    result = _census_1995(proc, scopes=())
+    [item] = [entry for entry in result.escaped if entry["pid"] == 302]
+    assert item["ownership"] == expected
+    assert item["glob_clearable"] is False and item["suggested_scope"] is None
+    event = _event_2229(result)
+    assert not fx_census.census_only_escape(event)
+    record, folded, caveats = _fold_2229(event)
+    assert folded == "failed" and record.census is None
+    assert fx_census.FIXTURE_CLEANUP_CENSUS_ONLY_CAVEAT not in caveats
+
+
+def _external_event_2229():
+    return fx_census_event_items([{
+        "pid": 302, "uid": 1000, "comm": "sleep", "cgroup": f"0::{_SCOPE_SIBLING}", "attribution": "undetermined",
+        "ppid": 20, "unified_cgroup": _SCOPE_SIBLING, "ownership": "external-unscoped",
+        "glob_clearable": True, "proof_failure": None, "suggested_scope": _SCOPE_TMUX_GLOB,
+    }])
+
+
+def fx_census_event_items(items, **overrides):
+    return {
+        "event": "cleanup", "cleanup": "escaped", "reason": "", "escaped": items, "escaped_count": len(items),
+        "foreign": [], "foreign_count": 0, "scope_warnings": [], "foreign_scopes_declared": False,
+        "run_cgroup_known": True, **overrides,
+    }
+
+
+@pytest.mark.parametrize(("variant", "fold_kwargs", "expected"), [
+    ("truncated", {}, "failed"),
+    ("run-cgroup-absent", {}, "failed"),
+    ("run-cgroup-false", {}, "failed"),
+    ("unconfirmed", {}, "failed"),
+    ("forced", {"forced": True}, "failed"),
+    ("setup-nonzero", {"setup": 1}, "failed"),
+    ("teardown-nonzero", {"teardown": 3}, "failed"),
+    ("inner-rc-nonzero", {"inner_rc": 1}, "failed"),
+    ("inner-failed", {"outcome": "failed"}, "failed"),
+    ("interrupted", {"shutdown": True}, "interrupted"),
+    ("timed-out", {"action": "timed_out"}, "timed_out"),
+    ("unlisted-field", {}, "failed"),
+])
+def test_census_only_fold_fails_closed_for_every_other_shape_2229(variant, fold_kwargs, expected):
+    """Matrix row `census-fail-closed` (predicate and fold)."""
+    event = _external_event_2229()
+    if variant == "truncated":
+        event["escaped_count"] = 17
+    elif variant == "run-cgroup-absent":
+        event.pop("run_cgroup_known")
+    elif variant == "run-cgroup-false":
+        event["run_cgroup_known"] = False
+    elif variant == "unconfirmed":
+        event["cleanup"] = "unconfirmed"
+    elif variant == "unlisted-field":
+        event["escaped"] = [{key: value for key, value in event["escaped"][0].items() if key != "ownership"}]
+    record, folded, caveats = _fold_2229(event, **fold_kwargs)
+    assert folded == expected
+    assert fx_census.FIXTURE_CLEANUP_CENSUS_ONLY_CAVEAT not in caveats
+    assert record.census is None or record.census.census_limited is False
+
+
+def _glob_tree_2229():
+    return {
+        # (a) clearable: same-cgroup ancestry reaches a pre-window anchor.
+        20: {"start": 20, "ppid": 10, "comm": "bash", "cgroup": f"0::{_SCOPE_SIBLING}"},
+        302: {"start": 152, "ppid": 20, "comm": "sleep", "cgroup": f"0::{_SCOPE_SIBLING}"},
+        # (b) parent is an in-window pid-1 child.
+        701: {"start": 155, "ppid": 1, "comm": "packagekitd", "uid": 0,
+              "cgroup": "0::/system.slice/packagekit.service"},
+        700: {"start": 160, "ppid": 701, "comm": "helper", "cgroup": "0::/system.slice/packagekit.service"},
+        # (c) parent cgroup differs.
+        710: {"start": 161, "ppid": 20, "comm": "moved", "cgroup": "0::/user.slice/other.scope"},
+    }
+
+
+def test_glob_dry_run_records_clearable_and_not_clearable_reasons_2229(tmp_path):
+    """Matrix row `glob-proof-not-clearable` (a)-(c); classification is unchanged."""
+    result = _census_1995(_proc_1995(tmp_path / "proc", _glob_tree_2229()), scopes=())
+    items = {item["pid"]: item for item in result.escaped}
+    assert {pid: item["attribution"] for pid, item in items.items()} == {
+        302: "undetermined", 700: "undetermined", 701: "undetermined", 710: "undetermined",
+    }
+    assert result.foreign == []
+    clearable = items[302]
+    assert clearable["glob_clearable"] is True and clearable["proof_failure"] is None
+    assert clearable["suggested_scope"] == _SCOPE_TMUX_GLOB
+    kept, _warnings = fx_supervisor.effective_foreign_scopes((_SCOPE_TMUX_GLOB,), _SCOPE_RUN)
+    assert kept == (_SCOPE_TMUX_GLOB,)
+    assert validate_fixture_foreign_scopes((clearable["suggested_scope"],)) == (_SCOPE_TMUX_GLOB,)
+    for pid in (700, 701):
+        assert items[pid]["glob_clearable"] is False
+        assert items[pid]["proof_failure"] == "pid1-or-delegated-parent"
+        assert items[pid]["suggested_scope"] is None
+    assert items[710]["proof_failure"] == "parent-cgroup-differs" and items[710]["suggested_scope"] is None
+    # Declaring the suggested glob really clears (a) and only (a).
+    declared = _census_1995(_proc_1995(tmp_path / "declared", _glob_tree_2229()), scopes=(_SCOPE_TMUX_GLOB,))
+    assert [item["pid"] for item in declared.foreign] == [302]
+
+
+def test_generalized_glob_matching_a_run_ancestor_falls_back_to_the_exact_path_2229(tmp_path):
+    """Matrix row `glob-proof-not-clearable` (d)."""
+    run_cgroup = "/user.slice/tmux-spawn-456.scope/worker"
+    candidate = "/user.slice/tmux-spawn-123.scope"
+    proc = _fx_fake_proc(tmp_path / "proc", {
+        1: {"start": 1, "ppid": 0, "cgroup": "0::/init.scope"},
+        2: {"start": 1, "ppid": 0, "comm": "kthreadd"},
+        50: {"start": 50, "ppid": 1, "comm": "tmux", "cgroup": f"0::{candidate}"},
+        90: {"start": 90, "ppid": 1, "comm": "broker", "cgroup": f"0::{run_cgroup}"},
+        100: {"start": 100, "ppid": 90, "comm": "supervisor", "cgroup": f"0::{run_cgroup}"},
+        400: {"start": 150, "ppid": 50, "comm": "sleep", "cgroup": f"0::{candidate}"},
+    })
+    result = _census_1995(proc, scopes=(), run_cgroup=run_cgroup)
+    [item] = result.escaped
+    assert item["attribution"] == "undetermined" and item["glob_clearable"] is True
+    kept, _warnings = fx_supervisor.effective_foreign_scopes(("/user.slice/tmux-spawn-*.scope",), run_cgroup)
+    assert kept == ()
+    assert item["suggested_scope"] == candidate
+    assert fx_supervisor.effective_foreign_scopes((candidate,), run_cgroup)[0] == (candidate,)
+
+
+def test_suggested_scope_escapes_fnmatch_metacharacters_2229():
+    path = "/user.slice/app[1].slice/odd*name.scope"
+    exact = fx_supervisor.fnmatch_escape(path)
+    import fnmatch
+
+    assert fnmatch.fnmatchcase(path, exact) and not fnmatch.fnmatchcase("/user.slice/app1.slice/oddXname.scope", exact)
+    assert fx_supervisor.scope_pattern_is_valid(exact)
+    assert not fx_supervisor.scope_pattern_is_valid("relative/path")
+    assert not fx_supervisor.scope_pattern_is_valid("/a/../b")
+
+
+def test_cleanup_event_reports_run_cgroup_known_2229(tmp_path):
+    import io
+    import contextlib as _contextlib
+
+    supervisor = fx_supervisor._Supervisor(_supervisor_args_1995())
+    supervisor.broker_identity = _BROKER_1995
+    (tmp_path / "proc" / "self").mkdir(parents=True)
+    (tmp_path / "proc" / "self" / "cgroup").write_text(f"0::{_SCOPE_RUN}\n")
+    supervisor.resolve_run_scope(proc_root=tmp_path / "proc")
+    out = io.StringIO()
+    with _contextlib.redirect_stdout(out):
+        supervisor.emit_cleanup(fx_supervisor.CensusResult("confirmed"), swept=0)
+    assert json.loads(out.getvalue().strip().splitlines()[-1])["run_cgroup_known"] is True
+    supervisor.run_cgroup = None
+    out = io.StringIO()
+    with _contextlib.redirect_stdout(out):
+        supervisor.emit_cleanup(fx_supervisor.CensusResult("confirmed"), swept=0)
+    assert json.loads(out.getvalue().strip().splitlines()[-1])["run_cgroup_known"] is False

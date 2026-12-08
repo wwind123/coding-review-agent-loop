@@ -1537,6 +1537,7 @@ def test_item_text_on_a_later_line_cannot_make_a_stop_look_like_non_convergence(
 
 # Evidence-stop diagnostics retain the real lifecycle message bytes (#1685).
 def _evidence_stop_messages(oversized=False):
+    from coding_review_agent_loop.pr_census_stop import render_census_only_stop
     from coding_review_agent_loop.pr_loop_support import (
         _evidence_freeze_diagnostic, render_evidence_stall_decision,
     )
@@ -1552,6 +1553,11 @@ def _evidence_stop_messages(oversized=False):
             PR, "6367c48dd193d56ea7b0baad25b19455e529f5ee", "matrix", {f"row-{i}": "missing" for i in range(5000 if oversized else 1)}, 2
         ), "pr-evidence-stall"),
         (_evidence_freeze_diagnostic(pr_number=PR, head_sha="6367c48dd193d56ea7b0baad25b19455e529f5ee", items=items), "pr-evidence-freeze"),
+        (render_census_only_stop(  # #2229
+            PR, "6367c48dd193d56ea7b0baad25b19455e529f5ee", {f"row-{i}": "stale/unverified" for i in range(40 if oversized else 1)},
+            [f"- comm=sleep pid={i} ppid=1 cgroup=/x.scope; suggested --fixture-foreign-scope '/x.scope'"
+             for i in range(4000 if oversized else 1)],
+        ), "pr-census-only"),
     )
 
 

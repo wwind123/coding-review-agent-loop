@@ -163,6 +163,7 @@ HUMAN_DECISION_RENDERERS: tuple[tuple[str, str], ...] = (
     ("pr_loop_support", "render_evidence_stall_decision"),
     ("pr_loop_support", "_evidence_freeze_diagnostic"),
     ("requirement_evidence", "_role_conflict_message"),
+    ("pr_census_stop", "render_census_only_stop"),
 )
 
 
