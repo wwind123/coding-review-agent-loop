@@ -2979,8 +2979,9 @@ new receipts keeps the prior turn's verified and census-limited rows (shown
 with the informational `carried-forward-claim` diagnostic) instead of
 reporting them missing. Any unsuperseded failed or timed-out receipt in the
 journal, including one captured during a semantic-correction turn, blocks the
-carry. A row the follow-up tried to re-claim is never carried, even if that
-claim was dropped as malformed.
+carry, even when that correction turn failed or returned an invalid response.
+A row the follow-up tried to re-claim is never carried, even if that claim was
+dropped as malformed and a later semantic correction left the row out.
 
 The cleanup authority covers the local host's process table. Work requested
 from a daemon on another machine over the network is outside it.

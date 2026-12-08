@@ -416,6 +416,27 @@ def _parse_fresh_correction_claims(
                 ),
             ),
         )
+    # A re-claim the parser dropped from the original response (#2229) stays
+    # barred from carry-forward even when the correction omits that row, and
+    # an unattributed dropped original claim still carries nothing.  A claim
+    # that survived parsing is the correction's to replace or withdraw.
+    original_attempted = (
+        tuple(
+            row_id for row_id in original_claims.attempted_row_ids
+            if row_id not in {claim.row_id for claim in original_claims.claims}
+        )
+        if original_claims is not None else ()
+    )
+    original_unattributed = (
+        original_claims.unattributed_claim_attempt if original_claims is not None else False
+    )
+    if original_attempted or original_unattributed:
+        claims = claims or SemanticRiskCoverageClaims()
+        claims = dataclasses_replace(
+            claims,
+            attempted_row_ids=tuple(dict.fromkeys((*original_attempted, *claims.attempted_row_ids))),
+            unattributed_claim_attempt=original_unattributed or claims.unattributed_claim_attempt,
+        )
     return dataclasses_replace(
         original,
         risk_test_matrix_claims=claims,
@@ -715,6 +736,10 @@ def _derive_authenticated_risk_evidence_for_coder(
             correction_error = f"semantic correction unavailable: {type(exc).__name__}"
         else:
             correction_error = None
+        # Every correction invocation may have captured receipts, whether or
+        # not it produced a usable claim set, so the carry journal is always
+        # rebuilt before anything is derived again (#2229).
+        original_carry = carry_forward
         if corrected is not None:
             corrected_head = reauthenticate_head()
             carry_forward = _refreshed_carry_forward(
@@ -813,6 +838,31 @@ def _derive_authenticated_risk_evidence_for_coder(
                     )
                 return raced_parsed, raced_result
             correction_error = "semantic correction was discarded because the authenticated PR head changed"
+            # The head could not be re-authenticated, so nothing is carried.
+            carry_forward = None
+        else:
+            carry_forward = _refreshed_carry_forward(
+                carry_forward, runner, head_sha=head_sha, cwd=assigned_workdir,
+            )
+        if original_carry is not None:
+            # The original result carried rows against the pre-correction
+            # journal; rebuild it so a receipt the failed correction captured
+            # still vetoes carrying.  The closed catalog is unchanged.
+            _, rederived = _derive_authenticated_risk_evidence_for_coder(
+                parsed,
+                approved_plan_context=approved_plan_context,
+                runner=runner,
+                assigned_workdir=assigned_workdir,
+                head_sha=head_sha,
+                invocation_id=bound_invocation_id,
+                assigned_worktree_head=assigned_worktree_head,
+                _closed_execution_catalog=closed_catalog,
+                _journal_observations=journal_observations,
+                _correction_attempted=True,
+                carry_forward=carry_forward,
+            )
+            if rederived is not None:
+                result = rederived
         diagnostic = PostAuthClaimDiagnostic(
             actionable[0].row_id if actionable else "risk-test-matrix",
             "semantic-correction-exhausted",

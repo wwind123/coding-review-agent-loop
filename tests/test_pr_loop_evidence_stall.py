@@ -1926,9 +1926,17 @@ def test_followup_validation_carries_only_without_an_unsuperseded_failure_2229(
     )
 
 
-@pytest.mark.parametrize("captured", ["failed", "timed_out", "none"])
-def test_a_failure_captured_by_the_correction_turn_vetoes_carry_forward_2229(tmp_path, monkeypatch, captured):
-    """Matrix row `carry-forward-later-failure`: the correction invocation's own receipts veto carrying."""
+def _claim_2229(row_id, *refs):
+    return {
+        "row_id": row_id, "execution_refs": list(refs),
+        "test_identifiers": ["tests/test_x.py::test_row"], "test_locations": ["tests/test_x.py"],
+        "workflow_path_claim": "path", "outcome_assertions": ["ok"], "forbidden_effect_assertions": ["none"],
+        "caveats": [], "test_level": "unit",
+    }
+
+
+def _derive_after_correction_2229(tmp_path, monkeypatch, original_claims, *, response="valid", captured="none"):
+    """Run original claims through the bounded correction over a same-head carry record."""
     from agent_loop_helpers import patch_attr_in
     import coding_review_agent_loop.validated_agent as validated_agent_module
 
@@ -1936,12 +1944,7 @@ def test_a_failure_captured_by_the_correction_turn_vetoes_carry_forward_2229(tmp
     prior_catalog = c2229.round_two_catalog()
     prior = c2229.persisted_coder_record(c2229.derive(c2229.round_two_claims(), prior_catalog), prior_catalog)
     journal = list(prior_catalog)
-    _text, parsed = _followup_2229(plan_context, [{
-        "row_id": "row-clean-1", "execution_refs": ["turn-3:observation-99"],
-        "test_identifiers": ["tests/test_x.py::test_row"], "test_locations": ["tests/test_x.py"],
-        "workflow_path_claim": "path", "outcome_assertions": ["ok"], "forbidden_effect_assertions": ["none"],
-        "caveats": [], "test_level": "unit",
-    }])
+    _text, parsed = _followup_2229(plan_context, original_claims)
     correction_text, _ = _followup_2229(plan_context, [])
     asked = []
 
@@ -1951,6 +1954,10 @@ def test_a_failure_captured_by_the_correction_turn_vetoes_carry_forward_2229(tmp
             # The broker captures a new receipt during the correction turn.
             journal.append(c2229.observation("receipt-correction", outcome=captured, turn="turn-3",
                                              command="tests/test_other.py"))
+        if response == "raises":
+            raise RuntimeError("correction transport failed")
+        if response == "invalid":
+            return SimpleNamespace(text="not a structured response")
         return SimpleNamespace(text=correction_text)
 
     patch_attr_in(monkeypatch, (validated_agent_module, response_validation_module), "run_agent_result", correction)
@@ -1980,9 +1987,64 @@ def test_a_failure_captured_by_the_correction_turn_vetoes_carry_forward_2229(tmp
         carry_forward=carry,
     )
     assert asked == [True]
+    return result
+
+
+@pytest.mark.parametrize("response", ["valid", "invalid", "raises"])
+@pytest.mark.parametrize("captured", ["failed", "timed_out", "none"])
+def test_a_failure_captured_by_the_correction_turn_vetoes_carry_forward_2229(tmp_path, monkeypatch, captured, response):
+    """Matrix row `carry-forward-later-failure`: the correction invocation's own receipts veto carrying.
+
+    This holds whether the correction returns a valid claim set, an invalid
+    response or raises: every invocation may have captured receipts.
+    """
+    result = _derive_after_correction_2229(
+        tmp_path, monkeypatch, [_claim_2229("row-clean-1", "turn-3:observation-99")],
+        response=response, captured=captured,
+    )
     statuses = {row.row_id: row.status for row in result.evidence.rows}
+    if response != "valid":
+        assert any(item.code == "semantic-correction-exhausted" for item in result.diagnostics)
     if captured == "none":
-        assert all(statuses[row] == "verified" for row in c2229.CLEAN_ROWS)
+        # A valid correction withdrew the row-clean-1 claim; a failed one kept
+        # its unresolvable selector, so that row is not carried.
+        carried = c2229.CLEAN_ROWS if response == "valid" else c2229.CLEAN_ROWS[1:]
+        assert all(statuses[row] == "verified" for row in carried)
+        if response != "valid":
+            assert statuses["row-clean-1"] != "verified"
     else:
         assert "verified" not in statuses.values()
         assert not any(item.code == "carried-forward-claim" for item in result.diagnostics)
+
+
+@pytest.mark.parametrize("dropped", ["duplicate", "empty-selectors", "unattributed"])
+def test_a_dropped_reclaim_survives_an_unrelated_correction_2229(tmp_path, monkeypatch, dropped):
+    """Matrix row `reclaim-overrides-prior`: parser -> correction -> derivation keeps dropped re-claims barred.
+
+    R (row-clean-1) is re-claimed in a shape the parser drops; S (row-clean-2)
+    has an actionable unresolvable selector that triggers the correction,
+    which returns empty claims.  R must stay non-verified while the genuinely
+    omitted rows stay carry-eligible.
+    """
+    if dropped == "duplicate":
+        reclaim = [_claim_2229("row-clean-1", "turn-3:observation-98")] * 2
+    elif dropped == "empty-selectors":
+        reclaim = [_claim_2229("row-clean-1")]
+    else:
+        reclaim = [{**_claim_2229("row-clean-1", "turn-3:observation-98"), "row_id": 7}]
+    result = _derive_after_correction_2229(
+        tmp_path, monkeypatch, [*reclaim, _claim_2229("row-clean-2", "turn-3:observation-99")],
+    )
+    statuses = {row.row_id: row.status for row in result.evidence.rows}
+    if dropped == "unattributed":
+        # A dropped claim naming no row could have targeted any row.
+        assert "verified" not in statuses.values()
+        assert not any(item.code == "carried-forward-claim" for item in result.diagnostics)
+        return
+    assert statuses["row-clean-1"] != "verified"
+    assert not any(
+        item.code == "carried-forward-claim" and item.row_id == "row-clean-1" for item in result.diagnostics
+    )
+    # S's claim survived parsing, so the correction may withdraw it; the
+    # remaining rows were never claimed.
+    assert all(statuses[row] == "verified" for row in c2229.CLEAN_ROWS[1:])
