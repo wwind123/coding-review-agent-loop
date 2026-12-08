@@ -493,7 +493,7 @@ def coder_carry_forward_inputs(
 def _refreshed_carry_forward(
     carry_forward: Mapping[str, object] | None, runner: Runner, *, head_sha: str | None, cwd: Path,
 ) -> Mapping[str, object] | None:
-    """Rebuild the carry journal after the correction invocation (#2229).
+    """Rebuild the carry journal after any correction invocation (#2229).
 
     A receipt the correction turn captured (for example a new failure) must
     veto carrying, so the cumulative journal is rebuilt from every live
@@ -602,8 +602,9 @@ def _derive_authenticated_risk_evidence_for_coder(
     ``carry_forward`` (issue #2229) holds the previous same-head coder
     record's ``prior_risk_evidence``, ``prior_risk_diagnostics``,
     ``prior_head`` and ``prior_round`` plus the cumulative reconciled
-    ``carry_forward_journal``; after a correction invocation the journal is
-    rebuilt so receipts that turn captured can veto carrying.
+    ``carry_forward_journal``; after every correction invocation, including
+    one that raises, returns an invalid response or loses the head, the
+    journal is rebuilt so receipts that turn captured can veto carrying.
     """
     if approved_plan_context is None or not approved_plan_context.matrix_available:
         return parsed, None
