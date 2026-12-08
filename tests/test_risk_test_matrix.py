@@ -4377,3 +4377,66 @@ def test_unsuperseded_failure_in_either_journal_blocks_carry_forward_2229() -> N
     current = c2229.observation("receiptnow", outcome="timed_out", turn="turn-3", command="tests/test_other.py")
     blocked_now = c2229.derive([], [], journal=[current], invocation_id="turn-3", **c2229.carry_inputs(record, catalog))
     assert set(c2229.statuses(blocked_now).values()) == {"missing"}
+
+
+def _parsed_reclaims_2229(raw_claims, catalog):
+    from coding_review_agent_loop.protocol_risk import _parse_semantic_risk_coverage_claims
+
+    return _parse_semantic_risk_coverage_claims(
+        raw_claims, context="risk_test_matrix_claims", expected_row_ids=c2229.ALL_ROWS, execution_catalog=catalog,
+    )
+
+
+def _raw_claim_2229(row_id, *refs):
+    return {
+        "row_id": row_id, "execution_refs": list(refs), "test_identifiers": ["tests/test_x.py::test_row"],
+        "test_locations": ["tests/test_x.py"], "workflow_path_claim": "path", "outcome_assertions": ["ok"],
+        "forbidden_effect_assertions": ["none"], "caveats": [], "test_level": "unit",
+    }
+
+
+@pytest.mark.parametrize("shape", ["duplicate", "empty-selectors", "absent-selectors", "bad-fact"])
+def test_a_degraded_reclaim_is_never_carried_forward_2229(shape) -> None:
+    """Matrix row `reclaim-overrides-prior`: a re-claim the parser drops still blocks carrying that row."""
+    catalog = c2229.round_two_catalog()
+    record = c2229.persisted_coder_record(c2229.derive(c2229.round_two_claims(), catalog), catalog)
+    current = c2229.observation("receiptnew", ref="turn-3:observation-1", turn="turn-3", command="tests/test_clean_1.py")
+    if shape == "duplicate":
+        raw = [_raw_claim_2229("row-clean-1", "turn-3:observation-1")] * 2
+    elif shape == "empty-selectors":
+        raw = [_raw_claim_2229("row-clean-1")]
+    elif shape == "absent-selectors":
+        raw = [{k: v for k, v in _raw_claim_2229("row-clean-1").items() if k != "execution_refs"}]
+    else:
+        raw = [{**_raw_claim_2229("row-clean-1", "turn-3:observation-1"), "outcome_assertions": "not-a-list"}]
+    parsed = _parsed_reclaims_2229(raw, [current])
+    assert parsed.claims == () and parsed.degradations
+    assert "row-clean-1" in parsed.attempted_row_ids
+    result = c2229.derive(parsed, [current], invocation_id="turn-3", **c2229.carry_inputs(record, (*catalog, current)))
+    statuses = c2229.statuses(result)
+    assert statuses["row-clean-1"] == "missing"
+    assert "carried-forward-claim" not in c2229.codes(result, "row-clean-1")
+    # Genuinely omitted rows stay eligible.
+    assert all(statuses[row] == "verified" for row in c2229.CLEAN_ROWS[1:])
+
+
+@pytest.mark.parametrize("raw", [[{"execution_refs": []}], [{"row_id": 7}], ["not-an-object"], "not-an-array"])
+def test_an_unattributed_dropped_claim_carries_nothing_2229(raw) -> None:
+    """Matrix row `reclaim-overrides-prior`: a dropped claim naming no row could target any row."""
+    catalog = c2229.round_two_catalog()
+    record = c2229.persisted_coder_record(c2229.derive(c2229.round_two_claims(), catalog), catalog)
+    parsed = _parsed_reclaims_2229(raw, [])
+    assert parsed.claims == () and parsed.unattributed_claim_attempt
+    result = c2229.derive(parsed, [], invocation_id="turn-3", **c2229.carry_inputs(record, catalog))
+    assert "verified" not in c2229.statuses(result).values()
+    assert not any(item.code == "carried-forward-claim" for item in result.diagnostics)
+
+
+def test_parsed_empty_claims_still_carry_every_row_2229() -> None:
+    """Control for the degraded-reclaim rule: an empty parsed array attempts nothing."""
+    catalog = c2229.round_two_catalog()
+    record = c2229.persisted_coder_record(c2229.derive(c2229.round_two_claims(), catalog), catalog)
+    parsed = _parsed_reclaims_2229([], [])
+    assert parsed.attempted_row_ids == () and not parsed.unattributed_claim_attempt
+    result = c2229.derive(parsed, [], invocation_id="turn-3", **c2229.carry_inputs(record, catalog))
+    assert all(c2229.statuses(result)[row] == "verified" for row in c2229.CLEAN_ROWS)

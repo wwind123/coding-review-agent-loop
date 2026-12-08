@@ -1924,3 +1924,65 @@ def test_followup_validation_carries_only_without_an_unsuperseded_failure_2229(
         citation.receipt_id != "turn-3:observation-99"
         for row in result.evidence.rows for citation in row.evidence_citations
     )
+
+
+@pytest.mark.parametrize("captured", ["failed", "timed_out", "none"])
+def test_a_failure_captured_by_the_correction_turn_vetoes_carry_forward_2229(tmp_path, monkeypatch, captured):
+    """Matrix row `carry-forward-later-failure`: the correction invocation's own receipts veto carrying."""
+    from agent_loop_helpers import patch_attr_in
+    import coding_review_agent_loop.validated_agent as validated_agent_module
+
+    plan_context = _census_plan_context()
+    prior_catalog = c2229.round_two_catalog()
+    prior = c2229.persisted_coder_record(c2229.derive(c2229.round_two_claims(), prior_catalog), prior_catalog)
+    journal = list(prior_catalog)
+    _text, parsed = _followup_2229(plan_context, [{
+        "row_id": "row-clean-1", "execution_refs": ["turn-3:observation-99"],
+        "test_identifiers": ["tests/test_x.py::test_row"], "test_locations": ["tests/test_x.py"],
+        "workflow_path_claim": "path", "outcome_assertions": ["ok"], "forbidden_effect_assertions": ["none"],
+        "caveats": [], "test_level": "unit",
+    }])
+    correction_text, _ = _followup_2229(plan_context, [])
+    asked = []
+
+    def correction(*_args, **_kwargs):
+        asked.append(True)
+        if captured != "none":
+            # The broker captures a new receipt during the correction turn.
+            journal.append(c2229.observation("receipt-correction", outcome=captured, turn="turn-3",
+                                             command="tests/test_other.py"))
+        return SimpleNamespace(text=correction_text)
+
+    patch_attr_in(monkeypatch, (validated_agent_module, response_validation_module), "run_agent_result", correction)
+    monkeypatch.setattr(response_validation_module, "stable_tracked_tree_snapshot", lambda _workdir: SimpleNamespace(
+        head=c2229.HEAD, tracked_digest=c2229.TREE, complete=True, stable=True, status_clean=True,
+    ))
+    monkeypatch.setattr(response_validation_module, "reconcile_test_observations",
+                        lambda observations, **_kwargs: SimpleNamespace(observations=tuple(observations)))
+
+    class _Runner:
+        latest_test_turn_id = "turn-3"
+
+        def local_test_observations(self):
+            return ()
+
+        def cumulative_reconciled_observations(self, **_kwargs):
+            return tuple(journal)
+
+    runner = _Runner()
+    carry = response_validation_module.coder_carry_forward_inputs(runner, prior, head_sha=c2229.HEAD, cwd=tmp_path)
+    assert carry is not None
+    _derived, result = response_validation_module._derive_authenticated_risk_evidence_for_coder(
+        parsed, approved_plan_context=plan_context, runner=runner, assigned_workdir=tmp_path, head_sha=c2229.HEAD,
+        config=SimpleNamespace(coder="claude", coder_test_command_timeout_seconds=1),
+        session_id="coder-session", reauthenticate_head=lambda: c2229.HEAD,
+        invocation_id="turn-3", _closed_execution_catalog=(), _journal_observations=(),
+        carry_forward=carry,
+    )
+    assert asked == [True]
+    statuses = {row.row_id: row.status for row in result.evidence.rows}
+    if captured == "none":
+        assert all(statuses[row] == "verified" for row in c2229.CLEAN_ROWS)
+    else:
+        assert "verified" not in statuses.values()
+        assert not any(item.code == "carried-forward-claim" for item in result.diagnostics)

@@ -265,6 +265,12 @@ class SemanticRiskCoverageClaims:
     # Exact row ID of each unapproved-claim record, paired with the record
     # itself, because the record's observed preview is bounded.
     unapproved_claim_row_ids: tuple[tuple[ParseDegradation, str], ...] = ()
+    # Every row this response tried to claim, including copies the parser
+    # dropped (duplicate, empty selectors, bad facts), and whether some
+    # dropped claim names no row at all.  Parser-owned, never in
+    # ``to_payload``; carry-forward (#2229) never inherits an attempted row.
+    attempted_row_ids: tuple[str, ...] = ()
+    unattributed_claim_attempt: bool = False
 
     @property
     def rows(self) -> tuple[SemanticRiskCoverageClaim, ...]:
@@ -1705,7 +1711,7 @@ def derive_risk_test_matrix_evidence(
         prior_head=prior_head,
         prior_round=prior_round,
         carry_forward_journal=carry_forward_journal,
-        unclaimed_row_ids=enforceable_row_ids - set(claim_by_row),
+        unclaimed_row_ids=_carry_eligible_row_ids(claims, enforceable_row_ids, claim_by_row),
         current_head=current_head,
         current_tree_digest=current_tree_digest,
         checkout_authenticated=not (checkout_head_mismatch or checkout_tree_unavailable),
@@ -1986,6 +1992,18 @@ def _observation_is_census_limited(observation: object) -> bool:
     from .fixture_census import observation_is_census_limited
 
     return observation_is_census_limited(observation)
+
+
+def _carry_eligible_row_ids(claims: object, enforceable_row_ids: set[str], claim_by_row: Mapping[str, object]) -> set[str]:
+    """Rows the response genuinely omitted (#2229).
+
+    A row the response tried to re-claim is never carried, even when the
+    parser dropped every copy of that claim; a dropped claim that names no
+    row at all could have targeted any row, so nothing carries.
+    """
+    if getattr(claims, "unattributed_claim_attempt", False):
+        return set()
+    return enforceable_row_ids - set(claim_by_row) - set(getattr(claims, "attempted_row_ids", ()) or ())
 
 
 def _carried_rows(
@@ -3740,7 +3758,9 @@ def _parse_semantic_risk_coverage_claims(
             observed=_json_type_label(value),
             outcome=CLAIM_DROPPED_OUTCOME,
         ))
-        return SemanticRiskCoverageClaims((), degradations=tuple(degradations))
+        return SemanticRiskCoverageClaims(
+            (), degradations=tuple(degradations), unattributed_claim_attempt=True,
+        )
     if len(value) > SEMANTIC_RISK_CLAIMS_MAX_ROWS:
         raise AgentLoopError(
             f"{context} exceeds the {SEMANTIC_RISK_CLAIMS_MAX_ROWS}-row bound."
@@ -3751,12 +3771,16 @@ def _parse_semantic_risk_coverage_claims(
     # Count admissible row IDs first, so a duplicated row drops every copy
     # rather than keeping whichever happened to come first (#926).
     row_counts: dict[str, int] = {}
+    attempted: dict[str, None] = {}
+    unattributed = False
     for raw_claim in value:
         candidate = raw_claim.get("row_id") if isinstance(raw_claim, dict) else None
         if not isinstance(candidate, str):
+            unattributed = True
             continue
         # Same normalization as ``_expect_non_empty_string``.
         candidate = candidate.strip()
+        attempted[candidate] = None
         if allowed_rows is None or candidate in allowed_rows:
             row_counts[candidate] = row_counts.get(candidate, 0) + 1
     for index, raw_claim in enumerate(value):
@@ -4050,6 +4074,8 @@ def _parse_semantic_risk_coverage_claims(
         dropped_row_ids=tuple(dropped_row_ids),
         degradations=tuple(degradations),
         unapproved_claim_row_ids=tuple(unapproved_claim_row_ids),
+        attempted_row_ids=tuple(attempted),
+        unattributed_claim_attempt=unattributed,
     )
 
 

@@ -442,7 +442,7 @@
         "retained_driver_lookup_sites": []
       },
       "SemanticRiskCoverageClaims": {
-        "sha256": "ddf5997ee144493bb4fb09997bb56d63c5e11d66be97d14ef02965017f9b0b2a",
+        "sha256": "cdfe68b56ae40181040d3dd43eac997aae5542bfec8952557cfdf98fafa59238",
         "original_lines": [
           1069,
           1100
@@ -2698,7 +2698,7 @@
         "retained_driver_lookup_sites": []
       },
       "derive_risk_test_matrix_evidence": {
-        "sha256": "aa2683a9a94b7135d23499cee09b0d7ea381a62202b2418c90e496f650516d17",
+        "sha256": "6948db115c60c4feea11f3aae28f787231be44ed2321ab8f627e0d9a0cdceed8",
         "original_lines": [
           2752,
           3120
@@ -3875,7 +3875,7 @@
         "retained_driver_lookup_sites": []
       },
       "_parse_semantic_risk_coverage_claims": {
-        "sha256": "a5d1433305c8c6a7958101b869e30f086ab552682b589ef1de5144d315d75ffc",
+        "sha256": "a9ec28147c885887ece5e611fc0f7c8e9dff3b88bba503370bbd449a41d9dc4b",
         "original_lines": [
           4763,
           5183

@@ -137,7 +137,7 @@ def derive(claims, catalog, *, journal=None, rows=ALL_ROWS, head=HEAD, tree=TREE
            clean=True, invocation_id="turn-2", **carry):
     return derive_risk_test_matrix_evidence(
         matrix=matrix_payload(rows),
-        claims=SemanticRiskCoverageClaims(tuple(claims)),
+        claims=claims if isinstance(claims, SemanticRiskCoverageClaims) else SemanticRiskCoverageClaims(tuple(claims)),
         observations=tuple(catalog if journal is None else journal),
         execution_catalog=tuple(catalog),
         invocation_id=invocation_id,

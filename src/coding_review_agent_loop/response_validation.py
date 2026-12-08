@@ -463,7 +463,32 @@ def coder_carry_forward_inputs(
         "prior_head": head_sha,
         "prior_round": getattr(metadata, "round_number", None),
         "carry_forward_journal": journal,
+        # Kept (outside ``_CARRY_FORWARD_KEYS``) so the journal can be rebuilt
+        # after a correction turn that captured new receipts.
+        "prior_local_test_evidence": getattr(metadata, "local_test_evidence", None),
     }
+
+
+def _refreshed_carry_forward(
+    carry_forward: Mapping[str, object] | None, runner: Runner, *, head_sha: str | None, cwd: Path,
+) -> Mapping[str, object] | None:
+    """Rebuild the carry journal after the correction invocation (#2229).
+
+    A receipt the correction turn captured (for example a new failure) must
+    veto carrying, so the cumulative journal is rebuilt from every live
+    observation.  The closed selector catalog is untouched.  A rebuild that
+    fails carries nothing.
+    """
+    if carry_forward is None:
+        return None
+    try:
+        journal = runner.cumulative_reconciled_observations(
+            current_head=head_sha, cwd=cwd,
+            prior_local_test_evidence=carry_forward.get("prior_local_test_evidence"),  # type: ignore[arg-type]
+        )
+    except Exception:  # noqa: BLE001 - carry-forward fails closed
+        return None
+    return {**carry_forward, "carry_forward_journal": tuple(journal)}
 
 
 _CARRY_FORWARD_KEYS = frozenset({
@@ -556,7 +581,8 @@ def _derive_authenticated_risk_evidence_for_coder(
     ``carry_forward`` (issue #2229) holds the previous same-head coder
     record's ``prior_risk_evidence``, ``prior_risk_diagnostics``,
     ``prior_head`` and ``prior_round`` plus the cumulative reconciled
-    ``carry_forward_journal``; it is forwarded unchanged through correction.
+    ``carry_forward_journal``; after a correction invocation the journal is
+    rebuilt so receipts that turn captured can veto carrying.
     """
     if approved_plan_context is None or not approved_plan_context.matrix_available:
         return parsed, None
@@ -691,6 +717,9 @@ def _derive_authenticated_risk_evidence_for_coder(
             correction_error = None
         if corrected is not None:
             corrected_head = reauthenticate_head()
+            carry_forward = _refreshed_carry_forward(
+                carry_forward, runner, head_sha=corrected_head or head_sha, cwd=assigned_workdir,
+            )
             if corrected_head == head_sha:
                 corrected_parsed, corrected_result = _derive_authenticated_risk_evidence_for_coder(
                     corrected,
