@@ -416,6 +416,27 @@ def _parse_fresh_correction_claims(
                 ),
             ),
         )
+    # A re-claim the parser dropped from the original response (#2229) stays
+    # barred from carry-forward even when the correction omits that row, and
+    # an unattributed dropped original claim still carries nothing.  A claim
+    # that survived parsing is the correction's to replace or withdraw.
+    original_attempted = (
+        tuple(
+            row_id for row_id in original_claims.attempted_row_ids
+            if row_id not in {claim.row_id for claim in original_claims.claims}
+        )
+        if original_claims is not None else ()
+    )
+    original_unattributed = (
+        original_claims.unattributed_claim_attempt if original_claims is not None else False
+    )
+    if original_attempted or original_unattributed:
+        claims = claims or SemanticRiskCoverageClaims()
+        claims = dataclasses_replace(
+            claims,
+            attempted_row_ids=tuple(dict.fromkeys((*original_attempted, *claims.attempted_row_ids))),
+            unattributed_claim_attempt=original_unattributed or claims.unattributed_claim_attempt,
+        )
     return dataclasses_replace(
         original,
         risk_test_matrix_claims=claims,
@@ -427,8 +448,72 @@ def _parse_fresh_correction_claims(
 _NON_ACTIONABLE_RISK_DIAGNOSTICS = frozenset({
     "missing-claim",
     "unsuperseded-journal-failure",
+    # Issue #2229: re-selecting a census-limited receipt cannot make it
+    # admissible, and a carried row needs no new claim.
+    "census-limited-execution",
+    "carried-forward-claim",
     UNAPPROVED_ROW_CLAIM_DIAGNOSTIC,
     DEGRADED_ROW_CLAIM_DIAGNOSTIC,
+})
+
+
+def coder_carry_forward_inputs(
+    runner: Runner, metadata: object, *, head_sha: str | None, cwd: Path,
+) -> dict[str, object] | None:
+    """Carry-forward inputs from the previous coder record bound to ``head_sha`` (#2229).
+
+    ``None`` (carry nothing) when the record is absent, bound to another head,
+    has no derived evidence, or the cumulative journal cannot be built.
+    """
+    try:
+        if (
+            metadata is None or not head_sha or getattr(metadata, "role", None) != "coder"
+            or getattr(metadata, "subject", None) != head_sha
+            or not isinstance(getattr(metadata, "risk_test_matrix_evidence", None), Mapping)
+        ):
+            return None
+        journal = runner.cumulative_reconciled_observations(
+            current_head=head_sha, cwd=cwd,
+            prior_local_test_evidence=getattr(metadata, "local_test_evidence", None),
+        )
+    except Exception:  # noqa: BLE001 - carry-forward fails closed
+        return None
+    return {
+        "prior_risk_evidence": metadata.risk_test_matrix_evidence,  # type: ignore[attr-defined]
+        "prior_risk_diagnostics": tuple(getattr(metadata, "risk_test_matrix_diagnostics", ()) or ()),
+        "prior_head": head_sha,
+        "prior_round": getattr(metadata, "round_number", None),
+        "carry_forward_journal": journal,
+        # Kept (outside ``_CARRY_FORWARD_KEYS``) so the journal can be rebuilt
+        # after a correction turn that captured new receipts.
+        "prior_local_test_evidence": getattr(metadata, "local_test_evidence", None),
+    }
+
+
+def _refreshed_carry_forward(
+    carry_forward: Mapping[str, object] | None, runner: Runner, *, head_sha: str | None, cwd: Path,
+) -> Mapping[str, object] | None:
+    """Rebuild the carry journal after any correction invocation (#2229).
+
+    A receipt the correction turn captured (for example a new failure) must
+    veto carrying, so the cumulative journal is rebuilt from every live
+    observation.  The closed selector catalog is untouched.  A rebuild that
+    fails carries nothing.
+    """
+    if carry_forward is None:
+        return None
+    try:
+        journal = runner.cumulative_reconciled_observations(
+            current_head=head_sha, cwd=cwd,
+            prior_local_test_evidence=carry_forward.get("prior_local_test_evidence"),  # type: ignore[arg-type]
+        )
+    except Exception:  # noqa: BLE001 - carry-forward fails closed
+        return None
+    return {**carry_forward, "carry_forward_journal": tuple(journal)}
+
+
+_CARRY_FORWARD_KEYS = frozenset({
+    "prior_risk_evidence", "prior_risk_diagnostics", "prior_head", "prior_round", "carry_forward_journal",
 })
 
 
@@ -502,6 +587,7 @@ def _derive_authenticated_risk_evidence_for_coder(
     _closed_execution_catalog: Sequence[object] | None = None,
     _journal_observations: Sequence[object] | None = None,
     _correction_attempted: bool = False,
+    carry_forward: Mapping[str, object] | None = None,
 ) -> tuple[StructuredIssueImplementation | StructuredCoderFollowup, DerivedRiskEvidenceResult | None]:
     """Attach canonical evidence only after the PR head is authenticated.
 
@@ -512,6 +598,13 @@ def _derive_authenticated_risk_evidence_for_coder(
     that boundary stable across the one permitted post-authentication repair
     continuation, whose own broker observations must not silently become
     selectors for the original response.
+
+    ``carry_forward`` (issue #2229) holds the previous same-head coder
+    record's ``prior_risk_evidence``, ``prior_risk_diagnostics``,
+    ``prior_head`` and ``prior_round`` plus the cumulative reconciled
+    ``carry_forward_journal``; after every correction invocation, including
+    one that raises, returns an invalid response or loses the head, the
+    journal is rebuilt so receipts that turn captured can veto carrying.
     """
     if approved_plan_context is None or not approved_plan_context.matrix_available:
         return parsed, None
@@ -589,6 +682,7 @@ def _derive_authenticated_risk_evidence_for_coder(
         authenticated_tree_clean=authenticated_tree_clean,
         expected_identity=identity,
         execution_owner=approved_plan_context.risk_test_matrix_execution_owner,
+        **{key: value for key, value in (carry_forward or {}).items() if key in _CARRY_FORWARD_KEYS},
     )
     # A dropped unapproved-row claim (#920) is an audit record, not something
     # a correction may relabel onto another row, so it never triggers or
@@ -643,8 +737,15 @@ def _derive_authenticated_risk_evidence_for_coder(
             correction_error = f"semantic correction unavailable: {type(exc).__name__}"
         else:
             correction_error = None
+        # Every correction invocation may have captured receipts, whether or
+        # not it produced a usable claim set, so the carry journal is always
+        # rebuilt before anything is derived again (#2229).
+        original_carry = carry_forward
         if corrected is not None:
             corrected_head = reauthenticate_head()
+            carry_forward = _refreshed_carry_forward(
+                carry_forward, runner, head_sha=corrected_head or head_sha, cwd=assigned_workdir,
+            )
             if corrected_head == head_sha:
                 corrected_parsed, corrected_result = _derive_authenticated_risk_evidence_for_coder(
                     corrected,
@@ -656,6 +757,7 @@ def _derive_authenticated_risk_evidence_for_coder(
                     _closed_execution_catalog=closed_catalog,
                     _journal_observations=journal_observations,
                     _correction_attempted=True,
+                    carry_forward=carry_forward,
                 )
                 if corrected_result is not None and any(
                     diagnostic.code not in _NON_ACTIONABLE_RISK_DIAGNOSTICS
@@ -689,6 +791,7 @@ def _derive_authenticated_risk_evidence_for_coder(
                     _closed_execution_catalog=closed_catalog,
                     _journal_observations=journal_observations,
                     _correction_attempted=True,
+                    carry_forward=carry_forward,
                 )
                 if raced_result is not None:
                     # A remote-head race terminates correction.  Even if the
@@ -736,6 +839,31 @@ def _derive_authenticated_risk_evidence_for_coder(
                     )
                 return raced_parsed, raced_result
             correction_error = "semantic correction was discarded because the authenticated PR head changed"
+            # The head could not be re-authenticated, so nothing is carried.
+            carry_forward = None
+        else:
+            carry_forward = _refreshed_carry_forward(
+                carry_forward, runner, head_sha=head_sha, cwd=assigned_workdir,
+            )
+        if original_carry is not None:
+            # The original result carried rows against the pre-correction
+            # journal; rebuild it so a receipt the failed correction captured
+            # still vetoes carrying.  The closed catalog is unchanged.
+            _, rederived = _derive_authenticated_risk_evidence_for_coder(
+                parsed,
+                approved_plan_context=approved_plan_context,
+                runner=runner,
+                assigned_workdir=assigned_workdir,
+                head_sha=head_sha,
+                invocation_id=bound_invocation_id,
+                assigned_worktree_head=assigned_worktree_head,
+                _closed_execution_catalog=closed_catalog,
+                _journal_observations=journal_observations,
+                _correction_attempted=True,
+                carry_forward=carry_forward,
+            )
+            if rederived is not None:
+                result = rederived
         diagnostic = PostAuthClaimDiagnostic(
             actionable[0].row_id if actionable else "risk-test-matrix",
             "semantic-correction-exhausted",

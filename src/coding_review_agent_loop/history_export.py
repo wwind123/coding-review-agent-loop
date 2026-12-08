@@ -321,6 +321,7 @@ def recognize_diagnostic(body: str) -> RecognizedDiagnostic | None:
         for opening, reason in (
             (r"^PR #[1-9][0-9]* is stalled on evidence only at head ", "pr-evidence-stall"),
             (r"^PR #[1-9][0-9]* is frozen at head ", "pr-evidence-freeze"),
+            (r"^PR #[1-9][0-9]* is blocked only by census-limited fixture evidence at head ", "pr-census-only"),
         ):
             if re.match(opening, message):
                 return RecognizedDiagnostic(

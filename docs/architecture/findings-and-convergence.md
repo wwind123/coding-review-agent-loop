@@ -348,11 +348,10 @@ the non-array citation diagnosis read back from that record
 (`durable_citation_diagnosis`: its persisted `test_observation_degradations`
 and the tool-owned `uncited_acquisition_receipts` count the loop writes on the
 coder record from the frozen original acquisition catalog, before evidence
-bounding, so re-ask-turn receipts never count and evicted rows are never lost),
+bounding, so re-ask-turn receipts never count),
 so a resumed stop renders the same section as the live one, the
 newest `Approach alternative:` excerpt at the stop head
-(`review_step_back.pr_approach_alternative_at_head`, selected even after later
-reviews of that head), and the child-plan supersession route for a PR bound to
+(`review_step_back.pr_approach_alternative_at_head`), and the child-plan supersession route for a PR bound to
 a planning child (#985).
 
 **Evidence-only section** (#2215). `_pr_evidence_only_section` lists each
@@ -361,19 +360,22 @@ tags are unsatisfied at the stop head, no other obligation is open, and
 `authoritative_clean_check_board` proves the current-head board clean. Deferred
 stops re-render when raised (details in [planning](planning.md)).
 
+**Census-only stop** (#2229). `pr_census_stop` stops at the first review whose
+evidence-only ledger qualifies and whose unsatisfied rows' only substantive
+diagnostic is `census-limited-execution`, in any `--pr-human-evidence` mode.
+At an unchanged head and tree, prior verified and census-limited rows carry
+forward (`carried-forward-claim`) unless an unsuperseded failure exists.
+
 **Legacy step-back fields are inert.** `round_metadata` still decodes
 `step_back_entries` and `step_back_status` (absent, valid or invalid) without
 error, and PR coder records keep writing `step_back_entries` purely as an audit
 record that history export's `step_backs` metric counts. No PR decision reads
-them: not the detector, the step-back trigger or its suppression, the sweep, the
-approach-alternative excerpt, or any degraded-history log. A static AST guard in
+them. A static AST guard in
 `tests/test_no_progress.py` forbids attribute loads of those fields and the
 retired entry readers in `pr_loop.py`, `pr_loop_support.py` and
-`no_progress.py` while allowing the writer keyword. The retired flags
-`--pr-step-back-rounds`, `--pr-step-back-line-window`,
-`--pr-non-convergence-rounds` and `--sub-item-stall-rounds` were removed
-(#2162); since #2191 no hidden registration remains, and argparse rejects
-each as an unrecognized argument (exit 2).
+`no_progress.py` while allowing the writer keyword. Argparse rejects the
+retired `--pr-step-back-rounds`, `--pr-step-back-line-window`,
+`--pr-non-convergence-rounds` and `--sub-item-stall-rounds` (#2162, #2191).
 
 **Plan no-progress stop** (same `--no-progress-rounds` K; #2098, stage 2 of
 #2067). It reuses `no_progress_decision`, replacing the plan step-back

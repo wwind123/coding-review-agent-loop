@@ -389,9 +389,11 @@ from .risk_coverage_map import (
     extract_coverage_map_section,
     render_coverage_map,
 )
+from .pr_census_stop import census_limitation_context, census_only_stop_decision
 from .response_validation import (
     _current_test_turn_observations,
     _derive_authenticated_risk_evidence_for_coder,
+    coder_carry_forward_inputs,
     final_risk_coverage_assessment,
     _build_requirements_context,
     _surfaced_reviewer_requirement_ids,
@@ -2311,6 +2313,13 @@ def run_pr_loop(
                 runner, config=config, pr_number=pr_number, exc=exc,
                 round_number=round_number, post_comment=post_pr_comment,
             )
+
+        def stop_if_census_only(checks: object, *, round_number: int, head_sha: str | None, items: object) -> None:
+            if (census_stop := census_only_stop_decision(
+                runner, config, pr_number=pr_number, head_sha=head_sha, approved_plan_context=approved_plan_context,
+                open_items=items, pr_checks=checks, signed_references=current_signed_references(),  # type: ignore[arg-type]
+            )) is not None:
+                stop_for_human_decision(census_stop, round_number=round_number)
 
         live_evidence_requirements = []
         unchanged_head_approvals = {}
@@ -8826,6 +8835,12 @@ def run_pr_loop(
                     ),
                     round_number=round_number,
                 )
+            if round_number == allowed_rounds and not conflicted:
+                # Census-only stop (#2229) before the generic round-limit error.
+                if pr_checks is None:
+                    pr_checks = get_pr_checks(runner, config=config, metadata=pr_metadata)
+                    pr_checks = intermediate_managed_checks(pr_checks) if managed_ci_active(pr_metadata) else pr_checks
+                stop_if_census_only(pr_checks, round_number=round_number, head_sha=pr_metadata.head_sha, items=unresolved_items)
             if round_number == allowed_rounds:
                 raise AgentLoopError(
                     _round_limit_diagnostic(
@@ -8935,6 +8950,8 @@ def run_pr_loop(
                         runner, config=config, pr_number=pr_number,
                         body=_format_pr_checks_comment(pr_number, "failing", details),
                     )
+            if not has_merge_conflict_item:  # census-only stop (#2229), independent of freeze
+                stop_if_census_only(pr_checks, round_number=round_number, head_sha=pr_metadata.head_sha, items=unresolved_items)
             # Evidence-only stall (#1324): decided after the check snapshot and
             # CI reconciliation above, before any coder invocation.  Not
             # evaluated on the merge-conflict path, which makes no check calls.
@@ -9102,6 +9119,7 @@ def run_pr_loop(
                     finding_history=finding_history_view,
                     classifiable_item_ids=tuple(item.item_id for item in coder_followup_items),
                     local_test_failure_context=_local_test_failure_context(runner, config),
+                    census_limitation_context=census_limitation_context(latest_coder_metadata, head_sha=pr_metadata.head_sha),
                 )
                 _log_coder_followup_dispatch(config, round_number, coder_name, coder_followup_items)
             else:
@@ -9127,6 +9145,7 @@ def run_pr_loop(
                     finding_history=finding_history_view,
                     classifiable_item_ids=tuple(item.item_id for item in coder_followup_items),
                     local_test_failure_context=_local_test_failure_context(runner, config),
+                    census_limitation_context=census_limitation_context(latest_coder_metadata, head_sha=pr_metadata.head_sha),
                 )
                 _log_coder_followup_dispatch(config, round_number, coder_name, coder_followup_items)
             repair_unresolved_item_ids = tuple(
@@ -9418,6 +9437,9 @@ def run_pr_loop(
                             invocation_id=coder_response.acquisition_test_turn_id,
                             _closed_execution_catalog=coder_response.acquisition_test_observations,
                             _journal_observations=coder_response.acquisition_test_observations,
+                            carry_forward=coder_carry_forward_inputs(  # same-head carry (#2229)
+                                runner, latest_coder_metadata, head_sha=updated_pr_context.metadata.head_sha,
+                                cwd=active_workdir(config)),
                             assigned_worktree_head=assigned_worktree_head_after_followup,
                             reauthenticate_head=lambda: get_observed_pr_review_context(
                                 runner, config=config, pr_number=pr_number

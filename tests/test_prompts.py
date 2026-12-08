@@ -7937,3 +7937,44 @@ def test_filing_claim_guidance_is_mode_independent_in_review_prompts_2208(tmp_pa
 def test_ignore_mode_pr_followup_guidance_has_no_filing_claims_2208(tmp_path):
     config = make_config(tmp_path, approved_followups="ignore")
     assert _FILING_SENTENCE not in _build_followup_guidance(config)
+
+
+# --- #2229: census-limited prompt section --------------------------------------------
+
+def test_both_followup_builders_render_the_census_section_outside_the_failure_block_2229(tmp_path):
+    """Matrix row `stop-names-glob` (both prompt builders, including a resumed process)."""
+    from types import SimpleNamespace
+
+    import census_2229_helpers as c2229
+    from coding_review_agent_loop.local_test_evidence import LocalTestEvidence, bounded_evidence_for_round
+    from coding_review_agent_loop.pr_census_stop import census_limitation_context
+    from coding_review_agent_loop.pr_loop_support import local_test_failure_context
+    from coding_review_agent_loop.round_metadata import PostedRoundMetadata
+
+    receipt = c2229.observation("receiptredis", fixture=c2229.census_limited_record())
+    restored = PostedRoundMetadata(
+        flow="pr", role="coder", agent="Claude", round_number=3, subject=c2229.HEAD,
+        local_test_evidence=bounded_evidence_for_round(LocalTestEvidence(observations=(receipt,))),
+    )
+    config = make_config(tmp_path)
+    # Resumed process: no in-memory reconciliation, only the restored record.
+    resumed_runner = SimpleNamespace(last_reconciled_local_test_evidence=None, rerun_catalog=None)
+    failure_block = local_test_failure_context(resumed_runner, config)
+    assert failure_block == ""
+    census = census_limitation_context(restored, head_sha=c2229.HEAD)
+    assert census
+    block = "Unsuperseded local failures:\nExact rerun: `agent-loop run-tests --rerun receipt-f`"
+    for builder in (build_followup_prompt, build_same_pr_followup_prompt):
+        prompt = builder(77, 2, "review text", config, local_test_failure_context=block,
+                         census_limitation_context=census)
+        assert prompt.index(block) < prompt.index("Census-limited local evidence:")
+        section = prompt[prompt.index("Census-limited local evidence:"):]
+        section = section[: section.index("review")]
+        assert "--rerun" not in section and "receiptre" in section
+        assert f"--fixture-foreign-scope '{c2229.TMUX_GLOB}'" in section
+        resumed = builder(77, 2, "review text", config, local_test_failure_context=failure_block,
+                          census_limitation_context=census)
+        assert "Census-limited local evidence:" in resumed and "--rerun" not in resumed.split(
+            "Census-limited local evidence:", 1)[1].split("review text", 1)[0]
+        assert builder(77, 2, "review text", config) == builder(
+            77, 2, "review text", config, census_limitation_context="")

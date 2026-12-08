@@ -396,6 +396,10 @@ def _renderer_fixtures():
              [("OpenAI Codex", {"requirement_id": "r1", "role": "human-only"})], "Claude"), {},
             "Signed-source classification remained conflicting",
         ),
+        ("pr_census_stop", "render_census_only_stop"): (
+            (77, "a" * 40, {"row-a": "stale/unverified"}, ["- comm=sleep pid=1 ppid=0 cgroup=/x.scope"]), {},
+            "PR #77 is blocked only by census-limited fixture evidence at head ",
+        ),
     }
 
 

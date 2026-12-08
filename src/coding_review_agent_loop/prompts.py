@@ -3767,6 +3767,7 @@ def build_followup_prompt(
     finding_history: FindingHistoryView | None = None,
     classifiable_item_ids: Sequence[str] | None = None,
     local_test_failure_context: str = "",
+    census_limitation_context: str = "",
 ) -> str:
     config = prompt_support._with_architecture_context(config, architecture_context)
     reviewer_name = prompt_support.format_agent_list(reviewers(config))
@@ -3788,7 +3789,7 @@ Do not create a new PR.
 {human_requirements_context.block}{prompt_support._coder_human_requirements_guidance(human_requirements_context, response_kind="coder_followup", reviewer_owned_requirement_ids=reviewer_owned_requirement_ids, superseded_requirement_ids=superseded_requirement_ids)}
 {prompt_support._architecture_impact_guidance(required=True, config=config)}
 {prompt_support._architecture_context_block(config, protected_context=(human_requirements_context.block, approved_plan_context and _approved_plan_review_context_block(approved_plan_context, max_chars=None) or ""))}
-{prompt_support._memory_block(memory, config, include_runtime=True)}{_local_test_failure_block(local_test_failure_context)}
+{prompt_support._memory_block(memory, config, include_runtime=True)}{_local_test_failure_block(local_test_failure_context)}{_local_test_failure_block(census_limitation_context)}
 
 {reviewer_name} review:
 
@@ -3838,6 +3839,7 @@ def build_same_pr_followup_prompt(
     finding_history: FindingHistoryView | None = None,
     classifiable_item_ids: Sequence[str] | None = None,
     local_test_failure_context: str = "",
+    census_limitation_context: str = "",
 ) -> str:
     config = prompt_support._with_architecture_context(config, architecture_context)
     reviewer_name = prompt_support.format_agent_list(reviewers(config))
@@ -3860,7 +3862,7 @@ same PR. Do not create a new PR.
 {human_requirements_context.block}{prompt_support._coder_human_requirements_guidance(human_requirements_context, response_kind="coder_followup", reviewer_owned_requirement_ids=reviewer_owned_requirement_ids, superseded_requirement_ids=superseded_requirement_ids)}
 {prompt_support._architecture_impact_guidance(required=True, config=config)}
 {prompt_support._architecture_context_block(config, protected_context=(human_requirements_context.block, approved_plan_context and _approved_plan_review_context_block(approved_plan_context, max_chars=None) or ""))}
-{prompt_support._memory_block(memory, config, include_runtime=True)}{_local_test_failure_block(local_test_failure_context)}
+{prompt_support._memory_block(memory, config, include_runtime=True)}{_local_test_failure_block(local_test_failure_context)}{_local_test_failure_block(census_limitation_context)}
 
 Same-PR follow-ups:
 

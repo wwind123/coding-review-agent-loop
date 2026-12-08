@@ -410,7 +410,11 @@ def test_coder_post_auth_diagnostics_and_correction_routing_are_unchanged():
     # The same single non-actionable code as before #2217, so no correction re-ask fires.
     assert {d.code for d in result.diagnostics} == {"unsuperseded-journal-failure"}
     assert "unsuperseded-journal-failure" in _NON_ACTIONABLE_RISK_DIAGNOSTICS
-    assert len(_NON_ACTIONABLE_RISK_DIAGNOSTICS) == 4
+    # #2229 added the two informational codes; both are non-actionable too.
+    assert _NON_ACTIONABLE_RISK_DIAGNOSTICS == frozenset({
+        "unsuperseded-journal-failure", "degraded-row-claim", "missing-claim", "unapproved-row-claim",
+        "census-limited-execution", "carried-forward-claim",
+    })
     # The waiver classification reads the persisted capture classification only.
     payload = capture_classification_payload(result, head_sha=HEAD)
     assert "journal-failure" in payload["rows"]["row-a"]["disqualifiers"]

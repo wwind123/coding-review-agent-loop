@@ -1610,3 +1610,441 @@ def test_round_start_defers_only_when_every_tagged_row_is_unsatisfied(tmp_path, 
     assert NO_PROGRESS_PREFIX_TEXT not in str(stopped.value)
     assert "scripted agent output exhausted" in str(stopped.value)
     assert _codex_count(runner) == reviews_before + 1  # round 4 was reviewed
+
+
+# --- #2229: census-only early stop and same-head carry-forward ------------------------
+
+import census_2229_helpers as c2229  # noqa: E402
+from coding_review_agent_loop import pr_census_stop  # noqa: E402
+from coding_review_agent_loop.config import AgentLoopConfig  # noqa: E402
+from coding_review_agent_loop.protocol_risk import substantive_row_diagnostics  # noqa: E402
+
+_HEAD_2229 = "6367c48dd193d56ea7b0baad25b19455e529f5ee"
+_ADVISORY_2229 = AgentLoopConfig.__dataclass_fields__["pr_human_evidence"].default
+
+
+def _census_plan_context():
+    matrix = parse_risk_test_matrix(c2229.matrix_payload())
+    identity = risk_test_matrix_identity(matrix)
+    return execution_policy.make_approved_plan_context(
+        "Approved plan.\n\n" + render_risk_test_matrix_section(matrix),
+        source_locator="test approved plan",
+        risk_test_matrix_contract_version=1,
+        risk_test_matrix_payload=matrix.to_payload(),
+        risk_test_matrix_changes_payload=(),
+        risk_test_matrix_identity=identity,
+        risk_test_matrix_boundary_digest=identity,
+    )
+
+
+def _census_turn_2229(turn_id, plan_context, claim_rows, *, addressed, remaining):
+    observations, claims = [], []
+    for index, row_id in enumerate(claim_rows, 1):
+        observation = c2229.observation(
+            f"{turn_id}-receipt-{index}", ref=f"{turn_id}:observation-{index}", turn=turn_id, head=_HEAD_2229,
+            digest="tree-current", command=f"tests/test_{row_id}.py",
+            fixture=c2229.census_limited_record() if row_id == c2229.REDIS_ROW else None,
+        )
+        observations.append(observation)
+        claims.append({
+            "row_id": row_id, "execution_refs": [observation.execution_ref],
+            "test_identifiers": [f"tests/test_{row_id}.py::test_row"], "test_locations": [f"tests/test_{row_id}.py"],
+            "workflow_path_claim": "agent-loop pr follow-up", "outcome_assertions": ["The row test passed."],
+            "forbidden_effect_assertions": ["No stale head was merged."], "caveats": [], "test_level": "integration",
+        })
+    raw = structured_coder_followup(addressed_items=list(addressed), remaining_items=list(remaining),
+                                    summary="Re-ran the row tests.")
+    payload, end = json.JSONDecoder().raw_decode(raw)
+    payload["risk_test_matrix_claims"] = claims
+    text = json.dumps(payload) + raw[end:]
+    parsed = validate_structured_coder_followup(
+        text, required_architecture_impact_contract=1,
+        delivered_risk_test_matrix=plan_context.risk_test_matrix_payload,
+        delivered_risk_test_matrix_identity=plan_context.risk_test_matrix_identity,
+        required_risk_test_matrix_contract=1,
+        delivered_risk_test_matrix_row_ids=plan_context.risk_test_matrix_expected_row_ids,
+        execution_catalog=tuple(observations),
+    )
+    assert parsed is not None
+    return observations, ValidatedAgentResponse(
+        text=text, session_id="coder-session", marker_value=parsed,
+        acquisition_test_turn_id=turn_id, acquisition_test_observations=tuple(observations),
+    )
+
+
+def _run_census_loop(tmp_path, monkeypatch, *, reviews, turns, mode=None, expected_error=None, **overrides):
+    """Drive run_pr_loop at an unchanged head; each turn is ``(claim_rows, addressed, remaining)``."""
+    plan_context = _census_plan_context()
+    runner = FakeRunner(codex_outputs=list(reviews))
+    config = _config(tmp_path, **overrides)
+    if mode is not None:
+        config = dataclasses.replace(config, pr_human_evidence=mode)
+    remaining_turns = list(enumerate(turns, start=1))
+    real_validated_agent = pr_loop_module._run_validated_agent
+
+    def fake_validated_agent(*args, **kwargs):
+        if kwargs.get("role") != "coder":
+            return real_validated_agent(*args, **kwargs)
+        number, (claim_rows, addressed, remaining) = remaining_turns.pop(0)
+        runner.simulate_agent_turn(config, config.claude_dir, head=None)
+        observations, response = _census_turn_2229(
+            f"coder-turn-{number}", plan_context, claim_rows, addressed=addressed, remaining=remaining,
+        )
+        runner._local_test_observations.extend(observations)
+        return response
+
+    monkeypatch.setattr(pr_loop_module, "_run_validated_agent", fake_validated_agent)
+    monkeypatch.setattr(response_validation_module, "stable_tracked_tree_snapshot", lambda _workdir: SimpleNamespace(
+        head=_HEAD_2229, tracked_digest="tree-current", complete=True, stable=True, status_clean=True,
+    ))
+    monkeypatch.setattr(pr_loop_module, "_read_assigned_workdir_head", lambda *_a, **_k: _HEAD_2229)
+    monkeypatch.setattr(response_validation_module, "reconcile_test_observations",
+                        lambda observations, **_kwargs: SimpleNamespace(observations=tuple(observations)))
+    # The fake snapshot carries no file digests; the cumulative journal keeps
+    # the recorded attribution, exactly like the catalog above.
+    monkeypatch.setattr(runner, "cumulative_reconciled_observations",
+                        lambda **_kwargs: tuple(runner.local_test_observations()))
+    if expected_error is None:
+        result = run_pr_loop(runner, pr_number=77, config=config, approved_plan_context=plan_context)
+    else:
+        with pytest.raises(expected_error) as raised:
+            run_pr_loop(runner, pr_number=77, config=config, approved_plan_context=plan_context)
+        result = raised.value
+    coder_records = {
+        record.metadata.round_number: record.metadata
+        for record in _posted_records(runner, config) if record.metadata.role == "coder"
+    }
+    return result, runner, coder_records
+
+
+def _row_statuses_2229(metadata):
+    return {row["row_id"]: row["status"] for row in metadata.risk_test_matrix_evidence["rows"]}
+
+
+def _assert_census_stop_2229(message):
+    assert "blocked only by census-limited fixture evidence" in message
+    assert f"comm=sleep pid=4242 ppid=4100 cgroup={c2229.TMUX_CGROUP}" in message
+    assert f"--fixture-foreign-scope '{c2229.TMUX_GLOB}'" in message
+
+
+@pytest.mark.parametrize("mode", ["advisory-default", "freeze"])
+def test_first_census_only_review_stops_without_a_reask_or_another_coder_turn_2229(tmp_path, monkeypatch, mode):
+    """Matrix rows `early-stop-census-only` and `incident-replay` (loop level)."""
+    assert _ADVISORY_2229 != "freeze"
+    error, runner, records = _run_census_loop(
+        tmp_path, monkeypatch,
+        reviews=[_review([_tagged(rows=(c2229.REDIS_ROW,))]), _review(carried=["item-1"])],
+        turns=[(c2229.ALL_ROWS, ["item-1"], [])],
+        mode=_ADVISORY_2229 if mode == "advisory-default" else "freeze",
+        expected_error=HumanDecisionRequiredError,
+    )
+    _assert_census_stop_2229(str(error))
+    assert _coder_count(runner) == 0  # the scripted turn replaces the CLI; no round-3 dispatch
+    assert sorted(records) == [2]
+    statuses = _row_statuses_2229(records[2])
+    assert all(statuses[row] == "verified" for row in c2229.CLEAN_ROWS)
+    assert statuses[c2229.REDIS_ROW] == "stale/unverified"
+    [census] = substantive_row_diagnostics(records[2].risk_test_matrix_diagnostics, c2229.REDIS_ROW)
+    assert census["code"] == "census-limited-execution" and census["receipt_id"] == "coder-turn-1-receipt-7"
+    assert not any(item["code"] == "semantic-correction-exhausted" for item in records[2].risk_test_matrix_diagnostics)
+
+
+def test_final_round_census_only_stop_replaces_the_round_limit_error_2229(tmp_path, monkeypatch):
+    """Matrix row `early-stop-census-only` (final allowed round)."""
+    error, _runner, records = _run_census_loop(
+        tmp_path, monkeypatch,
+        reviews=[_review([_tagged(rows=(c2229.REDIS_ROW,))]), _review(carried=["item-1"])],
+        turns=[(c2229.ALL_ROWS, ["item-1"], [])],
+        expected_error=HumanDecisionRequiredError, max_rounds=2,
+    )
+    _assert_census_stop_2229(str(error))
+    assert sorted(records) == [2]
+
+
+def test_repeated_empty_claims_carry_the_census_row_to_the_census_stop_2229(tmp_path, monkeypatch):
+    """Matrix row `early-stop-after-carry`: a code finding blocks rounds 2-3, then the stop fires at round 4."""
+    items = ["item-1", "item-2"]
+    error, runner, records = _run_census_loop(
+        tmp_path, monkeypatch,
+        reviews=[
+            _review(["A real code defect in the loader", _tagged(rows=(c2229.REDIS_ROW,))]),
+            _review(carried=items), _review(carried=items),
+            _review(resolved=["item-1"], carried=["item-2"]),
+        ],
+        turns=[(c2229.ALL_ROWS, items, []), ((), items, []), ((), items, [])],
+        expected_error=HumanDecisionRequiredError, no_progress_rounds=9,
+    )
+    _assert_census_stop_2229(str(error))
+    assert sorted(records) == [2, 3, 4]
+    for round_number in (3, 4):
+        metadata = records[round_number]
+        statuses = _row_statuses_2229(metadata)
+        assert all(statuses[row] == "verified" for row in c2229.CLEAN_ROWS), round_number
+        assert statuses[c2229.REDIS_ROW] == "stale/unverified"
+        codes = [item["code"] for item in metadata.risk_test_matrix_diagnostics if item["row_id"] == c2229.REDIS_ROW]
+        assert codes == ["carried-forward-claim", "census-limited-execution"]
+        [census] = substantive_row_diagnostics(metadata.risk_test_matrix_diagnostics, c2229.REDIS_ROW)
+        assert census["receipt_id"] == "coder-turn-1-receipt-7"
+        assert not any(item["code"] == "missing-claim" for item in metadata.risk_test_matrix_diagnostics)
+
+
+def test_mixed_causes_keep_the_existing_window_and_show_the_census_diagnostic_2229(tmp_path, monkeypatch):
+    """Matrix row `early-stop-not-triggered`: a missing row keeps today's no-progress window."""
+    from coding_review_agent_loop.no_progress import NO_PROGRESS_PREFIX_TEXT
+
+    claimed = tuple(row for row in c2229.ALL_ROWS if row != "row-clean-6")
+    error, _runner, records = _run_census_loop(
+        tmp_path, monkeypatch,
+        reviews=[_review([_tagged(rows=(c2229.REDIS_ROW, "row-clean-6"))])] + [_review(carried=["item-1"])] * 3,
+        turns=[(claimed, ["item-1"], []), ((), ["item-1"], []), ((), ["item-1"], [])],
+        expected_error=HumanDecisionRequiredError, pr_evidence_stall_rounds=0, no_progress_rounds=3,
+    )
+    message = str(error)
+    assert "blocked only by census-limited fixture evidence" not in message
+    assert NO_PROGRESS_PREFIX_TEXT in message
+    assert f"`{c2229.REDIS_ROW}` (canonical-status:stale/unverified): census-limited-execution" in message
+    assert "- `row-clean-6` (" in message
+    assert "carried-forward-claim" not in message
+    assert sorted(records) == [2, 3]
+    codes = [item["code"] for item in records[3].risk_test_matrix_diagnostics if item["row_id"] == c2229.REDIS_ROW]
+    assert codes == ["carried-forward-claim", "census-limited-execution"]
+
+
+def test_census_stop_predicate_failure_falls_back_to_todays_path_2229(monkeypatch):
+    """Matrix row `early-stop-not-triggered` (a predicate exception never suppresses a stop)."""
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("predicate failed")
+
+    monkeypatch.setattr(pr_census_stop, "admitted_pr_records", boom)
+    logged = []
+    monkeypatch.setattr(pr_census_stop, "log", lambda _config, message: logged.append(message))
+    decision = pr_census_stop.census_only_stop_decision(
+        object(), object(), pr_number=77, head_sha=_HEAD_2229, approved_plan_context=_census_plan_context(),
+        open_items=(), pr_checks=None,
+    )
+    assert decision is None and "Census-only stop check skipped" in logged[0]
+
+
+def _followup_2229(plan_context, claims):
+    raw = structured_coder_followup(addressed_items=["item-1"], remaining_items=[], summary="Follow-up.")
+    payload, end = json.JSONDecoder().raw_decode(raw)
+    payload["risk_test_matrix_claims"] = claims
+    text = json.dumps(payload) + raw[end:]
+    parsed = validate_structured_coder_followup(
+        text, required_architecture_impact_contract=1,
+        delivered_risk_test_matrix=plan_context.risk_test_matrix_payload,
+        delivered_risk_test_matrix_identity=plan_context.risk_test_matrix_identity,
+        required_risk_test_matrix_contract=1,
+        delivered_risk_test_matrix_row_ids=plan_context.risk_test_matrix_expected_row_ids,
+        execution_catalog=(),
+    )
+    assert parsed is not None
+    return text, parsed
+
+
+@pytest.mark.parametrize("journal_case", ["clean", "earlier-turn-failure", "current-turn-timeout", "receipt-superseded"])
+@pytest.mark.parametrize("path", ["direct", "after-correction"])
+def test_followup_validation_carries_only_without_an_unsuperseded_failure_2229(
+    tmp_path, monkeypatch, journal_case, path,
+):
+    """Matrix row `carry-forward-later-failure` through the production follow-up validation path."""
+    from coding_review_agent_loop.protocol import StructuredCoderFollowup
+    import coding_review_agent_loop.validated_agent as validated_agent_module
+    from agent_loop_helpers import patch_attr_in
+
+    plan_context = _census_plan_context()
+    prior_catalog = c2229.round_two_catalog()
+    prior = c2229.persisted_coder_record(c2229.derive(c2229.round_two_claims(), prior_catalog), prior_catalog)
+    journal = list(prior_catalog)
+    current_turn = []
+    if journal_case == "earlier-turn-failure":
+        journal.append(c2229.observation("receipt-earlier-fail", outcome="failed", turn="turn-1",
+                                         command="tests/test_other.py"))
+    elif journal_case == "current-turn-timeout":
+        current_turn.append(c2229.observation("receipt-now-timeout", outcome="timed_out", turn="turn-3",
+                                              command="tests/test_other.py"))
+        journal.extend(current_turn)
+    elif journal_case == "receipt-superseded":
+        journal[0] = dataclasses.replace(journal[0], superseded_by="receipt-later")
+    claims = [] if path == "direct" else [{
+        "row_id": "row-clean-1", "execution_refs": ["turn-3:observation-99"],
+        "test_identifiers": ["tests/test_x.py::test_row"], "test_locations": ["tests/test_x.py"],
+        "workflow_path_claim": "path", "outcome_assertions": ["ok"], "forbidden_effect_assertions": ["none"],
+        "caveats": [], "test_level": "unit",
+    }]
+    _text, parsed = _followup_2229(plan_context, claims)
+    assert isinstance(parsed, StructuredCoderFollowup)
+    correction_text, _ = _followup_2229(plan_context, [])
+    asked = []
+
+    def correction(*_args, **_kwargs):
+        asked.append(True)
+        return SimpleNamespace(text=correction_text)
+
+    patch_attr_in(monkeypatch, (validated_agent_module, response_validation_module), "run_agent_result", correction)
+    monkeypatch.setattr(response_validation_module, "stable_tracked_tree_snapshot", lambda _workdir: SimpleNamespace(
+        head=c2229.HEAD, tracked_digest=c2229.TREE, complete=True, stable=True, status_clean=True,
+    ))
+    monkeypatch.setattr(response_validation_module, "reconcile_test_observations",
+                        lambda observations, **_kwargs: SimpleNamespace(observations=tuple(observations)))
+
+    class _Runner:
+        latest_test_turn_id = "turn-3"
+
+        def local_test_observations(self):
+            return tuple(current_turn)
+
+        def cumulative_reconciled_observations(self, **_kwargs):
+            return tuple(journal)
+
+    runner = _Runner()
+    carry = response_validation_module.coder_carry_forward_inputs(runner, prior, head_sha=c2229.HEAD, cwd=tmp_path)
+    assert carry is not None and carry["prior_round"] == prior.round_number
+    _derived, result = response_validation_module._derive_authenticated_risk_evidence_for_coder(
+        parsed, approved_plan_context=plan_context, runner=runner, assigned_workdir=tmp_path, head_sha=c2229.HEAD,
+        config=SimpleNamespace(coder="claude", coder_test_command_timeout_seconds=1),
+        session_id="coder-session", reauthenticate_head=lambda: c2229.HEAD,
+        invocation_id="turn-3", _closed_execution_catalog=(), _journal_observations=tuple(current_turn),
+        carry_forward=carry,
+    )
+    assert bool(asked) is (path == "after-correction")
+    statuses = {row.row_id: row.status for row in result.evidence.rows}
+    if journal_case == "clean":
+        assert all(statuses[row] == "verified" for row in c2229.CLEAN_ROWS)
+        assert statuses[c2229.REDIS_ROW] == "stale/unverified"
+        assert not any(item.code == "semantic-correction-exhausted" for item in result.diagnostics)
+    elif journal_case == "receipt-superseded":
+        assert statuses["row-clean-1"] != "verified"
+        assert statuses["row-clean-2"] == "verified"
+    else:
+        assert "verified" not in statuses.values()
+        assert not any(item.code == "carried-forward-claim" for item in result.diagnostics)
+    # A carried receipt never becomes a fresh selector.
+    assert all(
+        citation.receipt_id != "turn-3:observation-99"
+        for row in result.evidence.rows for citation in row.evidence_citations
+    )
+
+
+def _claim_2229(row_id, *refs):
+    return {
+        "row_id": row_id, "execution_refs": list(refs),
+        "test_identifiers": ["tests/test_x.py::test_row"], "test_locations": ["tests/test_x.py"],
+        "workflow_path_claim": "path", "outcome_assertions": ["ok"], "forbidden_effect_assertions": ["none"],
+        "caveats": [], "test_level": "unit",
+    }
+
+
+def _derive_after_correction_2229(tmp_path, monkeypatch, original_claims, *, response="valid", captured="none"):
+    """Run original claims through the bounded correction over a same-head carry record."""
+    from agent_loop_helpers import patch_attr_in
+    import coding_review_agent_loop.validated_agent as validated_agent_module
+
+    plan_context = _census_plan_context()
+    prior_catalog = c2229.round_two_catalog()
+    prior = c2229.persisted_coder_record(c2229.derive(c2229.round_two_claims(), prior_catalog), prior_catalog)
+    journal = list(prior_catalog)
+    _text, parsed = _followup_2229(plan_context, original_claims)
+    correction_text, _ = _followup_2229(plan_context, [])
+    asked = []
+
+    def correction(*_args, **_kwargs):
+        asked.append(True)
+        if captured != "none":
+            # The broker captures a new receipt during the correction turn.
+            journal.append(c2229.observation("receipt-correction", outcome=captured, turn="turn-3",
+                                             command="tests/test_other.py"))
+        if response == "raises":
+            raise RuntimeError("correction transport failed")
+        if response == "invalid":
+            return SimpleNamespace(text="not a structured response")
+        return SimpleNamespace(text=correction_text)
+
+    patch_attr_in(monkeypatch, (validated_agent_module, response_validation_module), "run_agent_result", correction)
+    monkeypatch.setattr(response_validation_module, "stable_tracked_tree_snapshot", lambda _workdir: SimpleNamespace(
+        head=c2229.HEAD, tracked_digest=c2229.TREE, complete=True, stable=True, status_clean=True,
+    ))
+    monkeypatch.setattr(response_validation_module, "reconcile_test_observations",
+                        lambda observations, **_kwargs: SimpleNamespace(observations=tuple(observations)))
+
+    class _Runner:
+        latest_test_turn_id = "turn-3"
+
+        def local_test_observations(self):
+            return ()
+
+        def cumulative_reconciled_observations(self, **_kwargs):
+            return tuple(journal)
+
+    runner = _Runner()
+    carry = response_validation_module.coder_carry_forward_inputs(runner, prior, head_sha=c2229.HEAD, cwd=tmp_path)
+    assert carry is not None
+    _derived, result = response_validation_module._derive_authenticated_risk_evidence_for_coder(
+        parsed, approved_plan_context=plan_context, runner=runner, assigned_workdir=tmp_path, head_sha=c2229.HEAD,
+        config=SimpleNamespace(coder="claude", coder_test_command_timeout_seconds=1),
+        session_id="coder-session", reauthenticate_head=lambda: c2229.HEAD,
+        invocation_id="turn-3", _closed_execution_catalog=(), _journal_observations=(),
+        carry_forward=carry,
+    )
+    assert asked == [True]
+    return result
+
+
+@pytest.mark.parametrize("response", ["valid", "invalid", "raises"])
+@pytest.mark.parametrize("captured", ["failed", "timed_out", "none"])
+def test_a_failure_captured_by_the_correction_turn_vetoes_carry_forward_2229(tmp_path, monkeypatch, captured, response):
+    """Matrix row `carry-forward-later-failure`: the correction invocation's own receipts veto carrying.
+
+    This holds whether the correction returns a valid claim set, an invalid
+    response or raises: every invocation may have captured receipts.
+    """
+    result = _derive_after_correction_2229(
+        tmp_path, monkeypatch, [_claim_2229("row-clean-1", "turn-3:observation-99")],
+        response=response, captured=captured,
+    )
+    statuses = {row.row_id: row.status for row in result.evidence.rows}
+    if response != "valid":
+        assert any(item.code == "semantic-correction-exhausted" for item in result.diagnostics)
+    if captured == "none":
+        # A valid correction withdrew the row-clean-1 claim; a failed one kept
+        # its unresolvable selector, so that row is not carried.
+        carried = c2229.CLEAN_ROWS if response == "valid" else c2229.CLEAN_ROWS[1:]
+        assert all(statuses[row] == "verified" for row in carried)
+        if response != "valid":
+            assert statuses["row-clean-1"] != "verified"
+    else:
+        assert "verified" not in statuses.values()
+        assert not any(item.code == "carried-forward-claim" for item in result.diagnostics)
+
+
+@pytest.mark.parametrize("dropped", ["duplicate", "empty-selectors", "unattributed"])
+def test_a_dropped_reclaim_survives_an_unrelated_correction_2229(tmp_path, monkeypatch, dropped):
+    """Matrix row `reclaim-overrides-prior`: parser -> correction -> derivation keeps dropped re-claims barred.
+
+    R (row-clean-1) is re-claimed in a shape the parser drops; S (row-clean-2)
+    has an actionable unresolvable selector that triggers the correction,
+    which returns empty claims.  R must stay non-verified while the genuinely
+    omitted rows stay carry-eligible.
+    """
+    if dropped == "duplicate":
+        reclaim = [_claim_2229("row-clean-1", "turn-3:observation-98")] * 2
+    elif dropped == "empty-selectors":
+        reclaim = [_claim_2229("row-clean-1")]
+    else:
+        reclaim = [{**_claim_2229("row-clean-1", "turn-3:observation-98"), "row_id": 7}]
+    result = _derive_after_correction_2229(
+        tmp_path, monkeypatch, [*reclaim, _claim_2229("row-clean-2", "turn-3:observation-99")],
+    )
+    statuses = {row.row_id: row.status for row in result.evidence.rows}
+    if dropped == "unattributed":
+        # A dropped claim naming no row could have targeted any row.
+        assert "verified" not in statuses.values()
+        assert not any(item.code == "carried-forward-claim" for item in result.diagnostics)
+        return
+    assert statuses["row-clean-1"] != "verified"
+    assert not any(
+        item.code == "carried-forward-claim" and item.row_id == "row-clean-1" for item in result.diagnostics
+    )
+    # S's claim survived parsing, so the correction may withdraw it; the
+    # remaining rows were never claimed.
+    assert all(statuses[row] == "verified" for row in c2229.CLEAN_ROWS[1:])

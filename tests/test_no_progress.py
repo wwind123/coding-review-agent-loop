@@ -1343,3 +1343,111 @@ def test_a_partial_waiver_keeps_the_evidence_only_section_and_hint_for_the_rest_
     finally:
         ew.activate(ew.EMPTY_PROJECTION)
     assert '"row_ids": ["r2"]' in hint and "Already waived at this head: `r1`" in hint
+
+
+# --- #2229: census-limited naming ---------------------------------------------------
+
+import fnmatch as _fnmatch_2229  # noqa: E402
+
+import census_2229_helpers as c2229  # noqa: E402
+from coding_review_agent_loop.config import validate_fixture_foreign_scopes as _validate_scopes_2229  # noqa: E402
+from coding_review_agent_loop.fixture_census import (  # noqa: E402
+    census_cause_clause,
+    census_limitation_lines,
+    census_stall_text,
+)
+from coding_review_agent_loop.local_test_evidence import (  # noqa: E402
+    LocalTestEvidence as _Evidence2229,
+    bounded_evidence_for_round as _bounded2229,
+    unsuperseded_receipts_sentence as _generic_sentence_2229,
+)
+from coding_review_agent_loop.pr_census_stop import census_limitation_context  # noqa: E402
+from coding_review_agent_loop.no_progress import render_evidence_only_section  # noqa: E402
+
+_PACKAGEKIT_2229 = c2229.escape_item(
+    pid=812, ppid=1, comm="packagekitd", cgroup="/system.slice/packagekit.service",
+    clearable=False, failure="pid1-or-delegated-parent", suggested=None,
+)
+
+
+def _census_coder_record_2229(*receipts):
+    evidence = _bounded2229(_Evidence2229(observations=tuple(receipts)))
+    return PostedRoundMetadata(
+        flow="pr", role="coder", agent="Claude", round_number=3, subject=c2229.HEAD, local_test_evidence=evidence,
+    )
+
+
+def _census_receipt_2229(receipt="receiptredis", *items):
+    record = c2229.census_limited_record(c2229.cleanup_event(*(items or (c2229.escape_item(), _PACKAGEKIT_2229))))
+    return c2229.observation(receipt, fixture=record)
+
+
+def test_census_naming_prints_a_proof_backed_glob_or_a_no_glob_reason_2229():
+    """Matrix row `stop-names-glob` (naming from a raw supervisor event)."""
+    metadata = _census_coder_record_2229(_census_receipt_2229())
+    text = census_limitation_context(metadata, head_sha=c2229.HEAD)
+    assert text.startswith("Census-limited local evidence:")
+    assert f"comm=sleep pid=4242 ppid=4100 cgroup={c2229.TMUX_CGROUP}" in text
+    flag = f"--fixture-foreign-scope '{c2229.TMUX_GLOB}'"
+    assert flag in text
+    assert _validate_scopes_2229((c2229.TMUX_GLOB,)) == (c2229.TMUX_GLOB,)
+    assert _fnmatch_2229.fnmatchcase(c2229.TMUX_CGROUP, c2229.TMUX_GLOB)
+    assert "0::" not in text
+    assert "comm=packagekitd pid=812 ppid=1" in text
+    assert "no --fixture-foreign-scope glob can clear it: pid1-or-delegated-parent" in text
+    assert "--rerun" not in text
+    # Another head or no census receipt renders nothing.
+    assert census_limitation_context(metadata, head_sha="f" * 40) == ""
+    plain = _census_coder_record_2229(c2229.observation("receipt-clean"))
+    assert census_limitation_context(plain, head_sha=c2229.HEAD) == ""
+
+
+def test_census_naming_is_bounded_with_omitted_counts_2229():
+    many = tuple(
+        c2229.escape_item(pid=5000 + index, comm=f"proc{index}") for index in range(5)
+    )
+    receipts = [_census_receipt_2229(f"receipt{index}", *many) for index in range(5)]
+    lines = census_limitation_lines(_bounded2229(_Evidence2229(observations=tuple(receipts))))
+    assert "- and 2 more census-limited receipt(s) not listed" in lines
+    assert sum("and 2 more escaped process(es) not listed" in line for line in lines) == 3
+    assert sum(line.strip().startswith("- comm=") for line in lines) == 9
+
+
+def test_stop_texts_name_the_census_cause_not_only_the_generic_clause_2229():
+    """Matrix row `stop-names-glob` (evidence-only and evidence-stall stop text)."""
+    from coding_review_agent_loop.pr_loop_support import render_evidence_stall_decision
+
+    evidence = _census_coder_record_2229(_census_receipt_2229()).local_test_evidence
+    clause = census_cause_clause(evidence)
+    assert clause and clause != _generic_sentence_2229(evidence)
+    assert "operator-only remedy" in clause and c2229.TMUX_GLOB in clause
+    section = render_evidence_only_section(
+        {c2229.REDIS_ROW: "stale/unverified"},
+        [{"row_id": c2229.REDIS_ROW, "code": "census-limited-execution", "message": "census limited"}],
+        environment_cause=clause,
+    )
+    assert "Likely environment cause: census-limited fixture receipts" in section
+    assert "comm=sleep" in section
+    stall = render_evidence_stall_decision(
+        77, c2229.HEAD, "a" * 64, {c2229.REDIS_ROW: "canonical-status: stale/unverified"}, 2, evidence=evidence,
+    )
+    assert census_stall_text(evidence).strip() in stall
+    assert f"--fixture-foreign-scope '{c2229.TMUX_GLOB}'" in stall
+    assert census_cause_clause(None) == "" and census_stall_text("not json") == ""
+
+
+@pytest.mark.parametrize("order", ["carried-first", "census-first"])
+def test_evidence_only_section_shows_the_substantive_census_diagnostic_2229(order):
+    """Matrix row `early-stop-not-triggered` (row display under a later stop)."""
+    carried = {"row_id": c2229.REDIS_ROW, "code": "carried-forward-claim", "message": "carried"}
+    census = {"row_id": c2229.REDIS_ROW, "code": "census-limited-execution", "message": "census limited",
+              "receipt_id": "receiptredis"}
+    diagnostics = [carried, census] if order == "carried-first" else [census, carried]
+    section = render_evidence_only_section(
+        {c2229.REDIS_ROW: "stale/unverified", "row-clean-6": "missing"},
+        [*diagnostics, {"row_id": "row-clean-6", "code": "missing-claim", "message": "No claim."}],
+    )
+    assert f"`{c2229.REDIS_ROW}` (stale/unverified): census-limited-execution — census limited" in section
+    assert "carried-forward-claim" not in section
+    only_informational = render_evidence_only_section({c2229.REDIS_ROW: "verified"}, [carried])
+    assert ": no diagnostic recorded" in only_informational

@@ -35,6 +35,7 @@ from typing import Any, Iterable, Mapping, Sequence
 
 from .errors import AgentLoopError
 from .protocol_markers import sanitize_historical_text
+from .fixture_census import CensusFact, authoritative_fixture_pass, fold_fixture_outcome, record_is_census_limited
 
 
 SCHEMA_VERSION = 1
@@ -460,6 +461,7 @@ def environment_comparison_for_restart() -> str:
 FIXTURE_STATUS_STRINGS = frozenset({"timed_out", "not-run", "cancelled"})
 FIXTURE_CLEANUP_STATES = frozenset({"confirmed", "escaped", "unconfirmed"})
 FIXTURE_UNREADABLE_CAVEAT = "fixture record unreadable"
+RESTORED_ENVIRONMENT_UNKNOWN_CAVEAT = "restored observation has identity-unknown environment"
 MAX_FIXTURE_PATH_BYTES = 512
 MAX_FIXTURE_ESCAPED_REPORTED = 8
 MAX_FIXTURE_ESCAPED_BYTES = 160
@@ -530,6 +532,7 @@ class FixtureRecord:
     swept: int = 0
     escaped: int = 0
     escaped_processes: tuple[str, ...] = ()
+    census: CensusFact | None = None  # issue #2229: optional bounded census fact
 
     @property
     def identity(self) -> tuple[str, str]:
@@ -560,12 +563,12 @@ class FixtureRecord:
             "swept": self.swept,
             "escaped": self.escaped,
             "escaped_processes": list(self.escaped_processes[:MAX_FIXTURE_ESCAPED_REPORTED]),
-        }
+        } | ({"census": self.census.to_dict()} if self.census is not None else {})
 
     @classmethod
     def from_mapping(cls, value: object) -> "FixtureRecord":
         """Strictly decode a record; any deviation raises ``ValueError``."""
-        if not isinstance(value, Mapping) or set(value) != FIXTURE_RECORD_FIELDS:
+        if not isinstance(value, Mapping) or set(value) not in (FIXTURE_RECORD_FIELDS, FIXTURE_RECORD_FIELDS | {"census"}):
             raise ValueError("fixture record has unknown or missing fields")
         path = value["path"]
         if (
@@ -604,6 +607,7 @@ class FixtureRecord:
             swept=_fixture_count(value["swept"]),
             escaped=_fixture_count(value["escaped"]),
             escaped_processes=tuple(_safe_text(item, MAX_FIXTURE_ESCAPED_BYTES) for item in escaped_processes),
+            census=CensusFact.from_mapping(value["census"]) if "census" in value else None,
         )
 
 
@@ -1528,7 +1532,8 @@ def _can_supersede(
     failure_index: int = -1,
     passing_index: int = -1,
 ) -> tuple[bool, str | None]:
-    if not failure.is_failure or passing.outcome != "passed":
+    # A census-limited pass (#2229) is not authoritative and never supersedes.
+    if not failure.is_failure or passing.outcome != "passed" or record_is_census_limited(passing.fixture):
         return False, REASON_NOT_A_FAILURE_PASS_PAIR
     if passing.provenance != "parent-observed":
         return False, REASON_PASS_NOT_PARENT_OBSERVED
@@ -2106,7 +2111,7 @@ def reconcile_test_observations(
             updated = replace(
                 updated,
                 environment_state=environment_comparison_for_restart(),
-                caveats=(*updated.caveats, "restored observation has identity-unknown environment"),
+                caveats=(*updated.caveats, RESTORED_ENVIRONMENT_UNKNOWN_CAVEAT),
             )
         rows[index] = updated
 
@@ -2473,7 +2478,7 @@ def _compact_cited_row_tier1(row: Mapping[str, object]) -> dict[str, object]:
 
 def _reference_eligible(row: Mapping[str, object]) -> bool:
     """Only passing cited rows may become references; failures stay observations."""
-    return row.get("outcome") == "passed" and not is_non_evidence_launch_failure(row)
+    return row.get("outcome") == "passed" and not is_non_evidence_launch_failure(row) and authoritative_fixture_pass(row.get("fixture"))
 
 
 def _cited_reference(row: Mapping[str, object]) -> dict[str, object]:
@@ -4284,7 +4289,7 @@ class _FixtureRun:
             return ()
 
     def fold(
-        self, outcome: str, *, inner_exec: str, shutdown: bool, diagnostic: str,
+        self, outcome: str, *, inner_exec: str, shutdown: bool, diagnostic: str, inner_rc: object = None,
     ) -> tuple[FixtureRecord, str, str, tuple[str, ...]]:
         """Return (record, private excerpts, folded outcome, caveats)."""
         from .fixture_runtime import LAUNCHER_CHANGED_CAVEAT, lifecycle_caveats, not_run_record
@@ -4305,7 +4310,7 @@ class _FixtureRun:
         elif action == "skip":
             outcome = "failed"
         elif outcome == "passed" and not record.clean:
-            outcome = "failed"
+            outcome, record, caveats[len(caveats):] = fold_fixture_outcome(outcome, record, inner_rc=inner_rc)
         if self.supervisor is not None or action is not None:
             caveats.extend(lifecycle_caveats(record))
         return record, excerpts, outcome, tuple(dict.fromkeys(caveats))
@@ -5451,7 +5456,7 @@ class TestBrokerServer:
             fixture_record, fixture_diagnostic, result_outcome, fixture_caveats = fixture_run.fold(
                 # A lost client after the supervisor launched is an
                 # interruption like a stop, so the lifecycle is journaled.
-                result_outcome, inner_exec=inner_exec,
+                result_outcome, inner_exec=inner_exec, inner_rc=getattr(result, "returncode", None),
                 shutdown=self._stop_event.is_set() or client_lost,
                 diagnostic=str(result_diagnostic or ""),
             )
