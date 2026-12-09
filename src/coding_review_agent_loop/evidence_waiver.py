@@ -368,6 +368,28 @@ def _locator(requirement: object) -> str | None:
     return getattr(requirement, "url", None) or getattr(requirement, "node_id", None)
 
 
+_COMMENT_PERMALINK = re.compile(r"https://github\.com/([^/]+/[^/]+)/(?:pull|issues)/(\d+)#issuecomment-(\d+)")
+
+
+def _locator_key(locator: object) -> str | None:
+    """Comment identity for membership tests (#2231).
+
+    ``/pull/N#issuecomment-ID`` and ``/issues/N#issuecomment-ID`` name the same
+    PR conversation comment; any other locator compares exactly (stripped).
+    """
+    if not isinstance(locator, str) or not locator.strip():
+        return None
+    text = locator.strip()
+    match = _COMMENT_PERMALINK.fullmatch(text)
+    if match is None:
+        return text
+    return f"comment:{match.group(1).casefold()}:{match.group(2)}:{match.group(3)}"
+
+
+def _locator_keys(locators: Iterable[object]) -> frozenset[str]:
+    return frozenset(key for key in map(_locator_key, locators) if key is not None)
+
+
 def admit_waivers(
     requirements: Sequence[object],
     *,
@@ -379,7 +401,7 @@ def admit_waivers(
     tool_owned_locators: Iterable[str] = (),
 ) -> tuple[tuple[EvidenceWaiver, ...], tuple[WaiverOutcome, ...]]:
     """Admit waivers from verified signed requirements; every defect fails closed."""
-    owned = {str(locator).strip() for locator in tool_owned_locators if locator}
+    owned = _locator_keys(tool_owned_locators)
     enforceable = set(enforceable_row_ids)
     applied: list[EvidenceWaiver] = []
     outcomes: list[WaiverOutcome] = []
@@ -411,7 +433,7 @@ def admit_waivers(
         if str(getattr(requirement, "source_type", "")).lower() not in {"pr comment", "pr-comment"}:
             outcome("ignored", "a waiver must be a signed PR conversation comment")
             continue
-        if locator and str(locator).strip() in owned:
+        if _locator_key(locator) in owned:
             outcome("ignored", "the comment is a tool-owned publication")
             continue
         problem = full_body_problem(getattr(requirement, "full_body", None))
@@ -456,7 +478,7 @@ def unadmitted_waiver_outcomes(
     from .protocol import parse_signed_human_requirement_body
     from .protocol_markers import strip_known_host_footer
 
-    admitted = {str(locator).strip() for locator in admitted_locators if locator}
+    admitted = _locator_keys(admitted_locators)
     outcomes = []
     for comment in comments:
         url = getattr(comment, "url", None)
@@ -465,7 +487,7 @@ def unadmitted_waiver_outcomes(
         signed = parse_signed_human_requirement_body(
             strip_known_host_footer(raw)[0] if isinstance(raw, str) else raw
         )
-        if signed is None or not has_waiver_block(signed) or (url and url.strip() in admitted):
+        if signed is None or not has_waiver_block(signed) or _locator_key(url) in admitted:
             continue
         outcomes.append(WaiverOutcome(
             status="ignored", locator=url, login=getattr(comment, "author", None),
@@ -602,9 +624,10 @@ def build_projection(
                           diagnostic="this PR has no applicable approved risk matrix")
             for r in requirements if has_waiver_block(getattr(r, "body", ""))
         )
-    admitted = {_locator(r) for r in requirements}
+    owned_keys = _locator_keys(owned)
     outcomes = (*outcomes, *unadmitted_waiver_outcomes(
-        [c for c in comments if getattr(c, "url", None) not in set(owned)], admitted
+        [c for c in comments if _locator_key(getattr(c, "url", None)) not in owned_keys],
+        [_locator(r) for r in requirements],
     ))
     return WaiverProjection(
         head=head, matrix_identity=identity,

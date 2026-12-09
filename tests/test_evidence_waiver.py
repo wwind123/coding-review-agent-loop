@@ -560,3 +560,87 @@ def test_footered_waiver_excluded_by_author_verification_is_reported_ignored(tmp
     # A doubled footer is still not waiver-shaped after the single strip.
     doubled = SimpleNamespace(url="u", author="drive-by", body=body + KNOWN_HOST_COMMENT_FOOTER)
     assert ew.unadmitted_waiver_outcomes([doubled], ()) == ()
+
+
+# --- comment identity across /pull/ and /issues/ permalinks (#2231) ----------
+
+
+def _issues_url(comment_id: int, *, pr: int = PR, repo: str = "OWNER/REPO") -> str:
+    return f"https://github.com/{repo}/issues/{pr}#issuecomment-{comment_id}"
+
+
+def _rebuilt_comments(context, comment_id: int = 42):
+    """The context comment with the ``/issues/`` permalink admit_pr_comments rebuilds."""
+    [comment] = context.comments
+    return replace(context, comments=(replace(comment, url=_issues_url(comment_id)),))
+
+
+def test_applied_waiver_cited_as_pull_is_not_also_reported_under_its_issues_url(tmp_path):
+    """`applied-mismatched-url`: one applied outcome, no ignored duplicate."""
+    plan = _plan_context("row-a", "row-b")
+    context = _rebuilt_comments(_verified(tmp_path, _body(_payload(ack=["row-a"])), comment_id=42))
+    [requirement] = context.human_requirements
+    [comment] = context.comments
+    assert requirement.url == "https://github.com/OWNER/REPO/pull/77#issuecomment-42"
+    assert comment.url == _issues_url(42)
+    projection = _project(context, plan)
+    assert [(o.status, o.locator) for o in projection.outcomes] == [("applied", requirement.url)]
+    assert projection.waived_row_ids == {"row-a"}
+    assert "ignored" not in ew.render_waiver_summary(projection)
+
+
+def test_untrusted_waiver_with_a_rebuilt_issues_url_is_still_excluded(tmp_path):
+    """`untrusted-still-excluded`: still one ignored outcome with the author diagnostic."""
+    plan = _plan_context("row-a")
+    context = _rebuilt_comments(
+        _verified(tmp_path, _body(_payload(ack=["row-a"])), login="drive-by", user_id=555, comment_id=42)
+    )
+    assert context.human_requirements == ()
+    projection = _project(context, plan)
+    assert projection.waived_row_ids == frozenset() and projection.waivers == ()
+    [ignored] = projection.outcomes
+    assert (ignored.status, ignored.locator, ignored.login) == ("ignored", _issues_url(42), "drive-by")
+    assert "author verification" in ignored.diagnostic
+    assert _issues_url(42) in ew.render_waiver_summary(projection)
+
+
+def test_tool_owned_guard_matches_a_pull_locator_against_an_issues_locator(tmp_path):
+    """`tool-owned-mismatched-url`: the requirement is ignored as a tool-owned publication."""
+    plan = _plan_context("row-a")
+    context = _verified(tmp_path, _body(_payload(ack=["row-a"])), comment_id=42)
+    [requirement] = context.human_requirements
+    assert "/pull/77#issuecomment-42" in requirement.url
+    applied, outcomes = ew.admit_waivers(
+        context.human_requirements, pr_number=PR, head=HEAD, enforceable_row_ids=("row-a",),
+        row_categories={}, trusted_configured=True, tool_owned_locators=[_issues_url(42)],
+    )
+    assert applied == ()
+    [outcome] = outcomes
+    assert (outcome.status, outcome.diagnostic) == ("ignored", "the comment is a tool-owned publication")
+    # The build_projection comment filter uses the same identity: no applied
+    # waiver and no duplicate unadmitted report for the tool-owned comment.
+    projection = _project(_rebuilt_comments(context), plan, owned=[_issues_url(42)])
+    assert projection.waived_row_ids == frozenset()
+    assert [o.status for o in projection.outcomes] == ["ignored"]
+
+
+def test_locator_key_merges_only_the_same_conversation_comment():
+    """`distinct-comments-not-merged`."""
+    key = ew._locator_key
+    pull = "https://github.com/OWNER/REPO/pull/77#issuecomment-42"
+    assert key(pull) == key(_issues_url(42)) == key(f"  {_issues_url(42, repo='owner/repo')}\n")
+    assert key(pull) != key(_issues_url(43))
+    assert key(pull) != key(_issues_url(42, pr=78))
+    assert key(pull) != key(_issues_url(42, repo="OWNER/OTHER"))
+    # Non-conversation-comment locators and node IDs compare exactly (stripped).
+    review = "https://github.com/OWNER/REPO/pull/77#pullrequestreview-42"
+    review_comment = "https://github.com/OWNER/REPO/pull/77#discussion_r42"
+    for other in (review, review_comment, "IC_kwDOA42", " IC_kwDOA42 "):
+        assert key(other) == other.strip() and key(other) != key(pull)
+    assert key("IC_kwDOA42") != key("ic_kwdoa42")
+    assert key(pull + "x") == pull + "x" and key("http://github.com/OWNER/REPO/pull/77#issuecomment-42") != key(pull)
+    assert key(None) is None and key("  ") is None and key(42) is None
+    # Unadmitted scan: same comment in the other form is admitted; others are not.
+    shaped = SimpleNamespace(url=_issues_url(42), author="x", body=_body(_payload()))
+    assert ew.unadmitted_waiver_outcomes([shaped], [pull]) == ()
+    assert len(ew.unadmitted_waiver_outcomes([shaped], [_issues_url(43)])) == 1
