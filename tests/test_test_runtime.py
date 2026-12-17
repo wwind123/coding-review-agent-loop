@@ -8453,7 +8453,12 @@ def test_real_broker_launch_forwards_discarded_scope_warning_1995(tmp_path, monk
     err = capsys.readouterr().err
     # "/" covers the run's own subtree: discarded (or ignored without a run cgroup), and said so.
     assert "agent-loop fixture: warning: " in err, err
-    assert set(row.fixture.to_dict()) == fx_evidence.FIXTURE_RECORD_FIELDS
+    # Issue #2229: a declared "/" foreign scope can positively classify a concurrent host
+    # process as a census-only external escape, which adds the optional ``census`` fact.
+    # Accept exactly the two record shapes the decoder accepts.
+    assert set(row.fixture.to_dict()) in (
+        fx_evidence.FIXTURE_RECORD_FIELDS, fx_evidence.FIXTURE_RECORD_FIELDS | {"census"},
+    )
 
 
 @_FX_HOST
