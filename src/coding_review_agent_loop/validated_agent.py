@@ -172,6 +172,22 @@ def _antigravity_tool_denied_verdict(result: AgentResult) -> tuple[str, str, str
     return message, message, ANTIGRAVITY_TOOL_DENIED_CATEGORY, True, True
 
 
+def _antigravity_provider_frame_outranks_invalid(result: AgentResult, config: AgentLoopConfig) -> bool:
+    """A printed quota, capacity or auth frame keeps its own path (#2233).
+
+    The invalid-model fall-through latches a model for the whole run, so it
+    yields to any provider verdict the ordinary nonzero-exit branch would read.
+    """
+    classification_text, _verdict = _agent_failure_classification(result, phase="command")
+    capacity = classify_antigravity_capacity(
+        classification_text,
+        returncode=result.returncode,
+        empty_response=False,
+        signatures=config.antigravity_quota_signatures,
+    )
+    return bool(capacity.is_capacity or capacity.auth_failure)
+
+
 def _new_usage_context(config: AgentLoopConfig) -> RunUsageContext:
     # Invariant: only the run entries that own a usage context call this
     # (run_issue_loop, run_task_loop, run_pr_loop, run_discuss_loop), so each
@@ -1986,6 +2002,7 @@ def _run_validated_agent_in_scope(
             and not replacement_stability_failed
             and not capture_failed
             and (invalid_line := antigravity_invalid_model_selection(result)) is not None
+            and not _antigravity_provider_frame_outranks_invalid(result, config)
         ):
             # agy refused the model name before any model call (#2233): skip
             # it for the run and move forward, with no retry or quota jump.

@@ -1834,3 +1834,56 @@ def test_invalid_memory_logs_once_and_is_isolated_between_run_owners(tmp_path):
             assert not agy.quota_memory_for_current_run().is_invalid(RETIRED)
     assert len(_rejected_logs(logs)) == 1
     assert "check `agy models`" in logs[0]
+
+
+# --- only agy's own terminal frame classifies; provider verdicts win (#2233) ---
+
+TRANSCRIPT_QUOTE = (
+    "Reviewing validated_agent.py: an `invalid model selection` exit now falls through.\n"
+    "The helper reads agy output to decide whether to latch the model.\n"
+    "I still need to check the tests.\n"
+)
+
+
+@pytest.mark.parametrize(
+    "output,expect_quota_group",
+    [
+        (TRANSCRIPT_QUOTE + QUOTA_4H, True),
+        (TRANSCRIPT_QUOTE + LIVE_SAMPLE, True),
+        (TRANSCRIPT_QUOTE + HIGH_TRAFFIC, False),
+        (TRANSCRIPT_QUOTE + AGY_DENIAL, False),
+        (TRANSCRIPT_QUOTE + "Error: tool process crashed", False),
+        ("Error: invalid model selection\n" + QUOTA_4H, True),
+    ],
+    ids=["quota-frame", "agy-error-429", "capacity", "tool-denied", "unrelated-error",
+         "quota-frame-beside-invalid-frame"],
+)
+def test_failed_turn_quoting_the_phrase_never_latches_the_model(tmp_path, output, expect_quota_group):
+    with patch.object(agy, "_now", FakeClock()), workdir_claims.workdir_claim_scope():
+        _r, _error, models, _s, logs = _turn(
+            tmp_path, [_fail(output), ("ok review", 0), ("ok review", 0)],
+            agent_max_retries=1, antigravity_models=(GEM1, OPUS),
+        )
+        memory = agy.quota_memory_for_current_run()
+        assert not memory.is_invalid(GEM1)
+        assert (memory.entry("gemini") is not None) is expect_quota_group
+    assert models[0] == GEM1
+    assert _rejected_logs(logs) == []
+    assert not any("rejected by agy as an invalid model selection" in line for line in logs)
+
+
+def test_terminal_tool_line_reads_only_agy_frames():
+    from coding_review_agent_loop.transient import antigravity_terminal_tool_line
+
+    sig = ("invalid model selection",)
+    assert antigravity_terminal_tool_line(INVALID, sig) == INVALID
+    assert antigravity_terminal_tool_line("invalid model selection\n", sig) == "invalid model selection"
+    assert antigravity_terminal_tool_line(
+        "agy v1.2\n" + INVALID, sig
+    ) == INVALID
+    assert antigravity_terminal_tool_line(TRANSCRIPT_QUOTE, sig) is None
+    assert antigravity_terminal_tool_line(TRANSCRIPT_QUOTE + "Error: crashed", sig) is None
+    # A quoted frame followed by more transcript is not terminal.
+    assert antigravity_terminal_tool_line(
+        INVALID + "\n" + TRANSCRIPT_QUOTE + "one\ntwo\nthree\n", sig
+    ) is None

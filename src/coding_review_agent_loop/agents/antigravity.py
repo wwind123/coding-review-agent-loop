@@ -666,16 +666,21 @@ def antigravity_invalid_model_selection(result: "AgentResult") -> str | None:
     """agy's own invalid-model rejection line, or None (#2233).
 
     Matches only a nonzero exit with no recovered answer (no response file,
-    no structured payload, no marker answer), scanning the command's captured
-    output.  Model prose in a successful or answered turn never matches.
+    no structured payload, no marker answer) and no refused tool action (a
+    tool ran, so agy accepted the model).  Each captured stream is read like
+    the quota classifier: the phrase counts only in agy's terminal provider
+    error frame or as the stream's sole line, never in transcript text.
     """
     from ..config import ANTIGRAVITY_INVALID_MODEL_SIGNATURES
+    from ..transient import antigravity_terminal_tool_line
 
     if result.returncode is None or result.returncode == 0:
         return None
     if result.response_file_text or result.text_source in AGENT_AUTHORED_TEXT_SOURCES:
         return None
     if result.text_source == "stdout_marker" and result.text.strip():
+        return None
+    if getattr(result, "antigravity_denied_actions", ()):
         return None
     command = result.command_result
     streams = (
@@ -684,12 +689,12 @@ def antigravity_invalid_model_selection(result: "AgentResult") -> str | None:
         command.stdout if command is not None else "",
         command.stderr if command is not None else "",
     )
-    signatures = tuple(sig.lower() for sig in ANTIGRAVITY_INVALID_MODEL_SIGNATURES)
     for stream in streams:
-        for line in strip_ansi(stream or "").splitlines():
-            lowered = line.lower()
-            if any(sig in lowered for sig in signatures):
-                return line.strip()
+        found = antigravity_terminal_tool_line(
+            strip_ansi(stream or ""), ANTIGRAVITY_INVALID_MODEL_SIGNATURES
+        )
+        if found is not None:
+            return found
     return None
 
 
