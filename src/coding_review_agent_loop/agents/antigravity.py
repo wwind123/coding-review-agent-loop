@@ -40,6 +40,7 @@ import time
 from typing import TYPE_CHECKING, Callable
 
 from .base import (
+    AGENT_AUTHORED_TEXT_SOURCES,
     AgentName,
     AgentResult,
     AntigravityLogQuotaEvidence,
@@ -301,13 +302,40 @@ def _now() -> float:
 
 
 class AntigravityQuotaGroupMemory:
-    """Thread-safe record of exhausted quota groups with finite expiries."""
+    """Thread-safe record of exhausted quota groups with finite expiries.
+
+    It also holds the models agy rejected as an invalid model selection
+    (#2233).  That set is keyed by model, not quota group, and never expires
+    within the run.
+    """
 
     def __init__(self, clock: Callable[[], float] | None = None) -> None:
         self._clock = clock if clock is not None else _now
         self._lock = threading.Lock()
         self._entries: dict[str, _QuotaGroupEntry] = {}
         self._seq = 0
+        self._invalid_models: dict[str, str] = {}
+
+    def mark_invalid(self, model: str, detail: str, config: "AgentLoopConfig | None" = None) -> None:
+        """Record ``model`` as rejected by agy; logs once per model per run."""
+        with self._lock:
+            if model in self._invalid_models:
+                return
+            self._invalid_models[model] = detail
+        if config is not None:
+            log(
+                config,
+                f'Antigravity model "{model}" rejected by agy (invalid model selection); '
+                "skipping it for the rest of this run; check `agy models`",
+            )
+
+    def is_invalid(self, model: str) -> bool:
+        with self._lock:
+            return model in self._invalid_models
+
+    def invalid_models(self) -> dict[str, str]:
+        with self._lock:
+            return dict(self._invalid_models)
 
     def _utc(self, expires_at: float) -> str:
         moment = datetime.now(timezone.utc) + timedelta(seconds=expires_at - self._clock())
@@ -467,7 +495,34 @@ class AntigravityAttemptState:
         return state
 
     def _eligible(self, index: int) -> bool:
+        if self.memory.is_invalid(self.models[index]):
+            return False
         return not self.memory.is_exhausted(self.groups[index], self.config)
+
+    def _all_invalid(self) -> bool:
+        return all(self.memory.is_invalid(model) for model in self.models)
+
+    def _live_groups(self) -> tuple[str, ...]:
+        """Distinct quota groups of chain entries agy has not rejected (#2233)."""
+        return tuple(
+            dict.fromkeys(
+                group
+                for model, group in zip(self.models, self.groups)
+                if not self.memory.is_invalid(model)
+            )
+        )
+
+    def rejected_models(self) -> tuple[str, ...]:
+        """Chain models agy rejected as an invalid model selection, in chain order."""
+        return tuple(m for m in dict.fromkeys(self.models) if self.memory.is_invalid(m))
+
+    def all_invalid_message(self) -> str:
+        names = ", ".join(f'"{m}"' for m in self.rejected_models())
+        return (
+            "Antigravity: agy rejected every model in the chain as an invalid model "
+            f"selection ({names}); check `agy models` for the models agy currently "
+            "offers and update --antigravity-models"
+        )
 
     def _first_eligible(self, start: int, *, other_than: str | None = None) -> int | None:
         for index in range(start, len(self.models)):
@@ -483,7 +538,9 @@ class AntigravityAttemptState:
         return replace(config, antigravity_model=None, antigravity_models=(model,))
 
     def ensure_eligible_before_attempt(self) -> str:
-        """``ok`` or ``all-exhausted``; moves off a group exhausted since the last check."""
+        """``ok``, ``all-invalid`` or ``all-exhausted``; moves off an ineligible entry."""
+        if self._all_invalid():
+            return "all-invalid"
         if self._eligible(self.model_index):
             return "ok"
         first = self._first_eligible(0)
@@ -524,6 +581,27 @@ class AntigravityAttemptState:
                 return "fallback"
         return "stop"
 
+    def next_after_invalid_model(self, detail: str) -> str:
+        """agy rejected the current model; ``fallback``, ``all-invalid``,
+        ``all-exhausted`` or ``chain-exhausted`` (#2233).
+
+        Uses no retry and no quota jump.  The fallback search is forward-only,
+        like ``next_after_failure``, so an entry this turn already left is never
+        redispatched in the same turn.
+        """
+        self.attempts += 1
+        self.memory.mark_invalid(self.models[self.model_index], detail, self.config)
+        later = self._first_eligible(self.model_index + 1)
+        if later is not None:
+            self.model_index = later
+            return "fallback"
+        if self._all_invalid():
+            return "all-invalid"
+        if self._first_eligible(0) is None:
+            # Every non-invalid entry is quota-cooling: the quota wait/stop path.
+            return "all-exhausted"
+        return "chain-exhausted"
+
     def next_after_quota_exhaustion(self, quota, failed_attempt_seconds: float = 0.0) -> str:
         """Mark the current group exhausted; ``fallback``, ``all-exhausted`` or ``shared-limit``.
 
@@ -550,29 +628,69 @@ class AntigravityAttemptState:
         self.exhaustion_jumps += 1
         return "fallback"
 
+    # Quota calculations read only groups with a chain entry agy has not
+    # rejected, so an invalid-only group never blocks or picks a wait (#2233).
     def stop_is_verified_long_reset(self) -> bool:
-        return self.memory.all_parsed(self.groups)
+        return self.memory.all_parsed(self._live_groups())
 
     def earliest_reset_seconds(self) -> int | None:
-        return self.memory.earliest_expiry(self.groups)
+        return self.memory.earliest_expiry(self._live_groups())
 
     def latest_reset_seconds(self) -> int | None:
-        return self.memory.latest_expiry(self.groups)
+        return self.memory.latest_expiry(self._live_groups())
 
     def unavailable_message(self, shared_limit: bool = False) -> str:
-        frame = (self.last_frame or self.memory.last_frame(self.groups)).strip().splitlines()
+        live = self._live_groups()
+        frame = (self.last_frame or self.memory.last_frame(live)).strip().splitlines()
         first_line = frame[0] if frame else "provider quota exhausted"
         message = (
             f"Antigravity unavailable on all models: {first_line}; "
             f"tried {', '.join(dict.fromkeys(self.models_tried)) or 'no models'}; "
-            f"quota groups re-eligible from {self.memory.reeligible_at(self.groups)}"
+            f"quota groups re-eligible from {self.memory.reeligible_at(live)}"
         )
         if shared_limit:
             message += (
                 "; the cross-group fallback failed the same way, so further groups "
                 "were not tried"
             )
+        rejected = self.rejected_models()
+        if rejected:
+            message += (
+                "; rejected by agy as an invalid model selection: "
+                + ", ".join(f'"{m}"' for m in rejected)
+            )
         return message
+
+
+def antigravity_invalid_model_selection(result: "AgentResult") -> str | None:
+    """agy's own invalid-model rejection line, or None (#2233).
+
+    Matches only a nonzero exit with no recovered answer (no response file,
+    no structured payload, no marker answer), scanning the command's captured
+    output.  Model prose in a successful or answered turn never matches.
+    """
+    from ..config import ANTIGRAVITY_INVALID_MODEL_SIGNATURES
+
+    if result.returncode is None or result.returncode == 0:
+        return None
+    if result.response_file_text or result.text_source in AGENT_AUTHORED_TEXT_SOURCES:
+        return None
+    if result.text_source == "stdout_marker" and result.text.strip():
+        return None
+    command = result.command_result
+    streams = (
+        result.provider_error_text or "",
+        result.raw_output or "",
+        command.stdout if command is not None else "",
+        command.stderr if command is not None else "",
+    )
+    signatures = tuple(sig.lower() for sig in ANTIGRAVITY_INVALID_MODEL_SIGNATURES)
+    for stream in streams:
+        for line in strip_ansi(stream or "").splitlines():
+            lowered = line.lower()
+            if any(sig in lowered for sig in signatures):
+                return line.strip()
+    return None
 
 
 def _git_lock_path(workdir: Path) -> Path:

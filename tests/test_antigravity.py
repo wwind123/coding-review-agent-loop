@@ -582,7 +582,7 @@ def test_config_from_args_antigravity_defaults(tmp_path):
     assert config.antigravity_cmd == "agy"
     assert config.antigravity_model is None
     assert config.antigravity_models == (
-        "Gemini 3.8 Flash (High)",
+        "Gemini 4 Hydrogen (High)",
         "Claude Opus 5.5 (Medium)",
     )
     assert config.antigravity_print_timeout_seconds == 600

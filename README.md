@@ -1536,10 +1536,11 @@ snapshot with bounded, spillable excerpts.
 | Antigravity | `agy` | Accepted as `agy` or `antigravity`; supports coder and reviewer roles. |
 | Gemini | `gemini` | Legacy, best-effort path for accounts that still have CLI access. |
 
-The default Antigravity model chain is `Gemini 3.8 Flash (High)`, then
+The default Antigravity model chain is `Gemini 4 Hydrogen (High)`, then
 `Claude Opus 5.5 (Medium)` (served on a separate quota) for eligible capacity
 failures. A quota-exhausted provider is skipped as a whole quota group, so a
-Gemini exhaustion goes straight to Opus; see
+Gemini exhaustion goes straight to Opus. A model agy rejects as an `invalid model
+selection` is skipped for the rest of the run; see
 [Quota groups and fallback](docs/local_agent_loop.md#quota-groups-and-fallback). Override it with `--antigravity-model` or
 `--antigravity-models`. Antigravity turns are single-shot and its usage totals
 are estimated because `agy` does not expose token counts. A model that
@@ -1576,7 +1577,7 @@ then the tool default. Use `--codex-reasoning-effort xhigh` (or the matching
 implementation option) for an explicit higher-effort Codex/Luna run. Claude
 accepts `low`, `medium`, `high`, `xhigh`, and `max` through `--claude-effort`.
 Antigravity's selected model already carries its tier, such as
-`Gemini 3.8 Flash (High)`, and is not rewritten by this setting. Startup logs,
+`Gemini 4 Hydrogen (High)`, and is not rewritten by this setting. Startup logs,
 signatures, usage records, and new round metadata distinguish configured effort
 from verified runtime observations; older records retain unknown values.
 

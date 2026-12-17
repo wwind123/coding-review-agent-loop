@@ -72,7 +72,8 @@ DEFAULT_ANTIGRAVITY_QUOTA_SIGNATURES: tuple[str, ...] = (
 # legacy antigravity_model nor an explicit antigravity_models chain is given. Named
 # for discoverability/symmetry with DEFAULT_ANTIGRAVITY_QUOTA_SIGNATURES.
 DEFAULT_ANTIGRAVITY_MODELS: tuple[str, ...] = (
-    "Gemini 3.8 Flash (High)",
+    # agy retired Gemini 3.8 Flash (High) (#2233).
+    "Gemini 4 Hydrogen (High)",
     # Served on a quota separate from Gemini's, so it only runs when the Gemini
     # group cannot serve (#1236). Two reviewers may then share one model.
     "Claude Opus 5.5 (Medium)",
@@ -99,6 +100,12 @@ DEFAULT_ANTIGRAVITY_PRINT_TIMEOUT_SECONDS = 10 * 60
 # singular form also matches the plural "errors".
 ANTIGRAVITY_TRANSIENT_MODEL_ACCESS_SIGNATURES: tuple[str, ...] = (
     "model-access validation error",
+)
+# agy exits nonzero with this text, before any model call, when the requested
+# model is not one it offers (#2233).  Matched case-insensitively on the
+# command's own output only; the chain then skips the model for the run.
+ANTIGRAVITY_INVALID_MODEL_SIGNATURES: tuple[str, ...] = (
+    "invalid model selection",
 )
 DEFAULT_REASONING_EFFORT = "medium"
 DEFAULT_SEMANTIC_FOLLOWUP_BACKEND: AgentName = "antigravity"

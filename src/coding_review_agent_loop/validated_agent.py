@@ -14,7 +14,7 @@ from dataclasses import dataclass, replace as dataclasses_replace
 from pathlib import Path
 
 from .agents.base import AgentName, AgentResult, response_turn_scope
-from .agents.antigravity import AntigravityAttemptState
+from .agents.antigravity import AntigravityAttemptState, antigravity_invalid_model_selection
 from .agents.antigravity_structured import antigravity_structured_kind_for_turn
 from .agents.registry import agent_display_name, agent_signature, run_agent_result
 from .config import AgentLoopConfig
@@ -1326,6 +1326,13 @@ def _run_validated_agent_in_scope(
             failure_category="transient",
         )
 
+    def _antigravity_all_invalid_error() -> AgentInvocationError:
+        """Every chain model was rejected by agy: non-retryable (#2233)."""
+        return AgentInvocationError(
+            antigravity_attempts.all_invalid_message() + _agy_log_suffix(),
+            failure_category="unsupported_model",
+        )
+
     def schedule_reask(
         *,
         message: str,
@@ -1420,10 +1427,15 @@ def _run_validated_agent_in_scope(
     while attempt < max_attempts:
         attempt += 1
         replacement_stability_failed = False
-        if (
-            antigravity_attempts is not None
-            and antigravity_attempts.ensure_eligible_before_attempt() == "all-exhausted"
-        ):
+        eligibility = (
+            antigravity_attempts.ensure_eligible_before_attempt()
+            if antigravity_attempts is not None
+            else "ok"
+        )
+        if eligibility == "all-invalid":
+            log(config, f"{agent_name}: agy rejected every chain model; not invoking")
+            raise _antigravity_all_invalid_error()
+        if eligibility == "all-exhausted":
             log(config, f"{agent_name}: every Antigravity quota group is cooling down; not invoking")
             reservation = _antigravity_quota_wait()
             if reservation is None:
@@ -1966,6 +1978,52 @@ def _run_validated_agent_in_scope(
                 f"Antigravity printed no output; agy log {evidence.log_path.name} shows "
                 "RESOURCE_EXHAUSTED (code 429); treating as quota exhaustion",
             )
+        elif (
+            backend_agent == "antigravity"
+            and antigravity_attempts is not None
+            and artifact_unavailable is None
+            and not target_exec_retryable
+            and not replacement_stability_failed
+            and not capture_failed
+            and (invalid_line := antigravity_invalid_model_selection(result)) is not None
+        ):
+            # agy refused the model name before any model call (#2233): skip
+            # it for the run and move forward, with no retry or quota jump.
+            rejected_model = antigravity_attempts.models[antigravity_attempts.model_index]
+            last_error = f'agy rejected "{rejected_model}" as an invalid model selection'
+            last_classification_text = invalid_line
+            invalid_transition = antigravity_attempts.next_after_invalid_model(invalid_line)
+            if invalid_transition == "fallback":
+                log(
+                    config,
+                    f"{agent_name}: {rejected_model} rejected by agy as an invalid model "
+                    f"selection; trying "
+                    f"{antigravity_attempts.models[antigravity_attempts.model_index]} without delay",
+                )
+                _carry_reask_for_retry()
+                continue
+            if invalid_transition == "all-invalid":
+                raise _antigravity_all_invalid_error()
+            if invalid_transition == "all-exhausted":
+                # Every remaining entry is quota-cooling: the pre-dispatch wait
+                # sequence, never a replay of the dispatch pinned to this model.
+                quota_dispatches_since_wait += 1
+                reservation = _antigravity_quota_wait()
+                if reservation is None:
+                    raise _antigravity_stop_error(invalid_line, shared_limit=False)
+                _wait_for_quota_reset(reservation)
+                antigravity_attempts.exhaustion_jumps = 0
+                if antigravity_attempts.ensure_eligible_before_attempt() == "all-exhausted":
+                    raise _antigravity_stop_error(invalid_line, shared_limit=False)
+                _carry_reask_for_retry()
+                continue
+            # chain-exhausted: an earlier entry this turn already left is still
+            # valid, so the turn ends with the ordinary transient failure.
+            last_error = (
+                f"{last_error}; no later Antigravity chain model remains in this turn"
+            )
+            last_failure_category = "transient"
+            break
         elif result.returncode != 0 and artifact_unavailable is None:
             last_error = f"agent command exited with {result.returncode}"
             classification_text, provider_verdict = _agent_failure_classification(

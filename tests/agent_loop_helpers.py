@@ -961,8 +961,10 @@ class FakeRunner(Runner):
                 self.antigravity_catalog_outputs if "models" in cmd else self.antigravity_outputs,
                 prompt=input_text or "\n".join(cmd),
             )
+            stderr = ""
             if isinstance(output, dict):
                 stdout = output.get("stdout", "")
+                stderr = output.get("stderr", "")
                 returncode = output.get("returncode", 0)
             else:
                 stdout, returncode = output
@@ -972,7 +974,7 @@ class FakeRunner(Runner):
             self._maybe_advance_pr_head_for_coder_followup(cmd)
             self._mark_agent_command_seen()
             log_path.write_text(f"$ {' '.join(cmd)}\n\n{stdout}", encoding="utf-8")
-            return CommandResult(cmd, cwd_path, stdout, "", returncode)
+            return CommandResult(cmd, cwd_path, stdout, stderr, returncode)
 
         return self.run(args, cwd=cwd, check=check)
 

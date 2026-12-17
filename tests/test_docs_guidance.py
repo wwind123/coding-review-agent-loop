@@ -1030,7 +1030,7 @@ def test_antigravity_quota_group_docs_describe_default_chain():
         assert f"`{model}`" in readme
     # No repair chain exists any more (#2066): the retired repair models are
     # not documented as a chain.
-    removed = ("Gemini 3.7 Flash", "Gemini 3.6 Flash", "Gemini 3.1 Pro")
+    removed = ("Gemini 3.8 Flash", "Gemini 3.7 Flash", "Gemini 3.6 Flash", "Gemini 3.1 Pro")
     chain_sentences = [
         sentence
         for text in (guide, readme)
