@@ -27,3 +27,5 @@ never rewritten or deleted. The detail doc describes the current design.
 - 2026-11-27: A staged-plan restart now rebuilds the pending failed-seat retry from the latest reconciliation record, as a PR restart does, so a failed secondary seat is force-selected in the next round instead of staying paused (#2140).
 
 - 2026-12-17: A planning candidate key that differs only in the surfaced requirement digest is no longer a contradictory-key history nor a broad transition: history stays intact and the transition is `recheck`, so no automatic force-full latch is raised. Approval binding stays exact-key, so stale approvals are still re-reviewed (#2234, #2238).
+
+- 2026-12-17: When the surfaced requirement set changes on an unchanged staged plan that lacks the new dispositions, the round skips reviewing the identical plan and goes straight to a planner revision carrying the orchestrator disposition blocker; it writes no record before the revision, so resume re-derives it, and exact-key approval by every required reviewer is still required (#2239).
