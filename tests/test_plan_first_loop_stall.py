@@ -852,9 +852,11 @@ def test_plan_no_progress_stops_a_staged_resume_over_repeated_history(tmp_path):
     assert len(_np_diagnostics(rerun, 4)) == 1
 
 
-def test_plan_staged_resume_after_a_new_signed_requirement_reviews_first(tmp_path):
+def test_plan_staged_resume_after_a_new_signed_requirement_revises_first(tmp_path):
     """`plan-requirement-change` under primary-then-panel: the issue digest is
-    unchanged, the surfaced requirement set changed, so the plan is reviewed."""
+    unchanged, the surfaced requirement set changed, so no no-progress stop
+    fires.  The unchanged plan lacks the new requirement's disposition, so the
+    planner revises it before any reviewer turn (#2239)."""
     history, config, _subject = _np_repeated_staged_history(tmp_path)
     signed = {
         "author": {"login": "maintainer"},
@@ -867,7 +869,7 @@ def test_plan_staged_resume_after_a_new_signed_requirement_reviews_first(tmp_pat
         run_issue_loop(rerun, issue_number=56, config=config, plan_first=True)
     except (AgentLoopError, HumanDecisionRequiredError, IndexError, StopIteration) as exc:
         assert not str(exc).startswith(NO_PROGRESS_PREFIX_TEXT), exc
-    assert _m1103_agent_calls(rerun)[:1] == ["codex"]
+    assert _m1103_agent_calls(rerun)[:1] == ["claude"]
     assert not any(
         NO_PROGRESS_PREFIX_TEXT in comment["body"] for comment in rerun.issue_comments[len(seeded):]
     )
