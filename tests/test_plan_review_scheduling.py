@@ -27,6 +27,7 @@ from coding_review_agent_loop.plan_review_scheduling import (
     PlanRevisionDescriptor,
     PlanSchedulerSnapshot,
     PlanTransitionClassification,
+    REQUIREMENT_ONLY_RECHECK_REASON,
     classify_plan_history,
     classify_plan_transition,
     make_plan_contract,
@@ -1699,3 +1700,196 @@ def test_2009_unknown_staging_feasibility_still_changes_the_contract():
     assert execution_recommendation_contract_identity(
         unknown
     ) != execution_recommendation_contract_identity(canonical)
+
+
+# --------------------------------------------------------------------------
+# #2234 / #2238: a requirement-digest-only key change
+# --------------------------------------------------------------------------
+
+
+def _digest_only_recheck() -> PlanTransitionClassification:
+    return classify_plan_transition(_key(), _key(requirements="req-2"))
+
+
+def test_plan_identity_matches_ignores_only_the_requirement_digest():
+    assert _key(requirements="req-2").plan_identity_matches(_key())
+    assert not _key(requirements="req-2").matches(_key())
+    assert _key().plan_identity_matches(_key())
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"subject": "b" * 64},
+        {"plan": "plan-2"},
+        {"strategy": "strategy-2"},
+        {"matrix": "matrix-2"},
+    ],
+)
+def test_plan_identity_matches_rejects_any_plan_component_difference(override):
+    assert not _key(requirements="req-2", **override).plan_identity_matches(_key())
+    assert not _key(**override).plan_identity_matches(_key())
+
+
+@pytest.mark.parametrize(
+    "incomplete",
+    [
+        PlanCandidateKey(
+            subject="a" * 64,
+            aggregate_plan_identity="plan-1",
+            execution_strategy_identity=None,
+            risk_test_matrix_identity="matrix-1",
+            surfaced_requirement_id_digest="req-1",
+        ),
+        PlanCandidateKey(
+            subject="a" * 64,
+            aggregate_plan_identity="plan-1",
+            execution_strategy_identity="strategy-1",
+            risk_test_matrix_identity="matrix-1",
+            surfaced_requirement_id_digest=None,
+        ),
+        _key(version=2),
+        _key(version=None),
+    ],
+    ids=["missing-component", "missing-digest", "generation-2", "unversioned"],
+)
+def test_plan_identity_matches_requires_two_complete_keys(incomplete):
+    assert not incomplete.plan_identity_matches(_key())
+    assert not _key().plan_identity_matches(incomplete)
+    assert not _key().plan_identity_matches(None)
+
+
+def test_requirement_digest_only_transition_is_a_recheck():
+    classification = _digest_only_recheck()
+    assert classification.kind == "recheck"
+    assert not classification.broad
+    assert classification.reason == REQUIREMENT_ONLY_RECHECK_REASON
+    # The same holds with an authenticated edit revision supplied.
+    with_revision = classify_plan_transition(
+        _key(), _key(requirements="req-2"), _revision(newly_published=True)
+    )
+    assert with_revision.kind == "recheck"
+    assert with_revision.reason == REQUIREMENT_ONLY_RECHECK_REASON
+
+
+def test_requirement_digest_only_transition_with_a_new_hold_stays_broad():
+    classification = classify_plan_transition(
+        _key(),
+        _key(requirements="req-2"),
+        _revision(
+            operation_fields=(),
+            matrix_operations=(),
+            operations_observed=True,
+            newly_published=True,
+        ),
+        previous_contracts=_contracts(),
+        current_contracts=_contracts(),
+    )
+    assert classification.broad
+    assert "dispositions-only hold" in classification.reason
+
+
+@pytest.mark.parametrize(
+    "override", [{"plan": "plan-2"}, {"strategy": "strategy-2"}, {"matrix": "matrix-2"}]
+)
+def test_digest_change_with_a_plan_component_change_keeps_existing_rules(override):
+    current = _key(requirements="req-2", **override)
+    unauthenticated = classify_plan_transition(_key(), current)
+    assert unauthenticated.broad
+    assert "no authenticated revision" in unauthenticated.reason
+    if "plan" in override:
+        narrow = classify_plan_transition(
+            _key(),
+            current,
+            _revision(),
+            previous_contracts=_contracts(),
+            current_contracts=_contracts(),
+        )
+        assert narrow.kind == "narrow"
+    broad = classify_plan_transition(
+        _key(),
+        current,
+        _revision(),
+        previous_contracts=_contracts(),
+        current_contracts=_contracts(human_requirement_disposition_digest="disp-2"),
+    )
+    assert broad.broad
+
+
+def test_digest_only_transition_after_the_panel_does_not_latch_the_board():
+    classification = _digest_only_recheck()
+    snapshot = PlanSchedulerSnapshot(
+        contract=_contract(),
+        previous_key=_key(),
+        current_key=_key(requirements="req-2"),
+        panel_evidence=True,
+    )
+    # No approval binds to the new key, so the primary re-approves first.
+    first = select_plan_reviewers(snapshot, classification)
+    assert first.selected_reviewers == (PRIMARY,)
+    assert first.phase == "remediation"
+    assert first.phase != "full-board"
+    assert not first.latches_force_full
+    # Then the final sweep covers every reviewer still missing an approval.
+    sweep = select_plan_reviewers(snapshot, classification, qualifying_approvals=(PRIMARY,))
+    assert sweep.selected_reviewers == SECONDARIES
+    assert sweep.phase == "final-secondary-sweep"
+    assert not sweep.latches_force_full
+
+
+def test_digest_only_transition_routes_active_obligations_to_their_owners():
+    decision = select_plan_reviewers(
+        PlanSchedulerSnapshot(
+            contract=_contract(),
+            previous_key=_key(),
+            current_key=_key(requirements="req-2"),
+            panel_evidence=True,
+            obligations=(_obligation(owners=("Claude",)),),
+        ),
+        _digest_only_recheck(),
+    )
+    assert set(decision.selected_reviewers) == {PRIMARY, "Claude"}
+    assert decision.phase == "remediation"
+    assert not decision.latches_force_full
+
+
+def test_digest_only_transition_before_the_panel_is_a_plain_primary_turn():
+    decision = select_plan_reviewers(
+        _snapshot(previous_key=_key(), current_key=_key(requirements="req-2")),
+        _digest_only_recheck(),
+    )
+    assert decision.selected_reviewers == (PRIMARY,)
+    assert decision.phase == "primary"
+    assert STRICT_PRE_PANEL_PREFIX not in decision.reason
+    assert not decision.latches_force_full
+
+
+def test_digest_only_transition_keeps_an_existing_automatic_latch():
+    decision = select_plan_reviewers(
+        PlanSchedulerSnapshot(
+            contract=_contract(),
+            previous_key=_key(),
+            current_key=_key(requirements="req-2"),
+            panel_evidence=True,
+            force_full=True,
+            force_full_source="automatic",
+        ),
+        _digest_only_recheck(),
+    )
+    assert decision.selected_reviewers == BOARD
+    assert decision.phase == "full-board"
+    assert decision.latches_force_full
+
+
+def test_digest_only_transition_keeps_the_operator_override():
+    decision = select_plan_reviewers(
+        _snapshot(
+            previous_key=_key(),
+            current_key=_key(requirements="req-2"),
+            operator_force_full=True,
+        ),
+        _digest_only_recheck(),
+    )
+    assert decision.selected_reviewers == BOARD
+    assert decision.phase == "full-board"
+    assert decision.reason.startswith(OPERATOR_PLAN_FORCE_FULL_REASON)

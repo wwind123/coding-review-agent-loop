@@ -2979,3 +2979,156 @@ def test_plan_own_rejected_publication_closes_and_discards_the_replayable_peer(t
     assert not any("Delete these" in body for body in runner.comments)
 
 
+
+
+def test_resume_after_a_requirement_only_change_keeps_staged_history_intact(
+    tmp_path, monkeypatch, capsys
+):
+    """#2234 / #2238 `digest-only-resume-intact`.
+
+    An approved staged plan is resumed after one new signed comment that leaves
+    the plan text unchanged.  Phase A: every checkpoint reviewing the unchanged
+    candidate under the new requirement digest keeps the history intact, is a
+    requirement-only recheck, and raises no force-full latch; the stale panel
+    approval is re-reviewed.  Phase B: the planner revision that adds the new
+    disposition is a genuine cross-cutting change, so its existing broad
+    classification (and latch) is permitted, and planning completes only after
+    every required reviewer freshly approves the final exact key.
+    """
+    from test_board_change import _patch_requirements
+    from coding_review_agent_loop.plan_review_scheduling import (
+        REQUIREMENT_ONLY_RECHECK_REASON,
+    )
+
+    first = _FakeRunner(
+        claude_outputs=[structured_v1_plan_state()],
+        codex_outputs=[structured_plan_review(state="approved")],
+        gemini_outputs=[structured_plan_review(state="approved", reviewer="Google Gemini")],
+    )
+    config = _staged_plan_config(tmp_path, max_rounds=6)
+    assert run_issue_loop(first, issue_number=56, config=config, plan_first=True) == 0
+    history = list(first.issue_comments)
+    before = _plan_round_records(first)
+    approved_key = next(
+        record.plan_candidate_key
+        for record in reversed(before)
+        if record.phase == "scheduler-prelaunch" and record.plan_candidate_key
+    )
+    # The first run opened the panel (primary approval, then the audit).
+    assert any(record.scheduler_phase == "secondary-audit" for record in before)
+
+    requirement = HumanReviewRequirement(
+        source_type="Issue comment",
+        author="maintainer",
+        created_at="2026-05-18T08:00:00Z",
+        url="https://github.com/OWNER/REPO/issues/56#issuecomment-9",
+        body="Approve the screenshot digests only.",
+    )
+    _patch_requirements(monkeypatch, [requirement])
+    dispositions = [
+        {
+            "requirement_id": requirement.requirement_id,
+            "disposition": "addressed",
+            "evidence": "The screenshot digests are approved.",
+        }
+    ]
+    base = AuthenticatedPlanState.from_plan(
+        validate_structured_plan_state(structured_v1_plan_state()), round_number=1
+    )
+    disposition_patch = {
+        "schema_version": 1,
+        "kind": "plan_revision_patch",
+        "semantic_patch_contract_version": 1,
+        "state": "blocking",
+        "summary": "Record the disposition for the new signed requirement.",
+        "prior_plan_item_dispositions": [
+            {
+                "item_id": "item-1",
+                "disposition": "resolved",
+                "rationale": "The plan now records the requirement disposition.",
+            }
+        ],
+        "base_round_number": 1,
+        "base_state_identity": base.state_identity,
+        "operations": [
+            {"op": "replace", "field": "human_requirement_dispositions", "value": dispositions}
+        ],
+    }
+    planner_revision = (
+        json.dumps(disposition_patch)
+        + f"\n{HUMAN_REQUIREMENTS_ADDRESSED_MARKER}\n### Human requirements\n"
+        f"- {requirement.requirement_id}: the screenshot digests are approved.\n"
+        "<!-- AGENT_PLAN_STATE: blocking -->\n-- Anthropic Claude"
+    )
+    acknowledged = dict(
+        state="approved",
+        human_requirements_resolved=True,
+        human_requirement_dispositions=dispositions,
+    )
+    resolved = [{"item_id": "item-1", "disposition": "resolved"}]
+    rerun = _FakeRunner(
+        issue_comments=history,
+        claude_outputs=[planner_revision],
+        codex_outputs=[
+            structured_plan_review(**acknowledged),
+            structured_plan_review(prior_plan_item_dispositions=resolved, **acknowledged),
+        ],
+        gemini_outputs=[
+            structured_plan_review(
+                reviewer="Google Gemini", prior_plan_item_dispositions=resolved, **acknowledged
+            )
+        ],
+    )
+    capsys.readouterr()
+    assert run_issue_loop(
+        rerun, issue_number=56, config=replace(config, quiet=False), plan_first=True
+    ) == 0
+    messages = capsys.readouterr().err.splitlines()
+    assert any("Planning round" in message for message in messages)
+
+    fresh = _plan_round_records(rerun)[len(before):]
+    prelaunches = [record for record in fresh if record.phase == "scheduler-prelaunch"]
+    unchanged = [
+        record
+        for record in prelaunches
+        if record.plan_candidate_key["aggregate_plan_identity"]
+        == approved_key["aggregate_plan_identity"]
+    ]
+    # Phase A: the unchanged candidate under the new requirement digest.
+    assert unchanged
+    for record in unchanged:
+        key = record.plan_candidate_key
+        assert key["subject"] == approved_key["subject"]
+        assert key["execution_strategy_identity"] == approved_key["execution_strategy_identity"]
+        assert key["risk_test_matrix_identity"] == approved_key["risk_test_matrix_identity"]
+        assert (
+            key["surfaced_requirement_id_digest"]
+            != approved_key["surfaced_requirement_id_digest"]
+        )
+        assert REQUIREMENT_ONLY_RECHECK_REASON in record.scheduler_reasons
+        assert not record.scheduler_force_full
+        assert record.scheduler_force_full_source != "automatic"
+        assert record.scheduler_phase != "full-board"
+        assert not any("fallback" in reason for reason in record.scheduler_reasons)
+    assert not any("contradictory-key" in message for message in messages)
+    assert not any(
+        "no-progress detector skipped: degraded planning history" in message
+        for message in messages
+    )
+    assert any(
+        "Gemini's resumed approval is bound to a stale requirement set" in message
+        for message in messages
+    )
+    # Phase B: the disposition revision is a genuine plan change; its existing
+    # broad/latch behaviour is permitted and not asserted absent.  Completion
+    # still needs every required reviewer's fresh approval of the final key.
+    final_key = prelaunches[-1].plan_candidate_key
+    assert final_key["aggregate_plan_identity"] != approved_key["aggregate_plan_identity"]
+    assert {
+        record.agent
+        for record in fresh
+        if record.role == "reviewer"
+        and record.state == "approved"
+        and record.plan_candidate_key == final_key
+    } == {"Codex", "Gemini"}
+    assert _m1103_agent_calls(rerun) == ["codex", "claude", "codex", "gemini"]

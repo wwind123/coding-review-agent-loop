@@ -458,6 +458,31 @@ class PlanCandidateKey:
             return False
         return self.components == other.components
 
+    def plan_identity_matches(self, other: "PlanCandidateKey | None") -> bool:
+        """Key equality that ignores only ``surfaced_requirement_id_digest``.
+
+        Not to be confused with the plan-identity digest helper: this compares
+        two candidate keys component by component, skipping the surfaced
+        requirement digest.  Both keys must be ``complete``.  A difference in
+        the requirement digest alone is a requirement change, not a plan
+        change (#2234); approval binding still uses the exact :meth:`matches`.
+        """
+        if other is None:
+            return False
+        if not self.complete or not other.complete:
+            return False
+        return self._plan_components == other._plan_components
+
+    @property
+    def _plan_components(self) -> tuple[object, ...]:
+        """Every identity component except the surfaced requirement digest."""
+        return (
+            self.subject,
+            self.aggregate_plan_identity,
+            self.execution_strategy_identity,
+            self.risk_test_matrix_identity,
+        )
+
     def as_dict(self) -> dict[str, object]:
         return {
             "subject": self.subject,
@@ -841,6 +866,11 @@ _HOLD_REASON = (
 )
 
 
+REQUIREMENT_ONLY_RECHECK_REASON = (
+    "only the surfaced planning-requirement set changed; every plan component is unchanged"
+)
+
+
 def classify_plan_transition(
     previous_key: PlanCandidateKey | None,
     current_key: PlanCandidateKey | None,
@@ -888,6 +918,12 @@ def classify_plan_transition(
         return PlanTransitionClassification(
             "recheck", "the candidate plan key is unchanged"
         )
+    if current_key.plan_identity_matches(previous_key):
+        # Only the surfaced planning-requirement digest moved (#2234).  Every
+        # approval stays exact-key bound, so reviewers still re-approve the
+        # identical plan, but this is not a broad plan change and must not
+        # latch the post-panel full board.
+        return PlanTransitionClassification("recheck", REQUIREMENT_ONLY_RECHECK_REASON)
     if revision is None:
         return PlanTransitionClassification(
             "broad", "the candidate plan key changed with no authenticated revision"

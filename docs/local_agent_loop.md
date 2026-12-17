@@ -5232,7 +5232,8 @@ the phase of the board that just finished.
 
 The planning flow has no diff, so the classifier uses authenticated data only
 and never attributes a patch operation to a finding or an owner. It reports
-`recheck` when the candidate key is unchanged; `narrow` when the revision is an
+`recheck` when the candidate key is unchanged or differs only in the surfaced
+requirement digest (a new signed comment on an unchanged plan); `narrow` when the revision is an
 authenticated `semantic-patch-v1` bound to the immediately preceding base
 identity whose operations touch only `summary`, `plan_steps`, `deferred_work`,
 `plan_actions`, `external_dependencies`, and risk-matrix row add/edit
@@ -5241,7 +5242,12 @@ dispositions, `additional_closing_issue_ids`, and architecture-impact status are
 all unchanged; and `broad` for everything else, including a full-state rewrite,
 a missing or unbindable sidecar, and an unreconstructible ledger. A routine
 remediation revision that edits plan steps and matrix rows therefore stays
-narrow and does not latch the complete board on the first revision. Ownership
+narrow and does not latch the complete board on the first revision. A
+requirement-digest-only transition raises no automatic latch, but every stored
+approval is still bound to the exact key, so each required reviewer re-approves
+the identical plan under the new requirement set. A later genuine plan revision,
+such as the one that adds the new requirement's disposition, keeps the existing
+broad and latch rules. Ownership
 always comes from the canonical finding ledger, never from the patch: an active
 planning obligation is a `blocking` **or** `same-plan` finding, so a Same-plan
 panel follow-up keeps its durable owner and routes the next round to
@@ -5882,7 +5888,7 @@ one outcome each, so the same durable history can never both continue and stop:
 | --- | --- | --- |
 | A `absent` | The record carries no scheduler fields at all (every legacy and full-board planning comment). | Conservative fallback; continue. |
 | B `invalid` | Scheduler fields extracted but are partial, malformed, or internally contradictory. | Conservative fallback; continue. |
-| C `contradictory-key` | The record decodes valid but its persisted key components contradict the canonical plan. | Conservative fallback; continue. |
+| C `contradictory-key` | The record decodes valid but a persisted plan component (subject, aggregate plan, execution-strategy or risk-matrix identity, or key generation) contradicts the canonical plan. A difference only in the surfaced requirement digest is a requirement change, not a contradiction, and keeps the history intact. | Conservative fallback; continue. |
 | D transport failure | The planning round-metadata record set cannot be extracted at all. | Stop with the planning diagnostic. |
 
 Before a qualified opening the fallback re-invokes only the primary with full

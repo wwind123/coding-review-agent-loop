@@ -25,3 +25,5 @@ never rewritten or deleted. The detail doc describes the current design.
 - 2026-11-25: `--plan-primary-stall-rounds`, `--plan-step-back-rounds`, `--plan-step-back-escalation-rounds` and `--plan-sweep-rounds` are removed after their one-release window and are now startup errors naming `--no-progress-rounds`; `--plan-sweep-reasoning-effort` stays live (#2162, #2098).
 
 - 2026-11-27: A staged-plan restart now rebuilds the pending failed-seat retry from the latest reconciliation record, as a PR restart does, so a failed secondary seat is force-selected in the next round instead of staying paused (#2140).
+
+- 2026-12-17: A planning candidate key that differs only in the surfaced requirement digest is no longer a contradictory-key history nor a broad transition: history stays intact and the transition is `recheck`, so no automatic force-full latch is raised. Approval binding stays exact-key, so stale approvals are still re-reviewed (#2234, #2238).

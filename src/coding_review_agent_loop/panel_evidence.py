@@ -990,7 +990,7 @@ def _classify_staged_plan_history(
     key_contradiction = bool(
         previous_key is not None
         and previous_key.subject == current_key.subject
-        and not previous_key.matches(current_key)
+        and not previous_key.plan_identity_matches(current_key)
     )
     # Degradation is scoped to the current recoverable boundary: the latest
     # valid planning scheduler checkpoint.  An invalid record written before
@@ -1011,7 +1011,7 @@ def _classify_staged_plan_history(
         if (
             record_key is not None
             and record_key.subject == current_key.subject
-            and not record_key.matches(current_key)
+            and not record_key.plan_identity_matches(current_key)
         ):
             key_contradiction = True
             previous_key = record_key
