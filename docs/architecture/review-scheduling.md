@@ -374,7 +374,14 @@ fallback (strict primary-only before a qualified opening, complete board with an
 automatic latch after one), and only a transport extraction failure stops the
 run, checked at startup and at every round boundary. Degradation is scoped to
 the latest valid planning scheduler checkpoint, so an older invalid record stays
-auditable without pinning later rounds to the fallback, and the persisted
+auditable without pinning later rounds to the fallback. A same-subject key
+contradicts the canonical plan only when a plan component differs or a key is
+incomplete; a difference only in the surfaced requirement digest is a requirement
+change that keeps history intact, and the transition classifier reports it as
+`recheck`, so it raises no automatic latch while exact-key approval binding still
+requires every reviewer's fresh approval. A later genuine plan revision, such as
+adding the new requirement's disposition, keeps the broad and latch rules
+(#2234). The persisted
 planning contract is immutable under both policies. A carried exact-key
 approval is honored only when it also carried the acknowledgement for exactly
 the currently surfaced planning-requirement ID set, so the signed-requirement

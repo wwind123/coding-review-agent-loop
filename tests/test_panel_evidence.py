@@ -7,7 +7,12 @@ from types import SimpleNamespace
 import pytest
 from coding_review_agent_loop.cli import AgentLoopError, run_issue_loop
 from coding_review_agent_loop.github import HumanReviewRequirement
-from coding_review_agent_loop.plan_review_scheduling import PlanCandidateKey
+from coding_review_agent_loop.plan_review_scheduling import (
+    PLAN_HISTORY_CONTRADICTORY_KEY,
+    PLAN_HISTORY_INTACT,
+    PlanCandidateKey,
+    surfaced_requirement_id_digest,
+)
 from coding_review_agent_loop.panel_evidence import PostedRoundMetadata, _plan_subject
 from coding_review_agent_loop.discuss_loop import _attach_round_metadata
 from coding_review_agent_loop.round_metadata import (
@@ -293,3 +298,149 @@ def test_operator_opening_requires_a_complete_candidate_key(tmp_path):
     assert partial_evidence.opened is False
     assert complete_evidence.opened is True
     assert complete_evidence.opening_source == "operator"
+
+
+# --------------------------------------------------------------------------
+# #2234 / #2238: a requirement-digest-only key change is not a contradiction
+# --------------------------------------------------------------------------
+
+
+def _latest_valid_plan_checkpoint(comments):
+    latest = None
+    for comment in comments:
+        match = re.search(r"<!-- AGENT_LOOP_META: (?P<payload>\S+) -->", comment.body)
+        if match is None:
+            continue
+        metadata = _decode_round_metadata(match.group("payload"))
+        if metadata.flow == "plan" and metadata.scheduler_metadata_status == "valid":
+            latest = metadata
+    assert latest is not None
+    return latest
+
+
+def _with_appended_checkpoint(comments, checkpoint, key, *, idle):
+    comments = list(comments)
+    if idle:
+        comments.append(SimpleNamespace(body=_attach_round_metadata(
+            "Settled planning round", PostedRoundMetadata(
+                flow="plan", role="summary", agent="Orchestrator",
+                round_number=checkpoint.round_number, subject=key.subject,
+                phase="reconciliation",
+            )
+        )))
+    comments.append(SimpleNamespace(body=_attach_round_metadata(
+        "Plan review scheduling audit.\n\n-- Orchestrator",
+        replace(checkpoint, phase="scheduler-prelaunch", plan_candidate_key=key.as_dict()),
+    )))
+    return comments
+
+
+def _classify(comments, current_key):
+    records = panel_evidence._extract_round_metadata_records(comments, flow="plan")
+    return panel_evidence._classify_staged_plan_history(records, current_key=current_key)
+
+
+@pytest.mark.parametrize("idle", [False, True], ids=["latest-checkpoint", "idle-post-boundary"])
+def test_requirement_digest_only_checkpoint_keeps_history_intact(tmp_path, idle):
+    _config, comments = _completed_staged_plan_comments(tmp_path)
+    checkpoint = _latest_valid_plan_checkpoint(comments)
+    stored_key = panel_evidence._plan_key_from_payload(checkpoint.plan_candidate_key)
+    moved = replace(stored_key, surfaced_requirement_id_digest="9" * 16)
+    assert moved.plan_identity_matches(stored_key) and not moved.matches(stored_key)
+
+    comments = _with_appended_checkpoint(comments, checkpoint, moved, idle=idle)
+
+    history = _classify(comments, stored_key)
+    assert history.history_class == PLAN_HISTORY_INTACT
+
+
+@pytest.mark.parametrize("idle", [False, True], ids=["latest-checkpoint", "idle-post-boundary"])
+@pytest.mark.parametrize(
+    "component",
+    ["aggregate_plan_identity", "execution_strategy_identity", "risk_test_matrix_identity"],
+)
+def test_plan_component_mismatch_is_still_contradictory_key(tmp_path, idle, component):
+    _config, comments = _completed_staged_plan_comments(tmp_path)
+    checkpoint = _latest_valid_plan_checkpoint(comments)
+    stored_key = panel_evidence._plan_key_from_payload(checkpoint.plan_candidate_key)
+    # Also move the digest: a component change is never masked by it.
+    contradictory = replace(
+        stored_key, **{component: "f" * 64, "surfaced_requirement_id_digest": "9" * 16}
+    )
+
+    comments = _with_appended_checkpoint(comments, checkpoint, contradictory, idle=idle)
+
+    history = _classify(comments, stored_key)
+    assert history.history_class == PLAN_HISTORY_CONTRADICTORY_KEY
+
+
+@pytest.mark.parametrize(
+    "incomplete",
+    [
+        {"execution_strategy_identity": None},
+        {"surfaced_requirement_id_digest": None},
+        {"execution_strategy_contract_version": 2},
+    ],
+    ids=["missing-plan-component", "missing-digest", "not-generation-1"],
+)
+def test_same_subject_incomplete_persisted_key_is_still_contradictory(tmp_path, incomplete):
+    _config, comments = _completed_staged_plan_comments(tmp_path)
+    records = panel_evidence._extract_round_metadata_records(comments, flow="plan")
+    latest = max(
+        (
+            record
+            for record in records
+            if record.metadata.scheduler_metadata_status == "valid"
+            and record.metadata.scheduler_contract is not None
+        ),
+        key=lambda record: record.index,
+    )
+    stored_key = panel_evidence._plan_key_from_payload(latest.metadata.plan_candidate_key)
+    partial = replace(stored_key, **incomplete)
+    assert not partial.complete and partial.subject == stored_key.subject
+    records = [
+        replace(record, metadata=replace(record.metadata, plan_candidate_key=partial.as_dict()))
+        if record.index == latest.index
+        else record
+        for record in records
+    ]
+
+    history = panel_evidence._classify_staged_plan_history(records, current_key=stored_key)
+    assert history.history_class == PLAN_HISTORY_CONTRADICTORY_KEY
+
+
+def test_managed_ci_plan_recovery_fails_closed_after_a_digest_only_change(tmp_path):
+    """Staged approvals bound to the previous requirement digest never carry."""
+    config, comments = _completed_staged_plan_comments(tmp_path)
+    plan_text, plan_round = pr_loop_support._resume_plan_round(
+        comments, configured_reviewers=panel_evidence.reviewers(config)
+    )
+    requirement = HumanReviewRequirement(
+        source_type="Issue comment",
+        author="maintainer",
+        created_at="2026-05-17T08:10:00Z",
+        url="https://github.com/OWNER/REPO/issues/56#issuecomment-1",
+        body="Approve the screenshot digests only.",
+    )
+    checkpoint = _latest_valid_plan_checkpoint(comments)
+    stored_key = panel_evidence._plan_key_from_payload(checkpoint.plan_candidate_key)
+    surfaced = panel_evidence._surfaced_reviewer_requirement_ids(
+        (requirement,), requirement_scope="planning requirements"
+    )
+    moved = replace(
+        stored_key,
+        surfaced_requirement_id_digest=surfaced_requirement_id_digest(surfaced),
+    )
+    assert moved.plan_identity_matches(stored_key) and not moved.matches(stored_key)
+    # The history itself is intact: the refusal comes from exact-key carry.
+    assert _classify(comments, moved).history_class == PLAN_HISTORY_INTACT
+
+    with pytest.raises(AgentLoopError, match="incomplete"):
+        panel_evidence._require_complete_canonical_plan_approval(
+            comments,
+            config=config,
+            plan_text=plan_text,
+            plan_round=plan_round,
+            human_requirements=(requirement,),
+            error_message="incomplete",
+        )
