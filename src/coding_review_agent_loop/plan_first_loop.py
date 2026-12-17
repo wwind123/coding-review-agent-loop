@@ -71,6 +71,14 @@ from .plan_verification import (
     legacy_requirement_fallback,
     plan_coder_dispositions_complete,
 )
+from .plan_requirement_change import (
+    REQUIREMENT_DISPOSITION_BLOCKER_REASON,
+    REQUIREMENT_DISPOSITION_FIRST_LOG,
+    current_round_work_state,
+    open_disposition_blocker,
+    requirement_change_budget_message,
+    requirement_change_needs_planner_first,
+)
 from .pr_board_state import check_lineage_floor
 from .reviewer_floor import board_floor_enabled
 from .decomposition import (
@@ -244,6 +252,7 @@ from .panel_evidence import (
     _derive_plan_panel_evidence,
     _carried_plan_approvals,
     _classify_staged_plan_history,
+    _plan_key_from_payload,
     plan_issue_text_digest,
     _planner_candidate_rounds,
     _plan_growth_candidate_count,
@@ -2012,6 +2021,72 @@ def _run_plan_first_loop_body(
             ownership_review_failure = plan_ownership_diagnostic(
                 current_plan, _current_execution_recommendation(current_plan, issue_context.comments)
             )
+        # Computed once per round: the planner-first decision (#2239) and the
+        # stale-approval loop below read the same coder attestation.
+        plan_dispositions_complete = plan_coder_dispositions_complete(
+            current_coder_output,
+            plan_hr_ids,
+            sidecar_payload=(
+                current_plan_sidecar.to_payload() if current_plan_sidecar is not None else None
+            ),
+            response_form=current_response_form,
+        )
+        resumed_legacy_fallback = legacy_requirement_fallback(
+            plan_dispositions_complete, plan_hr_ids
+        )
+
+        def _resumed_approval_binding(record: PostedRoundRecord) -> str:
+            """One binding call shared by the planner-first decision and the stale loop."""
+            return approval_record_binding(
+                record,
+                current_key=current_plan_key,
+                surfaced_ids=plan_hr_ids,
+                parent_ids=plan_parent_requirement_ids,
+                legacy_fallback=resumed_legacy_fallback,
+                check_acknowledgement=False,
+            )
+
+        # Requirement-change planner-first round (#2239): set only by the
+        # decision below; no reviewer reviews the unchanged plan this round.
+        requirement_disposition_first = False
+
+        def _requirement_change_first(
+            history_class: str | None,
+            previous_key: PlanCandidateKey | None,
+            panel_evidence_now: PlanPanelEvidence,
+            records: Sequence[PostedRoundRecord],
+        ) -> bool:
+            round_work = current_round_work_state(
+                current_resume,
+                round_number=round_number,
+                spool_records=plan_round_spool.has_records(),
+                failed_seat_retry=bool(
+                    pending_failed_seat_retries(records)
+                    or (plan_force_reinvoke_seats & set(plan_reviewer_names))
+                ),
+                current_key=current_plan_key,
+                key_of=lambda record: _plan_key_from_payload(record.metadata.plan_candidate_key),
+                approval_binding=_resumed_approval_binding,
+            )
+            decided = requirement_change_needs_planner_first(
+                staged_planning=staged_planning,
+                history_class=history_class,
+                previous_key=previous_key,
+                current_key=current_plan_key,
+                surfaced_requirement_ids=plan_hr_ids,
+                dispositions_complete=plan_dispositions_complete,
+                round_work=round_work,
+                approved_shortcut=plan_approved_shortcut,
+                ownership_review_failure=ownership_review_failure,
+                premature_secondary_stop=bool(
+                    not panel_evidence_now.opened
+                    and not plan_operator_force_full
+                    and panel_evidence_now.premature_secondary_reviews
+                ),
+            )
+            if decided:
+                log(config, f"Planning round {round_number}: {REQUIREMENT_DISPOSITION_FIRST_LOG}")
+            return decided
 
         plan_reset_round = False
         # The staged branch's fresh raw history for this round, reused by the
@@ -2133,6 +2208,22 @@ def _run_plan_first_loop_body(
                     else "fails the plan-growth gate"
                 )
                 + "; no panel review is scheduled on it",
+            )
+            # The growth- or narrow-owned reviewer-less round still carries the
+            # disposition blocker when the requirement set changed (#2239).
+            growth_history = _classify_staged_plan_history(
+                plan_records, current_key=current_plan_key
+            )
+            growth_projected = project_plan_history(plan_records)
+            requirement_disposition_first = _requirement_change_first(
+                growth_history.history_class,
+                growth_history.previous_key,
+                _derive_plan_panel_evidence(
+                    growth_projected,
+                    primary_reviewer=plan_primary_name,
+                    required_reviewers=plan_reviewer_names,
+                ),
+                growth_projected,
             )
         def _check_plan_no_progress() -> None:
             """Stop with exit 4 when K completed rounds and the live plan are unchanged."""
@@ -2415,37 +2506,44 @@ def _run_plan_first_loop_body(
                     plan_ledger_view(prior_unresolved_items)
                 ),
             )
-            try:
-                plan_scheduler_decision = None if plan_approved_shortcut else select_plan_reviewers(
-                    plan_snapshot,
-                    plan_classification,
-                    qualifying_approvals=plan_qualifying_approvals,
-                    phase=plan_snapshot.phase,
-                )
-            except PlanPrePanelSafetyError as exc:
-                stop_plan_pre_panel(str(exc), round_number=round_number)
-                raise
-            plan_scheduler_decision = None if plan_approved_shortcut else _keep_reused_amendment_round_reviews(
-                plan_scheduler_decision,
-                lineage=plan_contract_lineage,
-                round_number=round_number,
-                current_resume=current_resume,
-                eligible=lambda name: (
-                    name == plan_primary_name or plan_panel_evidence.opened
-                ),
+            # Requirement-change planner-first round (#2239): decided after the
+            # stage-1 classification and before scheduler selection, so a skip
+            # writes no scheduler checkpoint and evaluates no latch.
+            requirement_disposition_first = _requirement_change_first(
+                plan_history_class, plan_previous_key, plan_panel_evidence, plan_records
             )
-            if plan_scheduler_decision is not None and (
-                # A failed seat of a continued round is invoked again (#2129),
-                # rebuilt from the latest reconciliation record after a
-                # restart (#2140), as the PR loop does.
-                plan_force_reinvoke_seats := (
-                    plan_force_reinvoke_seats | pending_failed_seat_retries(plan_records)
-                ) & set(plan_reviewer_names)
-            ):
-                plan_scheduler_decision = force_select_failed_seats(
-                    plan_scheduler_decision, plan_force_reinvoke_seats, plan_reviewer_names)
-                log(config, f"Planning round {round_number}: re-invoking failed seat(s) "
-                            f"{', '.join(sorted(plan_force_reinvoke_seats))}")
+            if not requirement_disposition_first:
+                try:
+                    plan_scheduler_decision = None if plan_approved_shortcut else select_plan_reviewers(
+                        plan_snapshot,
+                        plan_classification,
+                        qualifying_approvals=plan_qualifying_approvals,
+                        phase=plan_snapshot.phase,
+                    )
+                except PlanPrePanelSafetyError as exc:
+                    stop_plan_pre_panel(str(exc), round_number=round_number)
+                    raise
+                plan_scheduler_decision = None if plan_approved_shortcut else _keep_reused_amendment_round_reviews(
+                    plan_scheduler_decision,
+                    lineage=plan_contract_lineage,
+                    round_number=round_number,
+                    current_resume=current_resume,
+                    eligible=lambda name: (
+                        name == plan_primary_name or plan_panel_evidence.opened
+                    ),
+                )
+                if plan_scheduler_decision is not None and (
+                    # A failed seat of a continued round is invoked again (#2129),
+                    # rebuilt from the latest reconciliation record after a
+                    # restart (#2140), as the PR loop does.
+                    plan_force_reinvoke_seats := (
+                        plan_force_reinvoke_seats | pending_failed_seat_retries(plan_records)
+                    ) & set(plan_reviewer_names)
+                ):
+                    plan_scheduler_decision = force_select_failed_seats(
+                        plan_scheduler_decision, plan_force_reinvoke_seats, plan_reviewer_names)
+                    log(config, f"Planning round {round_number}: re-invoking failed seat(s) "
+                                f"{', '.join(sorted(plan_force_reinvoke_seats))}")
             plan_force_reinvoke_seats = set()
             plan_selected_names = set(plan_scheduler_decision.selected_reviewers) if plan_scheduler_decision else set()
             round_reviewers = tuple(
@@ -2462,31 +2560,13 @@ def _run_plan_first_loop_body(
         # A resumed approval bound to a stale requirement set (issue or
         # authoritative parent) is never reused: its reviewer reviews the plan
         # again under the current requirements (#1377).
-        resumed_legacy_fallback = legacy_requirement_fallback(
-            plan_coder_dispositions_complete(
-                current_coder_output,
-                plan_hr_ids,
-                sidecar_payload=(
-                    current_plan_sidecar.to_payload() if current_plan_sidecar is not None else None
-                ),
-                response_form=current_response_form,
-            ),
-            plan_hr_ids,
-        )
         for stale_name in [
             name
             for name, record in resumed_by_name.items()
             if record.metadata.state == "approved"
             and (
                 (staged_planning and plan_history_class == PLAN_HISTORY_CONTRADICTORY_KEY)
-                or approval_record_binding(
-                    record,
-                    current_key=current_plan_key,
-                    surfaced_ids=plan_hr_ids,
-                    parent_ids=plan_parent_requirement_ids,
-                    legacy_fallback=resumed_legacy_fallback,
-                    check_acknowledgement=False,
-                ) == "stale"
+                or _resumed_approval_binding(record) == "stale"
             )
         ]:
             log(
@@ -2590,6 +2670,15 @@ def _run_plan_first_loop_body(
                     + " as non-authoritative context only",
                 )
 
+        if requirement_disposition_first:
+            # After every mutation of resumed_by_name (the stale-approval loop
+            # and the pre-panel removal loop): only stale-digest non-approval
+            # reviews remain, replayed without a turn so no finding is lost.
+            round_reviewers = tuple(
+                reviewer for reviewer in configured_reviewers
+                if (record := resumed_by_name.get(agent_display_name(reviewer))) is not None
+                and record.metadata.state != "approved"
+            )
         if plan_approved_shortcut:
             round_reviewers = tuple(reviewer for reviewer in configured_reviewers
                                     if agent_display_name(reviewer) in resumed_by_name)
@@ -2612,6 +2701,7 @@ def _run_plan_first_loop_body(
         def _plan_round_closure(signal: RoundIncompleteSignal | None = None) -> object | None:
             """Round-wide closed-incomplete decision and writer on the plan surface (#2064)."""
             if (ownership_review_failure is not None or plan_approved_shortcut or plan_failed_seat_retry
+                    or requirement_disposition_first
                     or current_resume is None or current_resume.round_number != round_number or current_resume.reconciled):
                 return None
             order = [agent_display_name(reviewer) for reviewer in configured_reviewers]
@@ -2986,6 +3076,15 @@ def _run_plan_first_loop_body(
                 execution_mode_history_present=execution_mode_history_present,
             )
 
+        if requirement_disposition_first and any(
+            resumed_by_name.get(agent_display_name(reviewer)) is None
+            for reviewer in round_reviewers
+        ):
+            raise AgentLoopError(
+                f"Planning issue #{issue_number}: round {round_number} skips review of the "
+                "unchanged plan after a requirement-only change, but would invoke a plan "
+                "reviewer; refusing. No agent was invoked."
+            )
         if plan_approved_shortcut and any(
             resumed_by_name.get(agent_display_name(reviewer)) is None
             for reviewer in round_reviewers
@@ -3542,7 +3641,11 @@ def _run_plan_first_loop_body(
             failures=plan_failed_seats.values(), round_number=round_number, allowed_rounds=plan_round_limit)
         if (
             plan_round_parallel or same_model_note is not None or plan_failed_seats or plan_failed_seat_retry
-        ) and not (current_resume is not None and current_resume.reconciled and not plan_failed_seat_retry):
+        ) and not (current_resume is not None and current_resume.reconciled and not plan_failed_seat_retry) and (
+            # A planner-first round launches no reviewer turn: it posts no
+            # settlement record, only the planner revision (#2239).
+            not requirement_disposition_first
+        ):
             settled = ", ".join(agent_display_name(reviewer) for reviewer in round_reviewers)
             post_issue_comment(
                 runner, config=config, issue_number=issue_number,
@@ -3631,6 +3734,31 @@ def _run_plan_first_loop_body(
             plan_round_spool.discard()
             log(config, f"Planning round {round_number}: continuing to the planner revision with failed seat(s) "
                 f"{', '.join(plan_failed_seats)}; their carried items stay unchanged and they are invoked again next round")
+        if requirement_disposition_first:
+            # The disposition blocker the post-review gate would inject after a
+            # full review of the identical plan, injected before any review
+            # instead; an open carried one is reused, never duplicated (#2239).
+            synthetic_review = "Orchestrator plan review:\n\n" + REQUIREMENT_DISPOSITION_BLOCKER_REASON
+            carried_blocker = open_disposition_blocker(unresolved_items)
+            if carried_blocker is None:
+                synthetic_review, new_item = _plan_acknowledgement_blocker(
+                    REQUIREMENT_DISPOSITION_BLOCKER_REASON, round_number=round_number,
+                    item_number=next_unresolved_item_number,
+                )
+                round_new_unresolved_items.append(new_item)
+                next_unresolved_item_number += 1
+                unresolved_items = [*unresolved_items, new_item]
+                blocker_id = new_item.item_id
+            else:
+                blocker_id = carried_blocker.item_id
+            log(
+                config,
+                f"Planning round {round_number}: current coder plan lacks complete human "
+                f"requirement dispositions; planner revision carries blocking plan item {blocker_id}",
+            )
+            blocking_reviews.append(("Orchestrator", synthetic_review))
+            must_fix_items = [item for item in unresolved_items if item.status in {"blocking", "same-plan"}]
+            all_approved = False
         if all_approved and not must_fix_items and issue_context.human_requirements:
             hr_ids = _surfaced_reviewer_requirement_ids(
                 issue_context.human_requirements,
@@ -3662,12 +3790,7 @@ def _run_plan_first_loop_body(
                         f"Planning round {round_number}: current coder plan lacks complete "
                         "human requirement dispositions; re-injecting as blocking plan item",
                     )
-                    reason = (
-                        "The current canonical coder plan lacks complete structured dispositions "
-                        "for the signed human requirements. Coder must provide one valid "
-                        "disposition with evidence for every surfaced requirement before a "
-                        "reviewer approval marker can be accepted."
-                    )
+                    reason = REQUIREMENT_DISPOSITION_BLOCKER_REASON
                     synthetic_review, new_item = _plan_acknowledgement_blocker(
                         reason, round_number=round_number,
                         item_number=next_unresolved_item_number,
@@ -3787,7 +3910,9 @@ def _run_plan_first_loop_body(
                 predicate="live exact-plan approval qualification",
             )
         growth_guard_revision = None
-        if plan_growth_notice is not None and all_approved and not must_fix_items:
+        if plan_growth_notice is not None and (
+            (all_approved and not must_fix_items) or requirement_disposition_first
+        ):
             # A non-compliant candidate can never pass, so neither a
             # reviewer-only panel advance nor an approval is spent on it: the
             # next round is a planner revision carrying the growth notice.
@@ -3943,8 +4068,9 @@ def _run_plan_first_loop_body(
         elif growth_guard_revision is not None:
             log(
                 config,
-                f"Planning round {round_number}: reviewers approved, but the plan fails the "
-                f"plan-growth gate ({plan_growth_violation}); starting a planner revision",
+                f"Planning round {round_number}: "
+                + ("the requirement set changed and" if requirement_disposition_first else "reviewers approved, but")
+                + f" the plan fails the plan-growth gate ({plan_growth_violation}); starting a planner revision",
             )
         elif all_approved and not must_fix_items and not plan_missing_approvals:
             return plan_execution._execute_approved_plan(
@@ -3994,6 +4120,8 @@ def _run_plan_first_loop_body(
             and growth_guard_revision is None
             and narrow_revision is None
             and not supersession_revision_pending
+            # A step-back never replaces the disposition revision (#2239).
+            and not requirement_disposition_first
         ):
             if not step_back_history_intact:
                 log(
@@ -4016,6 +4144,9 @@ def _run_plan_first_loop_body(
                     "restructures the plan as staged or justifies one-shot, or rerun with "
                     "--plan-growth-gate off."
                 )
+            if requirement_disposition_first:
+                raise AgentLoopError(requirement_change_budget_message(
+                    issue_number=issue_number, budget_label=plan_budget_label()))
             if plan_phase_advance_pending:
                 # Distinct from the blocking-plan-issues message: no reviewer
                 # reported a blocker, the run simply ran out of rounds while a

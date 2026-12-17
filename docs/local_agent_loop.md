@@ -5247,7 +5247,18 @@ requirement-digest-only transition raises no automatic latch, but every stored
 approval is still bound to the exact key, so each required reviewer re-approves
 the identical plan under the new requirement set. A later genuine plan revision,
 such as the one that adds the new requirement's disposition, keeps the existing
-broad and latch rules. Ownership
+broad and latch rules. When the unchanged plan also lacks dispositions for the
+new requirement set, reviewing it first is skipped: the round invokes no
+reviewer and posts nothing, and the orchestrator's disposition blocker goes
+straight into a planner revision (with any plan-growth or
+`--plan-narrow-staged` directive), whose result the normal scheduler then
+reviews. Every required reviewer still freshly approves the final exact plan.
+The skip round counts against `--max-rounds`; on the last round the run stops
+with a requirement-change budget message instead. An interrupted skip round
+reruns idempotently with the same single blocker item. A round that already
+holds a reconciliation, withheld parallel outcomes, failed-seat retry state, or
+a review that is not bound only to the previous requirement set keeps its
+existing path, as does the `all-reviewers` policy. Ownership
 always comes from the canonical finding ledger, never from the patch: an active
 planning obligation is a `blocking` **or** `same-plan` finding, so a Same-plan
 panel follow-up keeps its durable owner and routes the next round to

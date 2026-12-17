@@ -2,7 +2,7 @@
 
 How reviewers are chosen for each PR head and each candidate plan: the shared pre-round snapshot and no-execution policy, selective intermediate and `primary-then-panel` PR review, signed board amendments, staged issue plan review with its exact-plan candidate key and reviewer-only phase-advance round, the transition classifier, the plan no-progress bound and reset window, the staged-plan mode conflict, the replay-derived plan step-back prompt, planning scheduler metadata, frozen policy evaluation and the shared reviewer exhaustiveness rule.
 
-Source paths: `src/coding_review_agent_loop/capture_acceptance.py`, `src/coding_review_agent_loop/capture_dispatch.py`, `src/coding_review_agent_loop/review_scope.py`, `src/coding_review_agent_loop/code_approval.py`, `src/coding_review_agent_loop/review_scheduling.py`, `src/coding_review_agent_loop/plan_review_scheduling.py`, `src/coding_review_agent_loop/review_rounds.py`, `src/coding_review_agent_loop/board_amendment.py`, `src/coding_review_agent_loop/review_step_back.py`, `src/coding_review_agent_loop/review_evaluation.py`, `src/coding_review_agent_loop/prompts.py`, `tests/test_review_scheduling.py`, `tests/test_plan_review_scheduling.py`, `tests/test_review_step_back.py`, `tests/test_review_evaluation.py`, `tests/test_pr_loop_review_scheduling.py`.
+Source paths: `src/coding_review_agent_loop/capture_acceptance.py`, `src/coding_review_agent_loop/capture_dispatch.py`, `src/coding_review_agent_loop/review_scope.py`, `src/coding_review_agent_loop/code_approval.py`, `src/coding_review_agent_loop/review_scheduling.py`, `src/coding_review_agent_loop/plan_review_scheduling.py`, `src/coding_review_agent_loop/plan_requirement_change.py`, `src/coding_review_agent_loop/review_rounds.py`, `src/coding_review_agent_loop/board_amendment.py`, `src/coding_review_agent_loop/review_step_back.py`, `src/coding_review_agent_loop/review_evaluation.py`, `src/coding_review_agent_loop/prompts.py`, `tests/test_review_scheduling.py`, `tests/test_plan_review_scheduling.py`, `tests/test_plan_requirement_change.py`, `tests/test_review_step_back.py`, `tests/test_review_evaluation.py`, `tests/test_pr_loop_review_scheduling.py`.
 
 ## Post-capture evidence acceptance
 
@@ -381,7 +381,24 @@ change that keeps history intact, and the transition classifier reports it as
 `recheck`, so it raises no automatic latch while exact-key approval binding still
 requires every reviewer's fresh approval. A later genuine plan revision, such as
 adding the new requirement's disposition, keeps the broad and latch rules
-(#2234). The persisted
+(#2234). When such a digest-only change meets a canonical plan that lacks
+complete dispositions for the surfaced requirements, the round is a
+requirement-change planner-first round (#2239): no reviewer reviews the
+identical plan, no scheduler checkpoint, reconciliation, closed-incomplete,
+rollover or phase-advance record is written and no latch is evaluated, and the
+orchestrator acknowledgement blocker (an open carried one is reused) goes
+straight into a planner revision together with any growth or
+`--plan-narrow-staged` directive. The round fires only when the history is
+intact, the current round holds no preserved work (a reconciliation, withheld
+spool outcomes, failed-seat retry state, or any same-round review that is not
+strictly stale-digest-only with every such approval binding as stale), and the
+premature-secondary safety stop would not fire; a coder-only or empty
+phase-advance anchor is not work, and stale-digest blocking reviews are
+replayed without a turn so their findings reach the planner. The round consumes
+one planning round, stops with a specific requirement-change budget diagnostic
+on the last one, and adds no record type: a rerun before the revision is posted
+re-derives the same decision and item number, and a rerun after it reviews the
+revised plan. The persisted
 planning contract is immutable under both policies. A carried exact-key
 approval is honored only when it also carried the acknowledgement for exactly
 the currently surfaced planning-requirement ID set, so the signed-requirement
