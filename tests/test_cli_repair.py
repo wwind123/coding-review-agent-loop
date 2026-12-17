@@ -28,11 +28,13 @@ def _issue_args(tmp_path, *extra):
     ])
 
 
-def test_default_antigravity_chain_uses_current_flash_generation(tmp_path):
+def test_default_antigravity_chain_uses_a_model_agy_offers(tmp_path):
     from coding_review_agent_loop.config import DEFAULT_ANTIGRAVITY_MODELS
 
+    # agy retired Gemini 3.8 Flash (High) (#2233).
+    assert not any("3.8 Flash" in model for model in DEFAULT_ANTIGRAVITY_MODELS)
     assert DEFAULT_ANTIGRAVITY_MODELS == (
-        "Gemini 3.8 Flash (High)",
+        "Gemini 4 Hydrogen (High)",
         "Claude Opus 5.5 (Medium)",
     )
     config = config_from_args(_issue_args(tmp_path), FakeRunner())

@@ -2755,8 +2755,11 @@ def test_discuss_rejects_named_seats(capsys):
 
 
 def test_named_seat_rejects_legacy_implicit_model_and_coder_workdir(tmp_path, capsys):
+    from coding_review_agent_loop.config import DEFAULT_ANTIGRAVITY_MODELS
+
+    # The legacy reviewer's implicit model is the default chain's first entry.
     common = ["pr", "77", "--repo", "OWNER/REPO", "--reviewer-seat", "model-a=agy",
-              "--seat-model", "model-a=Gemini 3.8 Flash (High)"]
+              "--seat-model", f"model-a={DEFAULT_ANTIGRAVITY_MODELS[0]}"]
     assert cli_module.main([*common, "--reviewer", "agy"]) == 1
     assert "overlaps the legacy" in capsys.readouterr().err
     checkout = tmp_path / "checkout"
@@ -4658,6 +4661,22 @@ def test_runner_unpreflighted_dangling_symlink_fails_fast(monkeypatch, tmp_path)
 # ---------------------------------------------------------------------------
 
 
+def test_default_antigravity_chain_is_refreshed_and_explicit_chains_are_kept(tmp_path):
+    """agy retired Gemini 3.8 Flash (High); the default is Hydrogen then Opus (#2233)."""
+    from coding_review_agent_loop.config import DEFAULT_ANTIGRAVITY_MODELS
+
+    expected = ("Gemini 4 Hydrogen (High)", "Claude Opus 5.5 (Medium)")
+    assert DEFAULT_ANTIGRAVITY_MODELS == expected
+    assert not any("3.8 Flash" in model for model in DEFAULT_ANTIGRAVITY_MODELS)
+    assert make_config(tmp_path).antigravity_models == expected
+    base = ["pr", "1", "--repo", "OWNER/REPO", "--codex-dir", str(tmp_path / "codex")]
+    assert config_from_args(build_parser().parse_args(base), FakeRunner()).antigravity_models == expected
+    explicit = ("Gemini 3.8 Flash (High)", "Claude Sonnet 5.5 (Medium)")
+    args = build_parser().parse_args([*base, "--antigravity-models", *explicit])
+    assert config_from_args(args, FakeRunner()).antigravity_models == explicit
+    assert make_config(tmp_path, antigravity_models=explicit).antigravity_models == explicit
+
+
 def test_agent_signature_generic_without_config():
     from coding_review_agent_loop.agents.registry import agent_signature
     assert agent_signature("codex") == "OpenAI Codex"
@@ -4683,7 +4702,7 @@ def test_agent_signature_uses_configured_model(tmp_path):
         == "OpenAI Codex: unknown model (high)"
     )
     # antigravity model is always declared (effort already embedded).
-    assert agent_signature("antigravity", config) == "Google Antigravity: Gemini 3.8 Flash (High)"
+    assert agent_signature("antigravity", config) == "Google Antigravity: Gemini 4 Hydrogen (High)"
     # gemini with no declared model falls back to the generic signature.
     assert agent_signature("gemini", make_config(tmp_path)) == "Google Gemini"
 

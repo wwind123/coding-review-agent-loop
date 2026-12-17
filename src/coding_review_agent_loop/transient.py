@@ -415,6 +415,36 @@ def _antigravity_provider_frames(raw_lines: list[str]) -> list[tuple[list[str], 
     return frames
 
 
+def antigravity_terminal_tool_line(text: str, signatures: tuple[str, ...]) -> str | None:
+    """agy's own line carrying one of ``signatures``, or None (#2233).
+
+    Reads the same retained window as the capacity classifier and accepts a
+    signature only in a terminal provider error frame (its last line among the
+    final three non-empty lines), or when the output is that single line.
+    Transcript or tool text quoting the phrase earlier never matches.
+    """
+    lowered = tuple(signature.lower() for signature in signatures)
+
+    def matching_line(lines) -> str | None:
+        for line in lines:
+            if any(signature in line.lower() for signature in lowered):
+                return line.strip()
+        return None
+
+    if not text.strip():
+        return None
+    raw_window = _antigravity_retained_window(text)
+    nonempty = [line for line in raw_window if line.strip()]
+    if len(nonempty) == 1:
+        return matching_line(nonempty)
+    for chunk, last in reversed(_antigravity_provider_frames(raw_window)):
+        if last >= len(nonempty) - 3:
+            found = matching_line(chunk)
+            if found is not None:
+                return found
+    return None
+
+
 def _antigravity_frame_reset_seconds(frame: str) -> int | None:
     """Reset delay stated inside one provider frame, or None."""
     match = _ANTIGRAVITY_FRAME_RETRY_DELAY_RE.search(frame)

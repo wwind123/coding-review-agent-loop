@@ -87,12 +87,13 @@ JSON_4H = (
 )
 HIGH_TRAFFIC = "Error: high traffic, try again in a minute"
 OPUS = "Claude Opus 5.5 (Medium)"
-GEM1 = "Gemini 3.8 Flash (High)"
+GEM1 = "Gemini 4 Hydrogen (High)"
 # Test-local multi-Gemini chain for walk-mechanics tests that need several
 # entries in the gemini quota group. It is a fixture, not a production default.
 GEM2 = "Gemini Sibling B (High)"
 MULTI_GEMINI_CHAIN = (GEM1, GEM2, "Gemini Sibling C (High)", "Gemini Sibling D (High)", OPUS)
 REMOVED_DEFAULT_MODELS = (
+    "Gemini 3.8 Flash (High)",
     "Gemini 3.7 Flash (High)",
     "Gemini 3.6 Flash (High)",
     "Gemini 3.1 Pro (High)",
@@ -1462,3 +1463,427 @@ def test_denial_only_reviewer_still_reads_its_agy_log_429(
     assert repairs == []
     assert any("treating as quota exhaustion" in line for line in logs)
     assert not any("antigravity_tool_denied" in line for line in logs)
+
+
+# --- agy rejects a model as an invalid model selection (#2233) ----------------
+
+RETIRED = "Gemini 3.8 Flash (High)"  # agy no longer offers it
+RETIRED_B = "Gemini Retired B (High)"
+RETIRED_CLAUDE = "Claude Retired (Medium)"
+INVALID = 'Error: invalid model selection: "Gemini 3.8 Flash (High)"'
+REJECTED_LOG = "rejected by agy (invalid model selection); skipping it for the rest of this run"
+AGY_DENIAL = (
+    'jetski: no output produced — a tool required the "read_file" permission that headless '
+    "mode cannot prompt for, so it was auto-denied."
+)
+
+
+def _invalid(channel="stdout"):
+    if channel == "stderr":
+        return {"stdout": "", "stderr": INVALID, "returncode": 1}
+    return _fail(INVALID)
+
+
+def _rejected_logs(logs):
+    return [line for line in logs if REJECTED_LOG in line]
+
+
+@pytest.mark.parametrize("channel", ["stdout", "stderr"])
+def test_invalid_first_model_falls_through_and_is_skipped_by_later_turns(tmp_path, channel):
+    with workdir_claims.workdir_claim_scope():
+        response, error, models, sleeps, logs = _turn(
+            tmp_path, [_invalid(channel), ("ok review", 0)],
+            agent_max_retries=0, antigravity_models=(RETIRED, OPUS),
+        )
+        assert error is None and response.text == "ok review"
+        assert response.model_used == OPUS
+        # No retry is needed (retries=0) and nothing sleeps.
+        assert models == [RETIRED, OPUS] and sleeps == []
+        memory = agy.quota_memory_for_current_run()
+        assert memory.is_invalid(RETIRED) and not memory.is_invalid(OPUS)
+        assert all(memory.entry(g) is None for g in ("gemini", "claude"))
+        assert len(_rejected_logs(logs)) == 1
+        assert any(f"{RETIRED} rejected by agy as an invalid model selection; trying {OPUS}" in line
+                   for line in logs)
+        assert not any("no recoverable structured payload" in line for line in logs)
+        # A later turn of the same run never dispatches the rejected model.
+        response2, error2, models2, _s, logs2 = _turn(
+            tmp_path, [("two", 0)], antigravity_models=(RETIRED, OPUS),
+        )
+        assert error2 is None and models2 == [OPUS]
+        assert _rejected_logs(logs2) == []
+    # A different run owner rediscovers it.
+    with workdir_claims.workdir_claim_scope():
+        assert not agy.quota_memory_for_current_run().is_invalid(RETIRED)
+        _r, _e, models3, _s, _l = _turn(
+            tmp_path, [("three", 0)], antigravity_models=(RETIRED, OPUS),
+        )
+        assert models3 == [RETIRED]
+
+
+def test_reported_sequence_falls_forward_after_format_fallback(tmp_path):
+    chain = (GEM1, RETIRED, OPUS)
+    with workdir_claims.workdir_claim_scope():
+        response, error, models, _s, logs = _turn(
+            tmp_path, [(AGY_DENIAL, 0), (AGY_DENIAL, 0), _invalid(), ("ok review", 0)],
+            agent_max_retries=1, antigravity_models=chain,
+        )
+        assert agy.quota_memory_for_current_run().is_invalid(RETIRED)
+        assert not agy.quota_memory_for_current_run().is_invalid(GEM1)
+    assert error is None and response.model_used == OPUS
+    assert models == [GEM1, GEM1, RETIRED, OPUS]
+
+
+def test_no_later_entry_after_invalid_ends_with_ordinary_transient_failure(tmp_path):
+    with workdir_claims.workdir_claim_scope():
+        _r, error, models, _s, _l = _turn(
+            tmp_path, [_fail(HIGH_TRAFFIC), _invalid(), ("never", 0)],
+            agent_max_retries=0, antigravity_models=(GEM1, RETIRED),
+        )
+        assert models == [GEM1, RETIRED]  # GEM1 is not redispatched in this turn
+        assert type(error) is AgentInvocationError
+        assert error.failure_category == "transient"
+        assert RETIRED in str(error)
+        assert "agy rejected every model" not in str(error)
+        response, error2, models2, _s, _l = _turn(
+            tmp_path, [("later", 0)], antigravity_models=(GEM1, RETIRED),
+        )
+    assert error2 is None and models2 == [GEM1]
+
+
+def test_every_chain_model_invalid_is_a_non_retryable_stop(tmp_path):
+    chain = (RETIRED, RETIRED_B)
+    with workdir_claims.workdir_claim_scope():
+        _r, error, models, sleeps, logs = _turn(
+            tmp_path, [_invalid(), _invalid(), ("never", 0)],
+            agent_max_retries=2, antigravity_models=chain,
+            wait_for_quota_reset_seconds=SIX_HOURS,
+        )
+        assert models == [RETIRED, RETIRED_B] and sleeps == []
+        assert type(error) is AgentInvocationError
+        assert error.failure_category == "unsupported_model"
+        assert f'"{RETIRED}"' in str(error) and f'"{RETIRED_B}"' in str(error)
+        assert "agy models" in str(error)
+        assert "Antigravity unavailable" not in str(error)
+        assert len(_rejected_logs(logs)) == 2
+        # A later turn stops before invoking agy.
+        _r, error2, models2, _s, _l = _turn(tmp_path, [("never", 0)], antigravity_models=chain)
+    assert models2 == []
+    assert error2.failure_category == "unsupported_model" and "agy models" in str(error2)
+
+
+CHAIN_COOLING_BEFORE_INVALID = (GEM1, RETIRED_CLAUDE)
+
+
+def test_cooling_before_invalid_in_turn_parsed_reset_raises_quota_reset(tmp_path):
+    with patch.object(agy, "_now", FakeClock()), workdir_claims.workdir_claim_scope():
+        _r, error, models, sleeps, _l = _turn(
+            tmp_path, [_fail(QUOTA_4H), _invalid(), ("never", 0)],
+            agent_max_retries=1, antigravity_models=CHAIN_COOLING_BEFORE_INVALID,
+        )
+    assert models == [GEM1, RETIRED_CLAUDE] and sleeps == []
+    assert isinstance(error, QuotaResetExceededError)
+
+
+def test_cooling_before_invalid_in_turn_cooldown_stops_unavailable(tmp_path):
+    with patch.object(agy, "_now", FakeClock()), workdir_claims.workdir_claim_scope():
+        _r, error, models, sleeps, _l = _turn(
+            tmp_path, [_fail(LIVE_SAMPLE), _invalid(), ("never", 0)],
+            agent_max_retries=1, antigravity_models=CHAIN_COOLING_BEFORE_INVALID,
+        )
+    assert models == [GEM1, RETIRED_CLAUDE] and sleeps == []
+    assert type(error) is AgentInvocationError and error.failure_category == "transient"
+    assert str(error).startswith("Antigravity unavailable on all models")
+    assert f'rejected by agy as an invalid model selection: "{RETIRED_CLAUDE}"' in str(error)
+
+
+def test_cooling_before_invalid_in_turn_waits_then_runs_the_earlier_entry(tmp_path, advancing_sleeper):
+    clock, slept, _wait_logs = advancing_sleeper
+    with patch.object(agy, "_now", clock), workdir_claims.workdir_claim_scope(), \
+            patch.object(validated_agent, "run_agent_result", wraps=validated_agent.run_agent_result) as invoke:
+        response, error, models, sleeps, _l = _turn(
+            tmp_path, [_fail(QUOTA_4H), _invalid(), ("after reset", 0)],
+            agent_max_retries=0, antigravity_models=CHAIN_COOLING_BEFORE_INVALID,
+            wait_for_quota_reset_seconds=SIX_HOURS,
+        )
+    assert error is None and response.text == "after reset"
+    assert response.model_used == GEM1
+    assert models == [GEM1, RETIRED_CLAUDE, GEM1]  # never the rejected model again
+    assert sum(slept) == 14400 + 60 and sleeps == []
+    # A fresh invocation, not a replay of the dispatch pinned to the rejected model.
+    assert invoke.call_args_list[-1].kwargs["config"].antigravity_models == (GEM1,)
+
+
+@pytest.mark.parametrize("wait", [True, False], ids=["wait", "no-wait"])
+def test_turn_starting_past_a_cooling_entry_treats_invalid_as_all_exhausted(
+    tmp_path, advancing_sleeper, wait
+):
+    clock, slept, _wait_logs = advancing_sleeper
+    with patch.object(agy, "_now", clock), workdir_claims.workdir_claim_scope():
+        agy.quota_memory_for_current_run().mark_exhausted(
+            "gemini", 3600, "parsed", QUOTA_4H, 0.0, cooldown_seconds=600
+        )
+        response, error, models, _s, _l = _turn(
+            tmp_path, [_invalid(), ("after reset", 0)],
+            agent_max_retries=0, antigravity_models=CHAIN_COOLING_BEFORE_INVALID,
+            wait_for_quota_reset_seconds=SIX_HOURS if wait else None,
+        )
+    if wait:
+        assert error is None and response.model_used == GEM1
+        assert models == [RETIRED_CLAUDE, GEM1]
+        assert sum(slept) == 3600 + 60
+    else:
+        assert models == [RETIRED_CLAUDE]
+        assert isinstance(error, QuotaResetExceededError)
+        assert slept == []
+
+
+@pytest.mark.parametrize("wait", [True, False], ids=["wait", "no-wait"])
+def test_invalid_only_group_is_ignored_by_the_verified_reset_wait(tmp_path, advancing_sleeper, wait):
+    clock, slept, _wait_logs = advancing_sleeper
+    with patch.object(agy, "_now", clock), workdir_claims.workdir_claim_scope():
+        memory = agy.quota_memory_for_current_run()
+        memory.mark_invalid(RETIRED, INVALID)
+        # A stale, shorter cooldown on the invalid-only group never picks the wait.
+        memory.mark_exhausted("gemini", 600, "parsed", QUOTA_4H, 0.0, cooldown_seconds=600)
+        response, error, models, sleeps, _l = _turn(
+            tmp_path, [_fail(QUOTA_4H), ("after reset", 0)],
+            agent_max_retries=0, antigravity_models=(RETIRED, OPUS),
+            wait_for_quota_reset_seconds=SIX_HOURS if wait else None,
+        )
+    assert RETIRED not in models
+    if wait:
+        assert error is None and response.model_used == OPUS
+        assert models == [OPUS, OPUS]
+        assert sum(slept) == 14400 + 60 and sleeps == []
+    else:
+        assert models == [OPUS]
+        assert isinstance(error, QuotaResetExceededError)
+
+
+def test_invalid_then_parsed_reset_on_the_remaining_group_in_one_turn(tmp_path, advancing_sleeper):
+    clock, slept, _wait_logs = advancing_sleeper
+    with patch.object(agy, "_now", clock), workdir_claims.workdir_claim_scope():
+        response, error, models, _s, _l = _turn(
+            tmp_path, [_invalid(), _fail(QUOTA_4H), ("after reset", 0)],
+            agent_max_retries=0, antigravity_models=(RETIRED, OPUS),
+            wait_for_quota_reset_seconds=SIX_HOURS,
+        )
+    assert error is None and response.model_used == OPUS
+    assert models == [RETIRED, OPUS, OPUS]
+    assert sum(slept) == 14400 + 60
+
+
+def test_invalid_plus_cooling_stop_uses_only_the_live_group(tmp_path):
+    clock = FakeClock()
+    with patch.object(agy, "_now", clock), workdir_claims.workdir_claim_scope():
+        memory = agy.quota_memory_for_current_run()
+        memory.mark_invalid(RETIRED, INVALID)
+        memory.mark_exhausted("claude", None, "cooldown", "Error: CLAUDE FRAME", 0.0, cooldown_seconds=600)
+        # The invalid-only group cools down sooner and was marked last.
+        memory.mark_exhausted("gemini", None, "cooldown", "Error: GEMINI FRAME", 0.0, cooldown_seconds=100)
+        expected = memory.reeligible_at(["claude"])
+        stale = memory.reeligible_at(["gemini"])
+        assert expected != stale
+        _r, error, models, sleeps, logs = _turn(
+            tmp_path, [("never", 0)], antigravity_models=(RETIRED, OPUS),
+        )
+        assert models == [] and sleeps == []
+        message = str(error)
+        assert type(error) is AgentInvocationError and error.failure_category == "transient"
+        assert message.startswith("Antigravity unavailable on all models: Error: CLAUDE FRAME")
+        assert f"re-eligible from {expected}" in message
+        assert f'rejected by agy as an invalid model selection: "{RETIRED}"' in message
+        assert f'"{OPUS}"' not in message.split("rejected by agy")[1]
+        assert not memory.is_invalid(OPUS)
+        assert _rejected_logs(logs) == []
+
+
+def test_invalid_rejection_with_only_cooling_later_entries_stops_unavailable(tmp_path):
+    with patch.object(agy, "_now", FakeClock()), workdir_claims.workdir_claim_scope():
+        agy.quota_memory_for_current_run().mark_exhausted(
+            "claude", None, "cooldown", LIVE_SAMPLE, 0.0, cooldown_seconds=600
+        )
+        _r, error, models, _s, _l = _turn(
+            tmp_path, [_invalid(), ("never", 0)], antigravity_models=(RETIRED, OPUS),
+        )
+    assert models == [RETIRED]
+    assert str(error).startswith("Antigravity unavailable on all models")
+    assert f'"{RETIRED}"' in str(error)
+    assert error.failure_category == "transient"
+
+
+def test_answer_prose_quoting_the_phrase_is_not_classified(tmp_path):
+    prose = "The log said: invalid model selection. Otherwise the change looks fine."
+    with workdir_claims.workdir_claim_scope():
+        response, error, models, _s, logs = _turn(
+            tmp_path, [(prose, 0)], antigravity_models=(GEM1, OPUS),
+        )
+        assert error is None and response.text == prose
+        assert not agy.quota_memory_for_current_run().is_invalid(GEM1)
+        _r, _e, models2, _s, _l = _turn(tmp_path, [("again", 0)], antigravity_models=(GEM1, OPUS))
+    assert models == [GEM1] and models2 == [GEM1]
+    assert _rejected_logs(logs) == []
+
+
+def test_invalid_model_helper_requires_a_failed_turn_with_no_answer(tmp_path):
+    from coding_review_agent_loop.agents.base import AgentResult
+    from coding_review_agent_loop.runner import CommandResult
+
+    def result(**kw):
+        kw.setdefault("text", INVALID)
+        kw.setdefault("raw_output", INVALID)
+        kw.setdefault("returncode", 1)
+        return AgentResult(**kw)
+
+    assert agy.antigravity_invalid_model_selection(result()) == INVALID
+    assert agy.antigravity_invalid_model_selection(result(
+        text="", raw_output="",
+        command_result=CommandResult(["agy"], tmp_path, "", "INVALID MODEL SELECTION\n", 1),
+    )) == "INVALID MODEL SELECTION"
+    assert agy.antigravity_invalid_model_selection(result(returncode=0)) is None
+    assert agy.antigravity_invalid_model_selection(result(returncode=None)) is None
+    assert agy.antigravity_invalid_model_selection(result(response_file_text="answer")) is None
+    assert agy.antigravity_invalid_model_selection(result(text_source="structured_output")) is None
+    assert agy.antigravity_invalid_model_selection(result(text_source="stdout_marker", text="answer")) is None
+    assert agy.antigravity_invalid_model_selection(result(text="", raw_output="other failure")) is None
+
+
+def test_capture_diagnostics_keep_the_retryable_tooling_path(tmp_path):
+    from coding_review_agent_loop.agents.base import AgentResult
+    from coding_review_agent_loop import response_validation
+    from coding_review_agent_loop.runner import CommandResult
+
+    failed = AgentResult(
+        text=INVALID,
+        raw_output=INVALID,
+        returncode=1,
+        model_used=GEM1,
+        command_result=CommandResult(
+            ["agy", "exec"], tmp_path, INVALID, "", 1,
+            capture_diagnostics=("capture_read_failed:OSError:boom",),
+        ),
+    )
+    ok = AgentResult(text="ok review", raw_output="ok review", returncode=0, model_used=GEM1)
+    with workdir_claims.workdir_claim_scope():
+        with patch_object_in(
+            (validated_agent, response_validation), "run_agent_result", side_effect=[failed, ok],
+        ) as run_mock:
+            response, error, _models, sleeps, logs = _turn(
+                tmp_path, [], antigravity_models=(GEM1, OPUS), agent_max_retries=1,
+            )
+        assert not agy.quota_memory_for_current_run().is_invalid(GEM1)
+    assert error is None and response.text == "ok review"
+    assert run_mock.call_count == 2
+    assert [call.kwargs["config"].antigravity_models for call in run_mock.call_args_list] == [(GEM1,), (GEM1,)]
+    assert len(sleeps) == 1
+    assert _rejected_logs(logs) == []
+
+
+# --- attempt-state unit transitions (#2233) -----------------------------------
+
+def _invalid_state(models, memory=None, retries=1):
+    return agy.AntigravityAttemptState(tuple(models), retries, memory=memory or agy.AntigravityQuotaGroupMemory())
+
+
+def test_next_after_invalid_model_transitions():
+    state = _invalid_state((RETIRED, GEM1, OPUS))
+    assert state.next_after_invalid_model(INVALID) == "fallback"
+    assert state.model_index == 1
+    assert state.retries_remaining == 1 and state.exhaustion_jumps == 0
+
+    state = _invalid_state((RETIRED, RETIRED_B))
+    assert state.next_after_invalid_model(INVALID) == "fallback"
+    assert state.next_after_invalid_model(INVALID) == "all-invalid"
+    assert state.ensure_eligible_before_attempt() == "all-invalid"
+
+    state = _invalid_state((GEM1, RETIRED_CLAUDE))
+    state.model_index = 1  # the turn left GEM1 by a format or capacity fallback
+    assert state.next_after_invalid_model(INVALID) == "chain-exhausted"
+
+    with patch.object(agy, "_now", FakeClock()):
+        memory = agy.AntigravityQuotaGroupMemory()
+        memory.mark_exhausted("gemini", None, "cooldown", "f", 0.0, cooldown_seconds=600)
+        state = _invalid_state((GEM1, RETIRED_CLAUDE), memory=memory)
+        state.model_index = 1
+        assert state.next_after_invalid_model(INVALID) == "all-exhausted"
+        assert state.ensure_eligible_before_attempt() == "all-exhausted"
+
+
+def test_live_groups_exclude_invalid_only_groups():
+    memory = agy.AntigravityQuotaGroupMemory()
+    state = _invalid_state((RETIRED, GEM1, OPUS), memory=memory)
+    assert state._live_groups() == ("gemini", "claude")
+    memory.mark_invalid(RETIRED, INVALID)
+    assert state._live_groups() == ("gemini", "claude")  # GEM1 keeps gemini live
+    memory.mark_invalid(GEM1, INVALID)
+    assert state._live_groups() == ("claude",)
+    assert state.rejected_models() == (RETIRED, GEM1)
+
+
+def test_invalid_memory_logs_once_and_is_isolated_between_run_owners(tmp_path):
+    config = make_config(tmp_path)
+    logs: list[str] = []
+    with patch.object(agy, "log", lambda _c, m: logs.append(m)):
+        with workdir_claims.workdir_claim_scope():
+            memory = agy.quota_memory_for_current_run()
+            memory.mark_invalid(RETIRED, INVALID, config)
+            memory.mark_invalid(RETIRED, INVALID, config)
+            assert memory.invalid_models() == {RETIRED: INVALID}
+        with workdir_claims.workdir_claim_scope():
+            assert not agy.quota_memory_for_current_run().is_invalid(RETIRED)
+    assert len(_rejected_logs(logs)) == 1
+    assert "check `agy models`" in logs[0]
+
+
+# --- only agy's own terminal frame classifies; provider verdicts win (#2233) ---
+
+TRANSCRIPT_QUOTE = (
+    "Reviewing validated_agent.py: an `invalid model selection` exit now falls through.\n"
+    "The helper reads agy output to decide whether to latch the model.\n"
+    "I still need to check the tests.\n"
+)
+
+
+@pytest.mark.parametrize(
+    "output,expect_quota_group",
+    [
+        (TRANSCRIPT_QUOTE + QUOTA_4H, True),
+        (TRANSCRIPT_QUOTE + LIVE_SAMPLE, True),
+        (TRANSCRIPT_QUOTE + HIGH_TRAFFIC, False),
+        (TRANSCRIPT_QUOTE + AGY_DENIAL, False),
+        (TRANSCRIPT_QUOTE + "Error: tool process crashed", False),
+        ("Error: invalid model selection\n" + QUOTA_4H, True),
+    ],
+    ids=["quota-frame", "agy-error-429", "capacity", "tool-denied", "unrelated-error",
+         "quota-frame-beside-invalid-frame"],
+)
+def test_failed_turn_quoting_the_phrase_never_latches_the_model(tmp_path, output, expect_quota_group):
+    with patch.object(agy, "_now", FakeClock()), workdir_claims.workdir_claim_scope():
+        _r, _error, models, _s, logs = _turn(
+            tmp_path, [_fail(output), ("ok review", 0), ("ok review", 0)],
+            agent_max_retries=1, antigravity_models=(GEM1, OPUS),
+        )
+        memory = agy.quota_memory_for_current_run()
+        assert not memory.is_invalid(GEM1)
+        assert (memory.entry("gemini") is not None) is expect_quota_group
+    assert models[0] == GEM1
+    assert _rejected_logs(logs) == []
+    assert not any("rejected by agy as an invalid model selection" in line for line in logs)
+
+
+def test_terminal_tool_line_reads_only_agy_frames():
+    from coding_review_agent_loop.transient import antigravity_terminal_tool_line
+
+    sig = ("invalid model selection",)
+    assert antigravity_terminal_tool_line(INVALID, sig) == INVALID
+    assert antigravity_terminal_tool_line("invalid model selection\n", sig) == "invalid model selection"
+    assert antigravity_terminal_tool_line(
+        "agy v1.2\n" + INVALID, sig
+    ) == INVALID
+    assert antigravity_terminal_tool_line(TRANSCRIPT_QUOTE, sig) is None
+    assert antigravity_terminal_tool_line(TRANSCRIPT_QUOTE + "Error: crashed", sig) is None
+    # A quoted frame followed by more transcript is not terminal.
+    assert antigravity_terminal_tool_line(
+        INVALID + "\n" + TRANSCRIPT_QUOTE + "one\ntwo\nthree\n", sig
+    ) is None
