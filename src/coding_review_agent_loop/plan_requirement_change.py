@@ -40,8 +40,7 @@ def requirement_change_budget_message(*, issue_number: int, budget_label: str) -
         f"Reached max planning rounds ({budget_label}) for issue #{issue_number} while "
         "the surfaced planning-requirement set had changed and the unchanged plan still "
         "lacked dispositions for it: a planner revision must add them before any "
-        "reviewer can approve the plan. No reviewer reported blocking plan issues. "
-        "Raise --max-rounds and rerun."
+        "reviewer can approve the plan. Raise --max-rounds and rerun."
     )
 
 

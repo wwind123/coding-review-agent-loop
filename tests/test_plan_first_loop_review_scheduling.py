@@ -2982,7 +2982,9 @@ def test_plan_own_rejected_publication_closes_and_discards_the_replayable_peer(t
 
 
 def _requirement_change_history(
-    tmp_path, monkeypatch, *, gemini_review=None, first_max_rounds=6, **config_overrides
+    tmp_path, monkeypatch, *, gemini_review=None, first_max_rounds=6, all_reviewers=False,
+    patch_requirement=True, first_codex_outputs=None, first_gemini_outputs=None,
+    first_error=None, **config_overrides
 ):
     """An approved (or Gemini-blocked) staged plan plus one new signed requirement.
 
@@ -2995,25 +2997,42 @@ def _requirement_change_history(
 
     first = _FakeRunner(
         claude_outputs=[structured_v1_plan_state()],
-        codex_outputs=[structured_plan_review(state="approved")],
-        gemini_outputs=[
-            gemini_review or structured_plan_review(state="approved", reviewer="Google Gemini")
-        ],
+        codex_outputs=(
+            [structured_plan_review(state="approved")]
+            if first_codex_outputs is None else first_codex_outputs
+        ),
+        gemini_outputs=(
+            [gemini_review or structured_plan_review(state="approved", reviewer="Google Gemini")]
+            if first_gemini_outputs is None else first_gemini_outputs
+        ),
     )
-    config = _staged_plan_config(tmp_path, max_rounds=first_max_rounds, **config_overrides)
-    if gemini_review is None:
+    config = (
+        make_config(
+            tmp_path, reviewer=("codex", "gemini"), max_rounds=first_max_rounds, **config_overrides
+        )
+        if all_reviewers
+        else _staged_plan_config(tmp_path, max_rounds=first_max_rounds, **config_overrides)
+    )
+    if first_error is not None:
+        with pytest.raises(AgentLoopError, match=first_error):
+            run_issue_loop(first, issue_number=56, config=config, plan_first=True)
+    elif gemini_review is None:
         assert run_issue_loop(first, issue_number=56, config=config, plan_first=True) == 0
     else:
         with pytest.raises(AgentLoopError, match="still reported blocking plan issues"):
             run_issue_loop(first, issue_number=56, config=config, plan_first=True)
     before = _plan_round_records(first)
     approved_key = next(
-        record.plan_candidate_key
-        for record in reversed(before)
-        if record.phase == "scheduler-prelaunch" and record.plan_candidate_key
+        (
+            record.plan_candidate_key
+            for record in reversed(before)
+            if record.phase == "scheduler-prelaunch" and record.plan_candidate_key
+        ),
+        None,
     )
-    # The first run opened the panel (primary approval, then the audit).
-    assert any(record.scheduler_phase == "secondary-audit" for record in before)
+    if not all_reviewers and first_error is None:
+        # The first run opened the panel (primary approval, then the audit).
+        assert any(record.scheduler_phase == "secondary-audit" for record in before)
 
     requirement = HumanReviewRequirement(
         source_type="Issue comment",
@@ -3022,7 +3041,8 @@ def _requirement_change_history(
         url="https://github.com/OWNER/REPO/issues/56#issuecomment-9",
         body="Approve the screenshot digests only.",
     )
-    _patch_requirements(monkeypatch, [requirement])
+    if patch_requirement:
+        _patch_requirements(monkeypatch, [requirement])
     dispositions = [
         {
             "requirement_id": requirement.requirement_id,
@@ -3378,31 +3398,6 @@ def test_requirement_change_after_a_reconciled_round_settles_it_first(tmp_path, 
     assert fresh[0].round_number == 3
 
 
-def test_all_reviewers_policy_reviews_before_the_disposition_blocker(tmp_path, monkeypatch):
-    """#2239 `all-reviewers-policy-unchanged`."""
-    from test_board_change import _patch_requirements, _signed_requirement
-
-    config = make_config(tmp_path, reviewer=("codex", "gemini"), max_rounds=6, quiet=False)
-    first = _FakeRunner(
-        claude_outputs=[structured_v1_plan_state()],
-        codex_outputs=[structured_plan_review(state="approved")],
-        gemini_outputs=[structured_plan_review(state="approved", reviewer="Google Gemini")],
-    )
-    assert run_issue_loop(first, issue_number=56, config=config, plan_first=True) == 0
-    _patch_requirements(monkeypatch, [_signed_requirement()])
-    runner = _FakeRunner(issue_comments=list(first.issue_comments))
-    calls = []
-
-    def boundary(*args, **kwargs):
-        calls.append(kwargs["agent"])
-        raise KeyboardInterrupt
-
-    with patch.object(plan_first_loop_module, "_run_validated_agent", side_effect=boundary):
-        with pytest.raises(KeyboardInterrupt):
-            run_issue_loop(runner, issue_number=56, config=config, plan_first=True)
-    assert calls and calls[0] != config.coder
-
-
 def _requirement_change_staged_history(tmp_path, monkeypatch, reviewer_records):
     from test_board_change import _patch_requirements, _signed_requirement
 
@@ -3500,3 +3495,310 @@ def test_requirement_change_skip_never_invokes_a_popped_prepanel_secondary(
     assert "Gemini's plan review predates any qualified panel opening" in messages
     assert REQUIREMENT_DISPOSITION_BLOCKER_REASON in prompt
     assert len(runner.issue_comments) == len(comments)
+
+
+# --- #2239 round 1 (item-1): workflow coverage for the remaining guards ------
+
+
+def _run_to_first_turn(runner, config, capsys):
+    """Run until the first agent turn of any role; return (agents, log text)."""
+    calls = []
+
+    def boundary(*args, **kwargs):
+        calls.append(kwargs["agent"])
+        raise KeyboardInterrupt
+
+    capsys.readouterr()
+    with patch.object(plan_first_loop_module, "_run_validated_agent", side_effect=boundary):
+        with pytest.raises(KeyboardInterrupt):
+            run_issue_loop(runner, issue_number=56, config=config, plan_first=True)
+    return calls, capsys.readouterr().err
+
+
+def _rewrite_round_records(runner, update, *, role, round_number, agent=None, phase=None):
+    def transform(payload):
+        if (
+            payload.get("flow") == "plan"
+            and payload.get("role") == role
+            and payload.get("round_number") == round_number
+            and (agent is None or payload.get("agent") == agent)
+            and (phase is None or payload.get("phase") == phase)
+        ):
+            update(payload)
+            return payload
+        return None
+
+    _rewrite_plan_payloads(runner, transform)
+
+
+def _current_key(setup):
+    from coding_review_agent_loop.plan_review_scheduling import surfaced_requirement_id_digest
+
+    return {
+        **setup.approved_key,
+        "surfaced_requirement_id_digest": surfaced_requirement_id_digest(
+            [setup.requirement.requirement_id]
+        ),
+    }
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["plan-component-change", "exact-key-review", "plan-component-review", "spool", "failed-seat"],
+)
+def test_requirement_change_keeps_the_existing_path_for_preserved_or_changed_state(
+    tmp_path, monkeypatch, capsys, case
+):
+    """#2239 `skip-review-not-triggered` and `skip-round-guards-and-unsafe-resume-state`.
+
+    Each case starts from the same unchanged-plan, digest-only resume that
+    otherwise takes the skip, and changes one input the loop reads from
+    durable or local state.  The skip is not taken: the existing path writes
+    its scheduler checkpoint and no planner turn runs before review.
+    """
+    from coding_review_agent_loop import review_rounds
+
+    if case == "failed-seat":
+        # A parallel panel round whose Gemini seat failed: the round's
+        # reconciliation names the failed seat, which is still owed a retry.
+        setup = _requirement_change_history(
+            tmp_path, monkeypatch, review_parallel=True,
+            first_error="scripted agent output exhausted", first_gemini_outputs=[],
+        )
+        assert any(r.failed_reviewer_seats == ("Gemini",) for r in setup.before)
+    else:
+        setup = _requirement_change_history(tmp_path, monkeypatch)
+    runner = _FakeRunner(issue_comments=list(setup.history))
+    config = replace(setup.config, quiet=False)
+    if case == "plan-component-change":
+        # The latest checkpoint names a different plan: the candidate moved in
+        # a plan component as well as in the requirement digest.
+        def update(payload):
+            payload["plan_candidate_key"] = {
+                **payload["plan_candidate_key"], "subject": "0" * 64,
+                "aggregate_plan_identity": "1" * 64,
+            }
+        _rewrite_round_records(runner, update, role="summary", round_number=2, phase="scheduler-prelaunch")
+    elif case == "exact-key-review":
+        def update(payload):
+            payload["plan_candidate_key"] = _current_key(setup)
+        _rewrite_round_records(runner, update, role="reviewer", round_number=2, agent="Gemini")
+    elif case == "plan-component-review":
+        def update(payload):
+            payload["plan_candidate_key"] = {
+                **payload["plan_candidate_key"], "aggregate_plan_identity": "2" * 64,
+            }
+        _rewrite_round_records(runner, update, role="reviewer", round_number=2, agent="Gemini")
+    elif case == "spool":
+        gemini = next(r for r in _plan_round_records(runner) if r.role == "reviewer" and r.agent == "Gemini")
+        spool = review_rounds._review_round_spool(
+            config, surface="plan", number=56, round_number=2, subject=gemini.subject)
+        spool.store("Codex", {"text": structured_plan_review(state="approved"), "model_used": None})
+        assert spool.has_records()
+    before = len(_plan_round_records(runner))
+    calls, messages = _run_to_first_turn(runner, config, capsys)
+    assert _SKIP_LOG not in messages
+    assert calls and calls[0] != config.coder
+    fresh = _plan_round_records(runner)[before:]
+    # The existing settlement/review path: a scheduler checkpoint (after the
+    # failed-seat round's existing rollover) and no planner record.
+    assert "scheduler-prelaunch" in [record.phase for record in fresh]
+    assert not any(record.role == "coder" for record in fresh)
+    if case != "failed-seat":
+        assert fresh[0].phase == "scheduler-prelaunch"
+    if case == "failed-seat":
+        assert "re-invoking failed seat(s) Gemini" in messages
+
+
+def test_requirement_change_unproven_parent_binding_blocks_the_skip(tmp_path, monkeypatch, capsys):
+    """#2239 `skip-round-guards-and-unsafe-resume-state`: an unproven approval.
+
+    The issue becomes a staged child whose authoritative parent surfaces the
+    new signed requirement.  Gemini's same-round approval carries no
+    parent-requirement IDs, so ``approval_record_binding`` returns
+    ``unproven`` for it (not ``stale``): the approval stays resumed and the
+    skip is not taken.
+    """
+    import dataclasses
+    from coding_review_agent_loop import plan_verification
+
+    setup = _requirement_change_history(tmp_path, monkeypatch, patch_requirement=False)
+    real = discuss_loop.get_issue_context
+
+    def patched(runner_arg, *, config, issue_number):
+        if issue_number == 57:
+            context = real(runner_arg, config=config, issue_number=56)
+            return dataclasses.replace(context, human_requirements=(setup.requirement,))
+        return real(runner_arg, config=config, issue_number=issue_number)
+
+    patch_attr_in(monkeypatch, (discuss_loop, execution_policy, child_plan_binding, pr_loop_support, pr_loop, plan_first_loop_module, issue_loop, plan_execution), "get_issue_context", patched)
+    monkeypatch.setattr(plan_first_loop_module, "_infer_staged_parent_issue", lambda _context: 57)
+    bindings = []
+    real_binding = plan_verification.approval_record_binding
+
+    def recording_binding(record, **kwargs):
+        result = real_binding(record, **kwargs)
+        bindings.append((record.metadata.agent, record.metadata.round_number, kwargs["parent_ids"], result))
+        return result
+
+    monkeypatch.setattr(plan_first_loop_module, "approval_record_binding", recording_binding)
+    runner = _FakeRunner(issue_comments=list(setup.history))
+    config = replace(setup.config, quiet=False)
+    calls, messages = _run_to_first_turn(runner, config, capsys)
+    assert ("Gemini", 2, (setup.requirement.requirement_id,), "unproven") in bindings
+    assert _SKIP_LOG not in messages
+    assert calls and calls[0] != config.coder
+
+
+def _drop_round_reconciliations(history, round_number):
+    kept = []
+    for comment in history:
+        records = _plan_round_records(_FakeRunner(issue_comments=[comment]))
+        if any(r.phase == "reconciliation" and r.round_number == round_number for r in records):
+            continue
+        kept.append(comment)
+    return kept
+
+
+@pytest.mark.parametrize("gemini_state", ["approved", "blocking"])
+def test_requirement_change_skip_replays_parallel_origin_publications(
+    tmp_path, monkeypatch, capsys, gemini_state
+):
+    """#2239 `skip-round-stale-same-round-publication` (parallel-origin publications).
+
+    A parallel round 2 published Gemini's review in the publication phase
+    under the old requirement digest; its reconciliation was never posted and
+    no spool record remains.  The skip still fires: no reviewer turn, nothing
+    posted before the planner revision, the stale approval never qualifies,
+    and a stale blocking finding is carried in the posted revision's ledger.
+    """
+    from coding_review_agent_loop.plan_requirement_change import (
+        REQUIREMENT_DISPOSITION_BLOCKER_REASON,
+    )
+
+    blocking = gemini_state == "blocking"
+    setup = _requirement_change_history(
+        tmp_path, monkeypatch, review_parallel=True,
+        first_max_rounds=2 if blocking else 6,
+        gemini_review=(
+            structured_plan_review(
+                state="blocking", reviewer="Google Gemini",
+                blocking_plan_issues=["Secondary-owned stale finding."],
+            ) if blocking else None
+        ),
+    )
+    history = _drop_round_reconciliations(setup.history, 2)
+    gemini = [r for r in _plan_round_records(_FakeRunner(issue_comments=history))
+              if r.role == "reviewer" and r.agent == "Gemini"]
+    assert [(r.round_number, r.phase, r.state) for r in gemini] == [(2, "publication", gemini_state)]
+    runner = _FakeRunner(
+        issue_comments=list(history),
+        claude_outputs=[setup.planner_revision(("item-1", "item-2") if blocking else ("item-1",))],
+    )
+    config = replace(setup.config, quiet=False, max_rounds=6)
+    capsys.readouterr()
+    # Reviewer outputs are not scripted: the first reviewer turn after the
+    # revision stops the run, so every earlier turn is visible.
+    with pytest.raises(AgentLoopError) as excinfo:
+        run_issue_loop(runner, issue_number=56, config=config, plan_first=True)
+    messages = capsys.readouterr().err
+    assert "Reached max planning rounds" not in str(excinfo.value)
+    assert _SKIP_LOG in messages
+    calls = _m1103_agent_calls(runner)
+    assert calls[0] == "claude" and calls.count("claude") == 1
+    fresh = _plan_round_records(runner)[len(_plan_round_records(_FakeRunner(issue_comments=history))):]
+    assert fresh[0].role == "coder"
+    ledger = {item.item_id: item for item in fresh[0].prior_items}
+    orchestrator = [item for item in ledger.values() if item.reviewer == "Orchestrator"]
+    assert [item.text for item in orchestrator] == [REQUIREMENT_DISPOSITION_BLOCKER_REASON]
+    if blocking:
+        assert any(
+            item.reviewer == "Gemini" and "Secondary-owned stale finding." in item.text
+            for item in ledger.values()
+        )
+    # The stale approval never qualifies: no approved review carries the
+    # current requirement digest before the revision.
+    assert not any(r.role == "reviewer" for r in fresh[: 1])
+
+
+@pytest.mark.parametrize("review_parallel", [False, True], ids=["sequential", "parallel"])
+@pytest.mark.parametrize("anchor", ["coder-only", "phase-advance"])
+def test_requirement_change_skip_from_anchor_only_rounds_resumes_idempotently(
+    tmp_path, monkeypatch, capsys, anchor, review_parallel
+):
+    """#2239 `skip-review-planner-first`, `skip-round-interrupted-before-revision`.
+
+    The current round holds only an anchor and no review: the planner record
+    and its checkpoint (coder-only), or a reviewer-only phase-advance record
+    and its checkpoint.  The skip still fires; an interrupted planner turn
+    posts nothing; the retry posts one revision with one blocker item, and a
+    reviewer reviews it next.
+    """
+    from coding_review_agent_loop.plan_requirement_change import (
+        REQUIREMENT_DISPOSITION_BLOCKER_REASON,
+    )
+
+    # The anchor history is written sequentially (a parallel failure would
+    # record a failed seat, which is preserved work); the rerun uses each
+    # configuration.
+    setup = _requirement_change_history(
+        tmp_path, monkeypatch,
+        first_error="scripted agent output exhausted",
+        first_codex_outputs=[] if anchor == "coder-only" else None,
+        first_gemini_outputs=[] if anchor == "phase-advance" else None,
+    )
+    records = setup.before
+    anchor_round = 1 if anchor == "coder-only" else 2
+    assert not any(r.role == "reviewer" and r.round_number == anchor_round for r in records)
+    if anchor == "phase-advance":
+        assert any(r.phase == "plan-phase-advance" and r.round_number == 2 for r in records)
+    config = replace(setup.config, quiet=False, review_parallel=review_parallel)
+    interrupted = _FakeRunner(issue_comments=list(setup.history))
+    capsys.readouterr()
+    prompt = _run_to_planner_boundary(interrupted, config)
+    assert _SKIP_LOG in capsys.readouterr().err
+    assert interrupted.issue_comments == setup.history
+    assert REQUIREMENT_DISPOSITION_BLOCKER_REASON in prompt
+
+    retry = _FakeRunner(
+        issue_comments=list(interrupted.issue_comments),
+        claude_outputs=[setup.planner_revision()],
+    )
+    with pytest.raises(AgentLoopError):
+        run_issue_loop(retry, issue_number=56, config=config, plan_first=True)
+    calls = _m1103_agent_calls(retry)
+    assert calls[0] == "claude" and calls.count("claude") == 1 and len(calls) >= 2
+    fresh = _plan_round_records(retry)[len(records):]
+    assert fresh[0].role == "coder" and fresh[0].round_number == anchor_round + 1
+    assert [r.role for r in fresh].count("coder") == 1
+    assert _orchestrator_item_ids(fresh) == {"item-1"}
+
+
+def test_all_reviewers_policy_reviews_then_injects_the_disposition_blocker(tmp_path, monkeypatch):
+    """#2239 `all-reviewers-policy-unchanged`: review, then the existing blocker."""
+    from coding_review_agent_loop.plan_requirement_change import (
+        REQUIREMENT_DISPOSITION_BLOCKER_REASON,
+    )
+
+    setup = _requirement_change_history(tmp_path, monkeypatch, all_reviewers=True)
+    before = len(setup.before)
+    runner = _FakeRunner(
+        issue_comments=list(setup.history),
+        codex_outputs=[structured_plan_review(**setup.acknowledged)],
+        gemini_outputs=[structured_plan_review(reviewer="Google Gemini", **setup.acknowledged)],
+        claude_outputs=[setup.planner_revision()],
+    )
+    with pytest.raises(AgentLoopError):
+        run_issue_loop(runner, issue_number=56, config=setup.config, plan_first=True)
+    calls = _m1103_agent_calls(runner)
+    assert calls[:3] == ["codex", "gemini", "claude"]
+    fresh = _plan_round_records(runner)[before:]
+    roles = [r.role for r in fresh]
+    coder_at = roles.index("coder")
+    # Both reviewers finished (records posted) before the planner revision,
+    # and the revision carries the post-review acknowledgement blocker.
+    assert {r.agent for r in fresh[:coder_at] if r.role == "reviewer"} == {"Codex", "Gemini"}
+    assert not any(r.phase == "scheduler-prelaunch" for r in fresh)
+    assert [
+        item.text for item in fresh[coder_at].prior_items if item.reviewer == "Orchestrator"
+    ] == [REQUIREMENT_DISPOSITION_BLOCKER_REASON]
