@@ -88,7 +88,7 @@ from .round_state import (
 )
 from .round_metadata import reset_pr_board_stamp, set_pr_board_stamp, reset_human_checks_stamp, set_human_checks_stamp
 from .failed_seats import describe_failed_seats, failed_seat_continuation_allowed, finalization_wording, force_select_failed_seats, peer_blocked_settlement, pending_failed_seat_retries
-from .human_evidence_mode import HUMAN_CHECKS_FLOW, HumanEvidenceRun
+from .human_evidence_mode import HUMAN_CHECKS_FLOW, HumanEvidenceRun, known_pending_human_items
 from .reviewer_seats import PlanHandoffBoard, resolve_plan_handoff_board
 from .decomposition import (
     _decode_json_payload,
@@ -253,6 +253,7 @@ from .checks import (
     _pending_ci_stop_guidance,
     _pending_ci_stop_message,
     approved_stop_draft_notice,
+    manual_qualification_merge_guidance,
     final_context_state_line,
     _pr_check_blocking_review,
     _pr_check_details,
@@ -8438,6 +8439,7 @@ def run_pr_loop(
                                     complete_merge(runner, config, pr_number)
                                 else:
                                     manual_pending(post_merge_run)
+                                    pending_human = known_pending_human_items(unresolved_items, human_evidence, pr_metadata.head_sha)
                                     qualified_head = publish_manual_v2_qualification(
                                         runner,
                                         config=config,
@@ -8458,9 +8460,7 @@ def run_pr_loop(
                                         else ""
                                     )
                                     print(
-                                        f"PR #{pr_number} approved and qualified; manual merge required. "
-                                        f"Qualified head: {qualified_head}. Run `{merge_command}` after "
-                                        f"confirming the live head.{risk}"
+                                        manual_qualification_merge_guidance(pr_number, qualified_head=qualified_head, merge_command=merge_command, risk=risk, pending_items=pending_human)
                                         + f" {FINAL_CONTEXT}: success."
                                         + announce_reduced_board_completion()
                                         + approved_pr_reopen_hint(pr_number)

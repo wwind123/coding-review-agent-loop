@@ -12,6 +12,7 @@ from coding_review_agent_loop.checks import (
     _pending_ci_stop_guidance,
     _pending_ci_stop_message,
     draft_awaiting_human_notice,
+    manual_qualification_merge_guidance,
 )
 from coding_review_agent_loop.cli import run_pr_loop
 from coding_review_agent_loop.config import AgentLoopConfig
@@ -284,4 +285,125 @@ def test_malformed_draft_payload_adds_caveat(tmp_path, capsys):
     assert run_pr_loop(runner, pr_number=77, config=_config(tmp_path, auto_merge=False)) == 0
     out = capsys.readouterr().out
     assert "PR #77 approved by Codex." in out and CAVEAT in out
+    assert _writes(runner) == []
+
+
+# --- stop point 3: managed-CI manual qualification (#2243) -------------------------------
+
+QUALIFIED = "approved and qualified; manual merge required"
+AWAITS = "approved and qualified, but it still awaits human action, so it is not ready to merge."
+CMD = "gh pr merge 77 --merge --match-head-commit abc"
+RISK = " GitHub cannot force a human or other automation to use that SHA."
+
+
+@pytest.mark.parametrize("risk", ["", RISK])
+def test_manual_qualification_guidance_empty_variant_is_legacy_sentence(risk):
+    """Row renderer-variants (empty pending, strict and non-strict)."""
+    text = manual_qualification_merge_guidance(
+        77, qualified_head="abc", merge_command=CMD, risk=risk, pending_items=()
+    )
+    assert text == (
+        f"PR #77 approved and qualified; manual merge required. Qualified head: abc. "
+        f"Run `{CMD}` after confirming the live head.{risk}"
+    )
+
+
+@pytest.mark.parametrize("risk", ["", RISK])
+def test_manual_qualification_guidance_pending_variant_conditions_command(risk):
+    """Row renderer-variants (pending items, strict and non-strict)."""
+    text = manual_qualification_merge_guidance(
+        77,
+        qualified_head="abc",
+        merge_command=CMD,
+        risk=risk,
+        pending_items=[_item("item-3"), _item("item-4", reviewer="Claude", text="Check it")],
+    )
+    assert text.startswith(f"PR #77 {AWAITS}")
+    assert f"Waiting on: [item-3] requested by Codex: {IMAGE_TEXT}; [item-4] requested by Claude: Check it." in text
+    assert "Qualified head: abc." in text
+    assert f"Run `{CMD}` only after that action is done and you have confirmed the live head.{risk}" in text
+    assert text.endswith(risk)
+    assert "manual merge required" not in text and "draft" not in text
+
+
+def _managed_manual(monkeypatch, tmp_path, *, evidence=()):
+    from coding_review_agent_loop import pr_loop, pr_loop_support
+    from coding_review_agent_loop.managed_ci_types import ManagedCiContract, ManagedCiOutcome
+
+    published = []
+    holds = []
+    original = HumanEvidenceRun.hold
+
+    def spy(self, *args, **kwargs):
+        result = original(self, *args, **kwargs)
+        holds.append(result)
+        return result
+
+    contract = ManagedCiContract(protocol_version=2, protection_mode="voluntary")
+    monkeypatch.setattr(HumanEvidenceRun, "hold", spy)
+    monkeypatch.setattr(pr_loop, "activate_managed_ci", lambda *args, **kwargs: contract)
+    monkeypatch.setattr(pr_loop, "dispatch_final_qualification", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        pr_loop,
+        "wait_for_final_qualification",
+        lambda *args, **kwargs: ManagedCiOutcome(status="passed", head_sha=HEAD),
+    )
+    monkeypatch.setattr(
+        pr_loop,
+        "publish_manual_v2_qualification",
+        lambda *args, **kwargs: published.append(kwargs["expected_head_sha"]) or HEAD,
+    )
+    monkeypatch.setattr(
+        pr_loop_support, "merge_pr", lambda *args, **kwargs: pytest.fail("manual qualification must not merge")
+    )
+    runner = _runner(is_draft=False, evidence=list(evidence))
+    config = _config(tmp_path, managed_ci=True, max_rounds=1)
+    assert config.pr_human_evidence == "advisory" and not config.auto_merge
+    assert run_pr_loop(runner, pr_number=77, config=config) == 0
+    return runner, published, holds
+
+
+def _legacy_line():
+    return (
+        f"PR #77 approved and qualified; manual merge required. Qualified head: {HEAD}. "
+        f"Run `gh pr merge 77 --repo OWNER/REPO --merge --match-head-commit {HEAD}` after "
+        f"confirming the live head.{RISK}"
+    )
+
+
+def test_manual_qualification_no_pending_summary_unchanged(tmp_path, capsys, monkeypatch):
+    """Row manual-no-pending."""
+    runner, published, holds = _managed_manual(monkeypatch, tmp_path)
+    out = capsys.readouterr().out
+    assert _legacy_line() in out
+    assert "awaits human action" not in out
+    assert published == [HEAD] and holds == [False]
+    assert _writes(runner) == [] and _draft_reads(runner) == []
+
+
+def test_manual_qualification_advisory_pending_names_check(tmp_path, capsys, monkeypatch):
+    """Row manual-advisory-pending."""
+    runner, published, holds = _managed_manual(monkeypatch, tmp_path, evidence=[IMAGE_TEXT])
+    out = capsys.readouterr().out
+    assert f"PR #77 {AWAITS}" in out
+    assert "Waiting on: [item-1] requested by Codex: " + IMAGE_TEXT in out
+    assert QUALIFIED not in out
+    assert "only after that action is done and you have confirmed the live head." in out
+    assert f"match-head-commit {HEAD}` after confirming" not in out
+    assert published == [HEAD] and holds == [False]
+    assert _writes(runner) == [] and _draft_reads(runner) == []
+
+
+def test_manual_qualification_waived_check_summary_unchanged(tmp_path, capsys, monkeypatch):
+    """Row manual-waived-check."""
+    import coding_review_agent_loop.evidence_waiver as evidence_waiver
+
+    monkeypatch.setattr(evidence_waiver, "is_waived_check", lambda check, head: True)
+    monkeypatch.setattr(evidence_waiver, "is_waived_item", lambda item: True)
+    runner, published, _holds = _managed_manual(monkeypatch, tmp_path, evidence=[IMAGE_TEXT])
+    out = capsys.readouterr().out
+    assert _legacy_line() in out
+    assert "awaits human action" not in out
+    assert "Waiting on:" not in out
+    assert published == [HEAD]
     assert _writes(runner) == []
