@@ -5609,6 +5609,13 @@ def _read_pr_view_json(
     return payload, ""
 
 
+def read_pr_is_draft(runner: Runner, *, config: AgentLoopConfig, pr_number: int) -> bool | None:
+    """Read-only live ``isDraft`` (#2237); ``None`` when unreadable or non-boolean."""
+    payload, _reason = _read_pr_view_json(runner, config=config, pr_number=pr_number, fields="isDraft")
+    value = payload.get("isDraft") if payload is not None else None
+    return value if isinstance(value, bool) else None
+
+
 def reconciled_pr_ready(
     runner: Runner,
     *,
