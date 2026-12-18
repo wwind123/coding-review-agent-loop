@@ -42,6 +42,7 @@ from .test_runtime import (
     render_runtime_context,
     render_test_wrapper,
     runtime_row_is_evidence,
+    SELF_CAP_RETRY_RULE,
 )
 
 from .prompt_context import (
@@ -618,8 +619,9 @@ def _coder_local_test_scope_guidance(
         "Keep three limits separate: a framework per-test timeout, the wrapper's "
         "whole-command watchdog, and the backend's whole-turn timeout. "
         f"The run-level ceiling is {ceiling}s. The wrapper defaults to that ceiling "
-        "when --timeout-seconds is omitted, may use a learned smaller recommendation, "
-        "and can never exceed the inherited ceiling."
+        "when --timeout-seconds is omitted and can never exceed the inherited "
+        "ceiling; a rendered learned recommendation applies only when you pass it "
+        "explicitly as --timeout-seconds."
         + backend_guidance + "\n"
         "Select tests proportionate to the files you actually changed and to "
         "the reviewer item you are addressing; prefer the repository's verified "
@@ -630,10 +632,14 @@ def _coder_local_test_scope_guidance(
         "actually touches those surfaces, focused tests demonstrably do not "
         "cover it, or a human or the issue explicitly asked for full-suite "
         f"verification — and when a broad run is justified, state that reason in {broad_reason_location}. "
-        "Run required completion tests in the foreground with visible output "
-        "and an explicit bounded timeout (a concrete stated cap, at most "
+        "Run required completion tests in the foreground with visible output, "
+        "bounded by the wrapper's whole-command watchdog (at most "
         f"{ceiling} seconds per required test command; use the finite "
         "`--coder-test-command-timeout-seconds` override for justified longer suites). "
+        "Omit `--timeout-seconds` for a command with no rendered timing history so the "
+        f"wrapper uses the {ceiling}s ceiling; pass it only to use a rendered recommended "
+        "whole-command timeout, and never pass a value below that recommendation or, "
+        "when no recommendation is rendered, below the ceiling. "
         "Never launch pytest in the "
         "background (`&`, `nohup`, background task/tool invocations) and never "
         "spawn auxiliary shell loops that poll process IDs, `ps`/`kill -0`/"
@@ -647,7 +653,9 @@ def _coder_local_test_scope_guidance(
             if structured
             else " (use the prose blocking result for this)"
         )
-        + ". Reserve agent-unavailable for a genuine environment/tooling "
+        + ". "
+        + SELF_CAP_RETRY_RULE
+        + " Reserve agent-unavailable for a genuine environment/tooling "
         "failure, not an ordinary slow test.\n"
         + _coder_shell_stdin_guidance()
         + containment_prompt_guidance(config)

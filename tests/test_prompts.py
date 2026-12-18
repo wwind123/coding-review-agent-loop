@@ -10,6 +10,7 @@ from datetime import datetime as datetime_type, timezone
 import pytest
 
 from agent_loop_helpers import *  # noqa: F403
+from coding_review_agent_loop.test_runtime import SELF_CAP_RETRY_RULE
 from coding_review_agent_loop.github import PullRequestCheck, PullRequestChecks
 from coding_review_agent_loop.architecture_context import ArchitectureSnapshot
 from coding_review_agent_loop.managed_ci_types import (
@@ -2616,6 +2617,34 @@ def test_coder_prompts_require_focused_bounded_local_tests(tmp_path, builder):
     assert "terminate the run and return a valid" in prompt
     assert "naming the exact command and the timeout" in prompt
     assert "Reserve agent-unavailable for a genuine environment/tooling failure" in prompt
+    # #2246: no coder-sized cap; omit --timeout-seconds without timing history.
+    assert "concrete stated cap" not in prompt
+    assert (
+        "Omit `--timeout-seconds` for a command with no rendered timing history "
+        "so the wrapper uses the 1800s ceiling" in prompt
+    )
+    assert "pass it only to use a rendered recommended whole-command timeout" in prompt
+    assert (
+        "never pass a value below that recommendation or, when no recommendation "
+        "is rendered, below the ceiling" in prompt
+    )
+    assert "applies only when you pass it explicitly as --timeout-seconds" in prompt
+    assert "may use a learned smaller recommendation" not in prompt
+    # #2246: the single retry exception, with every condition, and the
+    # terminal default for every other timeout.
+    assert " ".join(SELF_CAP_RETRY_RULE.split()) in prompt
+    for condition in (
+        "a `--timeout-seconds` cap you passed yourself",
+        "below the rendered recommended whole-command timeout",
+        "when no recommendation was rendered, below the run-level ceiling",
+        "the output was still making progress",
+        "this run is not already that retry",
+        "rerun the same command exactly once with `--timeout-seconds` omitted",
+        "Every other timeout is terminal immediately: at the ceiling, at the "
+        "rendered recommendation, with no progress, or on that retry",
+    ):
+        assert condition in prompt
+    assert "rather than silently waiting or retrying with a broader selection" in prompt
 
 
 @pytest.mark.parametrize("coder", ["claude", "codex", "antigravity"])
@@ -6976,7 +7005,7 @@ def test_root_only_under_limit_full_prompt_equals_pre_change_output(tmp_path, mo
     all-background-work coder rule from #2157, and the reachable-today
     blocking-scope criterion from #2164, and the future-follow-up scope
     guidance from #2192, and the future-follow-up filing-claim guidance from
-    #2208.
+    #2208, and the omit-the-cap and single-retry timeout guidance from #2246.
     """
     import json as _golden_json
     import os as _golden_os
