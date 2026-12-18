@@ -1,4 +1,4 @@
-"""Draft-aware approved-stop summaries (#2237).
+"""Draft-aware approved-stop summaries (#2237, #2245).
 
 An approved PR that is still a draft awaiting human action must not be
 reported as "you can merge manually" at either approved stop point.
@@ -11,6 +11,7 @@ import pytest
 from coding_review_agent_loop.checks import (
     _pending_ci_stop_guidance,
     _pending_ci_stop_message,
+    ci_watch_passed_summary,
     draft_awaiting_human_notice,
     manual_qualification_merge_guidance,
 )
@@ -407,3 +408,102 @@ def test_manual_qualification_waived_check_summary_unchanged(tmp_path, capsys, m
     assert "Waiting on:" not in out
     assert published == [HEAD]
     assert _writes(runner) == []
+
+
+# --- stop point 4: non-auto-merge --watch-pending-ci passed stop (#2245) ----------------
+
+WATCH_LEGACY = "PR #77 is merge-ready after CI watch completed."
+
+
+def test_ci_watch_passed_summary_variants():
+    assert ci_watch_passed_summary(77, draft_notice="") == WATCH_LEGACY
+    assert ci_watch_passed_summary(77, draft_notice="", details=" X.") == WATCH_LEGACY + " X."
+    draft = ci_watch_passed_summary(
+        77, draft_notice=draft_awaiting_human_notice(77, is_draft=True), details=" X."
+    )
+    assert draft.startswith("PR #77 CI watch completed with passing checks. PR #77 " + DRAFT)
+    assert draft.endswith(" X.") and "merge-ready" not in draft
+    unknown_notice = draft_awaiting_human_notice(77, is_draft=None)
+    unknown = ci_watch_passed_summary(77, draft_notice=unknown_notice, details=" X.")
+    assert unknown == f"{WATCH_LEGACY} X. {unknown_notice}"
+
+
+def _watch_passed(monkeypatch, tmp_path, runner, *, auto_merge=False):
+    from coding_review_agent_loop import pr_loop
+    from coding_review_agent_loop.ci_health import PullRequestCheck, PullRequestChecks
+    from coding_review_agent_loop.github import CiWatchOutcome
+
+    def board(status):
+        check = PullRequestCheck(name="tests", kind="check_run", status=status)
+        done = status == "success"
+        return PullRequestChecks(
+            state="passing" if done else "pending", required_checks=("tests",),
+            passing=(check,) if done else (), pending=() if done else (check,), failing=(),
+            missing_required=(), branch_protection_status="configured",
+            check_query_status="ok", listing_complete=True,
+        )
+
+    merged = []
+    outcome = CiWatchOutcome(status="passed", pr_checks=board("success"), head_sha=HEAD, attempts_used=1)
+    monkeypatch.setattr(pr_loop, "get_pr_checks", lambda *_a, **_k: board("in_progress"))
+    monkeypatch.setattr(pr_loop, "watch_pr_checks", lambda *_a, **_k: outcome)
+    monkeypatch.setattr(pr_loop, "_merge_with_exact_head_proof", lambda *a, **k: merged.append(k))
+    config = _config(tmp_path, watch_pending_ci=True, auto_merge=auto_merge, max_rounds=1)
+    assert run_pr_loop(runner, pr_number=77, config=config) == 0
+    return merged
+
+
+def test_watch_passed_nondraft_keeps_legacy_line(tmp_path, capsys, monkeypatch):
+    """Row watch-pass-nondraft."""
+    runner = _runner(is_draft=False)
+    assert _watch_passed(monkeypatch, tmp_path, runner) == []
+    out = capsys.readouterr().out
+    assert WATCH_LEGACY in out
+    assert DRAFT not in out and CAVEAT not in out
+    assert len(_draft_reads(runner)) == 1 and _writes(runner) == []
+
+
+def test_watch_passed_draft_is_not_reported_merge_ready(tmp_path, capsys, monkeypatch):
+    """Row watch-pass-draft."""
+    runner = _runner(is_draft=True)
+    assert _watch_passed(monkeypatch, tmp_path, runner) == []
+    out = capsys.readouterr().out
+    assert "merge-ready" not in out
+    assert f"PR #77 CI watch completed with passing checks. PR #77 {DRAFT}" in out
+    assert len(_draft_reads(runner)) == 1 and _writes(runner) == []
+
+
+def test_watch_passed_draft_names_known_image_approval(tmp_path, capsys, monkeypatch):
+    """Row watch-pass-draft (known pending human-only item, advisory mode)."""
+    runner = _runner(is_draft=True, evidence=[IMAGE_TEXT])
+    assert _watch_passed(monkeypatch, tmp_path, runner) == []
+    out = capsys.readouterr().out
+    assert DRAFT in out and "merge-ready" not in out
+    assert "Waiting on: [item-1] requested by Codex: " + IMAGE_TEXT in out
+    assert _writes(runner) == []
+
+
+@pytest.mark.parametrize("variant", ["failed-read", "malformed"])
+def test_watch_passed_unreadable_draft_state_appends_caveat(tmp_path, capsys, monkeypatch, variant):
+    """Row watch-pass-draft-unknown."""
+    if variant == "failed-read":
+        runner = _UnreadableDraftRunner(codex_outputs=[_evidence_review()])
+    else:
+        runner = _runner(is_draft=None)
+        runner.pr_payload["isDraft"] = "maybe"
+    assert _watch_passed(monkeypatch, tmp_path, runner) == []
+    out = capsys.readouterr().out
+    assert WATCH_LEGACY in out and CAVEAT in out
+    assert out.index(WATCH_LEGACY) < out.index(CAVEAT)
+    assert _writes(runner) == []
+
+
+def test_watch_passed_auto_merge_has_no_draft_read(tmp_path, capsys, monkeypatch):
+    """Row watch-pass-auto-merge."""
+    runner = _runner(is_draft=True)
+    merged = _watch_passed(monkeypatch, tmp_path, runner, auto_merge=True)
+    out = capsys.readouterr().out
+    assert len(merged) == 1
+    assert "PR #77 merged after CI watch completed." in out
+    assert DRAFT not in out
+    assert _draft_reads(runner) == []

@@ -333,6 +333,21 @@ def approved_stop_draft_notice(
     return draft_awaiting_human_notice(pr_number, is_draft=is_draft, pending_items=pending)
 
 
+def ci_watch_passed_summary(pr_number: int, *, draft_notice: str, details: str = "") -> str:
+    """Summary for the non-auto-merge watch-passed stop (#2245).
+
+    A confirmed draft never reads ``merge-ready``; the unknown-state caveat
+    keeps the legacy sentence and is appended after ``details``, mirroring
+    ``_pending_ci_stop_guidance``.
+    """
+    caveat = draft_notice.startswith(_DRAFT_UNKNOWN_PREFIX)
+    if not draft_notice or caveat:
+        headline = f"PR #{pr_number} is merge-ready after CI watch completed."
+    else:
+        headline = f"PR #{pr_number} CI watch completed with passing checks. {draft_notice}"
+    return headline + details + (f" {draft_notice}" if caveat else "")
+
+
 def _pending_ci_stop_guidance(state: str, *, watch_hint: bool = False, draft_notice: str = "") -> str:
     wait = {
         "pending": "Wait for CI.",
