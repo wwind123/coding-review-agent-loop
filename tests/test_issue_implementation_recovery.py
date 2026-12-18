@@ -239,7 +239,18 @@ def test_issue_loop_rejects_outside_workdir_tests_before_posting_pr_comment(tmp_
     assert not any(cmd[:1] == ["claude"] for cmd, _cwd in runner.commands)
 
 
-def test_issue_loop_outside_workdir_after_reported_pr_mentions_confirmed_resume(tmp_path):
+def _bypass_in_turn_workdir_guard(monkeypatch):
+    """Isolate the defensive post-PR report check (#2236).
+
+    The direct issue loop now refuses an outside-path report in-turn and
+    re-asks the coder.  These tests deliberately reach the post-PR check, so
+    they bypass the in-turn guard to keep that defense covered.
+    """
+    monkeypatch.setattr(issue_loop, "_validate_followup_workdir_report", lambda parsed, **_k: parsed)
+
+
+def test_issue_loop_outside_workdir_after_reported_pr_mentions_confirmed_resume(tmp_path, monkeypatch):
+    _bypass_in_turn_workdir_guard(monkeypatch)
     runner = FakeRunner(
         codex_outputs=[
             "Fixed issue.\n"
@@ -269,6 +280,7 @@ def test_issue_loop_outside_workdir_after_reported_pr_mentions_confirmed_resume(
 def test_managed_issue_invalid_post_pr_report_persists_authorization_before_rejection(
     tmp_path, monkeypatch,
 ):
+    _bypass_in_turn_workdir_guard(monkeypatch)
     runner = _IssueRecoveryWorkflowRunner(
         labeled=True,
         codex_outputs=[
@@ -486,6 +498,7 @@ def _stop_issue_resume_after_reviewer(monkeypatch):
 def test_managed_issue_resume_reviews_same_head_after_post_pr_report_rejection(
     tmp_path, monkeypatch,
 ):
+    _bypass_in_turn_workdir_guard(monkeypatch)
     runner = _IssueRecoveryWorkflowRunner(
         labeled=True,
         codex_outputs=[
@@ -545,6 +558,7 @@ def test_managed_issue_resume_reviews_same_head_after_post_pr_report_rejection(
 def test_invalid_post_pr_report_then_issue_resume_runs_real_activation_without_reimplementation(
     tmp_path, monkeypatch,
 ):
+    _bypass_in_turn_workdir_guard(monkeypatch)
     runner = _IssueRecoveryWorkflowRunner(
         labeled=True,
         codex_outputs=[
@@ -893,6 +907,7 @@ class _CloudSessionCreatingCoderRunner(_CloudSessionIssueRunner):
 def test_cloud_session_issue_run_creates_reserved_managed_pr_only_with_both_waivers(
     tmp_path, monkeypatch, capsys, unreadable_waiver,
 ):
+    _bypass_in_turn_workdir_guard(monkeypatch)
     # The coder creates the reserved PR and reports it. Its legacy report is
     # rejected only after the orchestrator has accepted the PR number,
     # authenticated the opening tuple, and persisted the creation authorization.
@@ -1196,7 +1211,8 @@ def test_issue_loop_records_out_of_checkout_baseline_as_context(tmp_path):
     assert "authoritative" not in baseline_line
 
 
-def test_issue_loop_live_target_after_reported_pr_mentions_confirmed_resume(tmp_path):
+def test_issue_loop_live_target_after_reported_pr_mentions_confirmed_resume(tmp_path, monkeypatch):
+    _bypass_in_turn_workdir_guard(monkeypatch)
     # Same post-PR guidance wrapper as the outside-workdir case above, but
     # triggered by a live-remote-target rejection instead of a path
     # rejection, proving the URL pass also reaches
@@ -1377,6 +1393,44 @@ def test_issue_scratch_input_report_stays_in_checkout(tmp_path, monkeypatch):
     assert run_issue_loop(runner, issue_number=56, config=config) == 0
     assert any(audit in comment for comment in runner.comments)
     assert not any('Out-of-checkout context runs' in comment for comment in runner.comments)
+
+
+def _issue_2511_command(value):
+    return (
+        '"${AGENT_LOOP_EXECUTABLE:-agent-loop}" run-tests --timeout-seconds 240 '
+        "--fixture tests/frontend_qualification_fixture.sh -- node "
+        f"scripts/frontend_qualification.mjs --dev-verify-collect {value} --part standalone"
+    )
+
+
+def test_direct_issue_loop_refused_fixture_report_gets_one_correction_turn(tmp_path, monkeypatch):
+    # #2236: the direct (non-plan-first) issue loop refuses an outside-path
+    # report in-turn and re-asks the coder once, instead of accepting it and
+    # ending the run at the post-PR check.
+    import coding_review_agent_loop.workdir_guard as guard
+    root = tmp_path / "coding-review-agent-loop"
+    monkeypatch.setattr(guard, "scratch_root", lambda: root)
+    refused = _issue_2511_command("/tmp/elsewhere/qualification")
+    corrected = _issue_2511_command(f"{root}/scratch/issue-2511.x/qualification")
+    runner = FakeRunner(
+        codex_outputs=[
+            structured_issue_implementation(tests_run=[refused], reviewer="OpenAI Codex"),
+            structured_issue_implementation(tests_run=[corrected], reviewer="OpenAI Codex"),
+        ],
+        claude_outputs=[structured_pr_review(state="approved", reviewer="Anthropic Claude")],
+    )
+    config = make_config(tmp_path, coder="codex", reviewer="claude")
+
+    assert run_issue_loop(runner, issue_number=56, config=config) == 0
+
+    coder_calls = [cmd for cmd, _cwd in runner.commands if cmd[:2] == ["codex", "exec"]]
+    assert len(coder_calls) == 2
+    reask_prompt = coder_calls[1][-1]
+    assert "/tmp/elsewhere/qualification" in reask_prompt
+    assert "outside the assigned checkout" in reask_prompt
+    assert any(corrected in comment for comment in runner.comments)
+    assert not any("/tmp/elsewhere/qualification" in comment for comment in runner.comments)
+    assert not any("confirmed open" in comment for comment in runner.comments)
 
 
 @pytest.mark.parametrize("managed", [False, True])

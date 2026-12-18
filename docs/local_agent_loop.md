@@ -11148,6 +11148,17 @@ projection for local test evidence. They adopt it consistently so a spelling
 accepted by one gate cannot fail a later one or leak wrapper plumbing into a
 published comment.
 
+The wrapper's `--fixture PATH` option is the one exception, and only checkout
+validation recognizes it. There the fixture script is checked as a path inside
+the checkout, never as a scratch input or an output, and the wrapped command
+after `--` is checked as its own clause, so a scratch-root `--option VALUE`
+inside it is accepted on the same terms as a bare command. Comment rendering,
+risk-matrix receipt projection, local-evidence projection and evidence
+admissibility keep failing closed on a `--fixture` wrapper, so no projection
+can silently drop the fixture. Temporary sockets, fixture data, outputs and
+collection directories belong under the confined scratch directory; a bare
+`/tmp` path is still refused, and the refusal names the scratch directory.
+
 Path-shaped spellings such as `../agent-loop`, `./agent-loop`, or
 `bin/agent-loop` do not qualify: a bare command name cannot name a location,
 whereas a relative path can, so extending the exemption to it would widen the

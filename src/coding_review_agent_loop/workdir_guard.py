@@ -1236,9 +1236,54 @@ def _check_path_role(
         if role == "program" and isinstance(path_violations, _PathLog):
             path_violations.program_outside = True
         return
+    pointer = "" if _under_confined_scratch(raw_path) else scratch_refusal_pointer()
     raise (_OutsideProgramError if role == "program" else AgentLoopError)(
         "Coder reported tests from outside the assigned checkout: "
         f"{raw_path!r} in command {command!r}. Assigned checkout: {assigned}"
+        f"{pointer}"
+    )
+
+
+def _check_fixture_path(
+    fixture: str,
+    *,
+    command: str,
+    assigned: Path,
+    path_violations: list[str] | None,
+) -> None:
+    """A ``run-tests --fixture`` script must be a tracked file in the checkout.
+
+    The broker resolves a relative fixture against the checkout, so a relative
+    value is checked there; it is never a scratch input or an output (#2236).
+    """
+    candidate = Path(fixture.strip()).expanduser()
+    if not candidate.is_absolute():
+        candidate = assigned / candidate
+    _check_path_role(
+        str(candidate),
+        "argument",
+        command=command,
+        assigned=assigned,
+        path_violations=path_violations,
+    )
+
+
+def _under_confined_scratch(raw_path: str) -> bool:
+    try:
+        confined = (scratch_root() / "scratch").resolve()
+        return _canonical(Path(raw_path.strip().strip("`'\".,"))).is_relative_to(confined)
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def scratch_refusal_pointer() -> str:
+    """Where temporary test data belongs, appended to outside-path refusals (#2236)."""
+    return (
+        " Put temporary sockets, fixture data, outputs and collection "
+        f"directories under {scratch_root() / 'scratch'}/<subdir> and pass "
+        "them as --option VALUE; a run-tests --fixture script must stay a "
+        "tracked file inside the checkout; other paths outside the checkout "
+        "are refused."
     )
 
 
@@ -1845,12 +1890,21 @@ def _validate_managed_command(
         prefix_len = _wrapper_traversal(tokens, managed=True).effective_head_index
         if prefix_len is None:
             return False
+        # Only checkout validation recognizes ``--fixture`` (#2236): the fixture
+        # script is checked below and the inner command becomes its own
+        # clause.  Evidence admissibility and the measurement search keep the
+        # default parser, so a ``--fixture`` command stays fail-closed there.
         managed = parse_managed_test_command(
-            tokens, allow_command_name_launcher=True
+            tokens, allow_command_name_launcher=True, allow_fixture_option=True
         )
     except (ValueError, TestRuntimeConfigurationError):
         managed = None
     if managed is not None:
+        if managed.fixture is not None:
+            _check_fixture_path(
+                managed.fixture, command=command, assigned=assigned,
+                path_violations=path_violations,
+            )
         # Leading assignments are command syntax even when extracted from a
         # prose response; the inner report retains its original source mode.
         if prefix_len:
@@ -2021,6 +2075,8 @@ def _partition_reported_tests_by_workdir(
                 "'=', '::', ~, cd or shell operators. Assigned checkout: "
                 f"{assigned}"
             )
+            if violations and not all(_under_confined_scratch(p) for p in violations):
+                message += scratch_refusal_pointer()
             if violations.program_outside and dependency_hint:
                 from .worktree_hints import with_remedy
 

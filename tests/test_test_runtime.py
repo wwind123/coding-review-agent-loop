@@ -8986,3 +8986,55 @@ def test_cleanup_event_reports_run_cgroup_known_2229(tmp_path):
     with _contextlib.redirect_stdout(out):
         supervisor.emit_cleanup(fx_supervisor.CensusResult("confirmed"), swept=0)
     assert json.loads(out.getvalue().strip().splitlines()[-1])["run_cgroup_known"] is False
+
+
+# #2236: only the workdir guard opts in to ``--fixture``.
+_FIXTURE_WRAPPER_2236 = (
+    "agent-loop run-tests --timeout-seconds 240 --fixture tests/f.sh -- "
+    "node scripts/q.mjs --dev-verify-collect /tmp/x/q --part standalone"
+)
+
+
+def test_default_managed_parsers_still_fail_closed_on_fixture_2236():
+    argv = shlex.split(_FIXTURE_WRAPPER_2236)
+    with pytest.raises(runtime.TestRuntimeConfigurationError, match="--fixture"):
+        runtime.parse_managed_test_invocation(argv, allow_command_name_launcher=True)
+    with pytest.raises(runtime.TestRuntimeConfigurationError, match="--fixture"):
+        runtime.parse_managed_test_command(argv, allow_command_name_launcher=True)
+    assert runtime.managed_test_wrapper_inner_command(_FIXTURE_WRAPPER_2236) is None
+
+
+@pytest.mark.parametrize("spelling", ["--fixture tests/f.sh", "--fixture=tests/f.sh"])
+def test_fixture_opt_in_returns_fixture_and_unchanged_inner_argv_2236(spelling):
+    command = _FIXTURE_WRAPPER_2236.replace("--fixture tests/f.sh", spelling)
+    parsed = runtime.parse_managed_test_command(
+        shlex.split("env MODE=1 " + command),
+        allow_command_name_launcher=True, allow_fixture_option=True,
+    )
+    assert parsed.fixture == "tests/f.sh"
+    assert parsed.timeout_seconds == 240
+    assert parsed.inner_argv == tuple(
+        shlex.split("node scripts/q.mjs --dev-verify-collect /tmp/x/q --part standalone")
+    )
+    # Commands without --fixture parse exactly as before.
+    plain = runtime.parse_managed_test_invocation(
+        shlex.split("agent-loop run-tests -- pytest -q"),
+        allow_command_name_launcher=True, allow_fixture_option=True,
+    )
+    assert plain.fixture is None
+
+
+@pytest.mark.parametrize("options", [
+    "--fixture tests/f.sh --fixture tests/g.sh",
+    "--fixture tests/f.sh --fixture=tests/g.sh",
+    "--fixture tests/f.sh --rerun abc",
+    "--fixture --",
+    "--fixture=",
+    "--fixture -x",
+])
+def test_malformed_fixture_wrapper_stays_a_configuration_error_2236(options):
+    argv = shlex.split(f"agent-loop run-tests {options} -- pytest -q")
+    with pytest.raises(runtime.TestRuntimeConfigurationError):
+        runtime.parse_managed_test_command(
+            argv, allow_command_name_launcher=True, allow_fixture_option=True,
+        )

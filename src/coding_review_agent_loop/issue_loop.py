@@ -129,6 +129,7 @@ from .response_validation import (
     _require_task_implementation_result,
     _validate_response_tests_with_post_pr_context,
     _degrade_out_of_checkout_tests,
+    _validate_followup_workdir_report,
     _validate_structured_response_tests_with_post_pr_context,
     _validate_structured_response_observations_with_post_pr_context,
 )
@@ -531,12 +532,15 @@ def run_issue_loop(
             marker_description="structured issue_implementation result, blocking, or clarification",
             require_architecture_impact_contract=True,
             architecture_document_paths=_architecture_document_paths_hook(runner, coder_config),
-            **_architecture_and_test_observation_mode_validators(lambda mode, observations_mode: lambda text: _validate_issue_implementation_response(
+            # The in-turn workdir guard turns an outside-path test report into
+            # one same-agent correction re-ask instead of a terminal post-PR
+            # refusal, as on the approved-plan path (#2236).
+            **_architecture_and_test_observation_mode_validators(lambda mode, observations_mode: lambda text: _validate_followup_workdir_report(_validate_issue_implementation_response(
                 text,
                 human_requirements=implementation_requirements,
                 require_architecture_impact=True, architecture_status_mode=mode,
                 test_observations_mode=observations_mode,
-            )),
+            ), config=coder_config)),
             usage_context=usage_context,
             # Without the exact coder role a sandboxed run hands this committing
             # turn the fail-closed read-only grant (#1077).
