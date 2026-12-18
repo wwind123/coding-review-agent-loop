@@ -253,6 +253,7 @@ from .checks import (
     _pending_ci_stop_guidance,
     _pending_ci_stop_message,
     approved_stop_draft_notice,
+    ci_watch_passed_summary,
     manual_qualification_merge_guidance,
     final_context_state_line,
     _pr_check_blocking_review,
@@ -7498,11 +7499,11 @@ def run_pr_loop(
                         else:
                             manual_pending(post_merge_run)
                             final_line = final_context_state_line(watch_outcome.pr_checks)
-                            print(
-                                f"PR #{pr_number} is merge-ready after CI watch completed."
-                                + (f" {final_line}." if final_line else "")
-                                + announce_reduced_board_completion()
-                            )
+                            draft_notice = approved_stop_draft_notice(runner, config=config, pr_number=pr_number, unresolved_items=unresolved_items, human_evidence=human_evidence, head_sha=pr_metadata.head_sha)
+                            print(ci_watch_passed_summary(
+                                pr_number, draft_notice=draft_notice,
+                                details=(f" {final_line}." if final_line else "") + announce_reduced_board_completion(),
+                            ))
                         return 0
                     if watch_outcome.status == "not_started":
                         command = render_managed_ci_resume_command(
