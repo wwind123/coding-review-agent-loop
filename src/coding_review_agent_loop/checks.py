@@ -258,18 +258,53 @@ def draft_awaiting_human_notice(
             f"{_DRAFT_UNKNOWN_PREFIX} of PR #{pr_number} could not be confirmed; "
             "check that it is not a draft awaiting human action before merging."
         )
-    from .pr_loop_support import _evidence_requester
-
     notice = f"PR #{pr_number} is still a draft awaiting human action, so it is not ready to merge."
-    waiting = [
-        f"[{item.item_id}] {_evidence_requester(item)}: {item.text}"  # type: ignore[arg-type,attr-defined]
-        for item in pending_items
-    ]
+    waiting = _pending_items_text(pending_items)
     if waiting:
-        return f"{notice} Waiting on: " + "; ".join(waiting) + "."
+        return f"{notice} Waiting on: {waiting}."
     return (
         f"{notice} This run does not know what the draft is waiting for; "
         "see the PR body and comments, and mark it ready only when that action is done."
+    )
+
+
+def _pending_items_text(pending_items: Sequence[object]) -> str:
+    """Shared ``[id] requester: text; ...`` rendering of known pending human items."""
+    from .pr_loop_support import _evidence_requester
+
+    return "; ".join(
+        f"[{item.item_id}] {_evidence_requester(item)}: {item.text}"  # type: ignore[arg-type,attr-defined]
+        for item in pending_items
+    )
+
+
+def manual_qualification_merge_guidance(
+    pr_number: int,
+    *,
+    qualified_head: str,
+    merge_command: str,
+    risk: str,
+    pending_items: Sequence[object] = (),
+) -> str:
+    """Managed-CI manual-qualification stop wording (#2243).
+
+    With no known pending human-only requests the legacy sentence is returned
+    unchanged.  Otherwise the PR (already readied by publication) is reported
+    as awaiting human action and the head-guarded merge command is given only
+    for after that action is done.
+    """
+    waiting = _pending_items_text(pending_items)
+    if not waiting:
+        return (
+            f"PR #{pr_number} approved and qualified; manual merge required. "
+            f"Qualified head: {qualified_head}. Run `{merge_command}` after "
+            f"confirming the live head.{risk}"
+        )
+    return (
+        f"PR #{pr_number} approved and qualified, but it still awaits human action, "
+        f"so it is not ready to merge. Waiting on: {waiting}. "
+        f"Qualified head: {qualified_head}. Run `{merge_command}` only after that action "
+        f"is done and you have confirmed the live head.{risk}"
     )
 
 

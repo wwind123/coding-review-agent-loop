@@ -8740,6 +8740,10 @@ blocks merging the new head without `final-ci/exact-head`. Remove
 the audit and terminal warning state that GitHub cannot force the human to use
 the qualified SHA after agent-loop exits. Explicit mode requires complete v2;
 it rejects v1 instead of silently claiming qualification.
+When known human-only requests (effective advisory human checks or pending
+human-evidence obligations) remain at the qualified head, the manual-qualification
+summary says the PR still awaits human action, names each request, and gives the
+head-guarded merge command only for after that action is done.
 
 A v2 issue-created PR has zero billed routing jobs at opening, zero hosted
 minutes per intermediate revision, one final matrix, and one rounded
