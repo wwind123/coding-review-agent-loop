@@ -186,7 +186,12 @@ def _pr_check_blocking_review(pr_number: int, state: str, details: list[str]) ->
 
 
 def _pending_ci_stop_message(
-    pr_number: int, state: str, details: list[str], *, watch_hint: bool = False
+    pr_number: int,
+    state: str,
+    details: list[str],
+    *,
+    watch_hint: bool = False,
+    draft_notice: str = "",
 ) -> str:
     headline = {
         "pending": f"Reviewers approved PR #{pr_number}, but GitHub checks are still pending.",
@@ -197,7 +202,7 @@ def _pending_ci_stop_message(
     lines = [
         headline,
         "",
-        _pending_ci_stop_guidance(state, watch_hint=watch_hint),
+        _pending_ci_stop_guidance(state, watch_hint=watch_hint, draft_notice=draft_notice),
         "",
     ]
     lines.extend(f"- {detail}" for detail in details)
@@ -235,17 +240,84 @@ WATCH_PENDING_CI_HINT = (
 )
 
 
-def _pending_ci_stop_guidance(state: str, *, watch_hint: bool = False) -> str:
+_DRAFT_UNKNOWN_PREFIX = "Note: the draft state"
+
+
+def draft_awaiting_human_notice(
+    pr_number: int, *, is_draft: bool | None, pending_items: Sequence[object] = ()
+) -> str:
+    """Draft-aware approved-stop wording (#2237); empty for a confirmed non-draft PR.
+
+    ``pending_items`` are the human-only evidence requests the loop knows the
+    draft waits on.  The wording never tells the operator to merge.
+    """
+    if is_draft is False:
+        return ""
+    if is_draft is None:
+        return (
+            f"{_DRAFT_UNKNOWN_PREFIX} of PR #{pr_number} could not be confirmed; "
+            "check that it is not a draft awaiting human action before merging."
+        )
+    from .pr_loop_support import _evidence_requester
+
+    notice = f"PR #{pr_number} is still a draft awaiting human action, so it is not ready to merge."
+    waiting = [
+        f"[{item.item_id}] {_evidence_requester(item)}: {item.text}"  # type: ignore[arg-type,attr-defined]
+        for item in pending_items
+    ]
+    if waiting:
+        return f"{notice} Waiting on: " + "; ".join(waiting) + "."
+    return (
+        f"{notice} This run does not know what the draft is waiting for; "
+        "see the PR body and comments, and mark it ready only when that action is done."
+    )
+
+
+def approved_stop_draft_notice(
+    runner: Runner,
+    *,
+    config: AgentLoopConfig,
+    pr_number: int,
+    unresolved_items: Sequence[object],
+    human_evidence: object,
+    head_sha: str | None,
+) -> str:
+    """Read the live draft state once and render the approved-stop notice (#2237).
+
+    Read-only: it never marks the PR ready, merges, or changes the hold.
+    """
+    from .github import read_pr_is_draft
+    from .human_evidence_mode import known_pending_human_items
+
+    is_draft = read_pr_is_draft(runner, config=config, pr_number=pr_number)
+    pending = (
+        known_pending_human_items(unresolved_items, human_evidence, head_sha)  # type: ignore[arg-type]
+        if is_draft
+        else ()
+    )
+    return draft_awaiting_human_notice(pr_number, is_draft=is_draft, pending_items=pending)
+
+
+def _pending_ci_stop_guidance(state: str, *, watch_hint: bool = False, draft_notice: str = "") -> str:
     wait = {
         "pending": "Wait for CI.",
         "unavailable": "Wait for GitHub check status to become available.",
     }[state]
+    # A confirmed draft replaces the merge sentence; the unknown-state caveat
+    # keeps it and is appended (#2237).
+    caveat = draft_notice.startswith(_DRAFT_UNKNOWN_PREFIX)
+    merge = (
+        "If checks pass, you can merge manually; no rerun is required."
+        if not draft_notice or caveat
+        else draft_notice
+    )
     return (
         "This run cannot confirm the PR is merge-ready yet. "
-        f"{wait} If checks pass, you can merge manually; no rerun is required. "
+        f"{wait} {merge} "
         "Rerun only if you want agent-loop to re-check or automate the final step. "
         "If checks fail, inspect/fix the failure or rerun so the loop can drive a fix."
         + (f" {WATCH_PENDING_CI_HINT}" if watch_hint else "")
+        + (f" {draft_notice}" if caveat else "")
     )
 
 

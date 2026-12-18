@@ -252,6 +252,7 @@ from .checks import (
     _pending_ci_status_summary,
     _pending_ci_stop_guidance,
     _pending_ci_stop_message,
+    approved_stop_draft_notice,
     final_context_state_line,
     _pr_check_blocking_review,
     _pr_check_details,
@@ -7749,13 +7750,14 @@ def run_pr_loop(
                                 pr_number=pr_number,
                                 body=_format_pr_checks_comment(pr_number, stop_state, details),
                             )
+                            draft_notice = approved_stop_draft_notice(runner, config=config, pr_number=pr_number, unresolved_items=unresolved_items, human_evidence=human_evidence, head_sha=pr_metadata.head_sha)
                             post_pr_comment(
                                 runner,
                                 config=config,
                                 pr_number=pr_number,
                                 body=_append_evidence_barrier_note(
                                     _pending_ci_stop_message(
-                                        pr_number, stop_state, details, watch_hint=watch_hint
+                                        pr_number, stop_state, details, watch_hint=watch_hint, draft_notice=draft_notice
                                     ),
                                     unresolved_items,
                                 ),
@@ -7770,7 +7772,7 @@ def run_pr_loop(
                                 f"PR #{pr_number} was approved by "
                                 f"{format_agent_list(configured_reviewers)}, but "
                                 f"{_pending_ci_status_summary(stop_state)}. "
-                                f"{_pending_ci_stop_guidance(stop_state, watch_hint=watch_hint)}"
+                                f"{_pending_ci_stop_guidance(stop_state, watch_hint=watch_hint, draft_notice=draft_notice)}"
                                 + _evidence_barrier_note(unresolved_items)
                             )
                             return 0
@@ -8793,8 +8795,10 @@ def run_pr_loop(
                         if human_evidence.hold(runner, head_sha=pr_metadata.head_sha, round_number=round_number, merging=config.auto_merge):
                             return 0
                         manual_pending(post_merge_run)
+                        draft_notice = approved_stop_draft_notice(runner, config=config, pr_number=pr_number, unresolved_items=unresolved_items, human_evidence=human_evidence, head_sha=pr_metadata.head_sha)
                         print(
                             f"PR #{pr_number} approved by {format_agent_list(configured_reviewers)}."
+                            + (f" {draft_notice}" if draft_notice else "")
                             + announce_reduced_board_completion()
                             + approved_pr_reopen_hint(pr_number)
                         )

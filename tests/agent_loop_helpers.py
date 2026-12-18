@@ -1464,6 +1464,9 @@ class FakeRunner(Runner):
             if requested_pr in self.malformed_pr_view_numbers:
                 return CommandResult(cmd, cwd_path, "not json at all", "", 0)
             payload = self._pr_payload_for(cmd[3] if len(cmd) > 3 else None)
+            if "--json" in cmd and cmd[cmd.index("--json") + 1] == "isDraft":
+                # Fixtures model a non-draft PR unless they set isDraft (#2237).
+                return CommandResult(cmd, cwd_path, json_dumps({"isDraft": payload.get("isDraft", False)}), "", 0)
             # Legacy body-only fixtures now model real GraphQL/REST envelopes.
             # Tests of unavailable provenance override the REST response itself.
             self._ensure_fixture_comment_ids(payload.get("comments", []), payload.get("number"))

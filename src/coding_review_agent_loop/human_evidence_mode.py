@@ -667,3 +667,26 @@ class HumanEvidenceRun:
         if waivers:
             print(waivers)
         return True
+
+
+def known_pending_human_items(
+    unresolved_items: Sequence[UnresolvedReviewItem],
+    human_evidence: "HumanEvidenceRun",
+    head_sha: str | None,
+) -> tuple[UnresolvedReviewItem, ...]:
+    """Read-only: the human-only requests an approved draft is known to wait on (#2237).
+
+    Advisory checks effective at ``head_sha`` come first, then pending ledger
+    obligations (freeze mode); a repeated ``item_id`` is dropped.  Nothing is
+    mutated, so advisory status and the hold decision are unchanged.
+    """
+    from .unresolved_items import _pending_evidence_obligations
+
+    seen: set[str] = set()
+    items: list[UnresolvedReviewItem] = []
+    advisory = tuple(check.origin_item for check in human_evidence.effective_checks(head_sha))
+    for item in advisory + _pending_evidence_obligations(unresolved_items):
+        if item.item_id not in seen:
+            seen.add(item.item_id)
+            items.append(item)
+    return tuple(items)
