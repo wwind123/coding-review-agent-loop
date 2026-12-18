@@ -1226,6 +1226,9 @@ def test_direct_managed_issue_first_turn_is_guarded_and_bypass_dispatch_audited(
     monkeypatch.setattr(pr_loop_support, "merge_pr", lambda *_a, **_k: None)
 
     if reject:
+        # The direct loop now refuses this report in-turn (#2236); bypass that
+        # guard so the post-authentication rejection stays covered here.
+        monkeypatch.setattr(issue_loop, "_validate_followup_workdir_report", lambda parsed, **_k: parsed)
         with pytest.raises(AgentLoopError) as rejected:
             run_issue_loop(runner, issue_number=56, config=config)
         notes = [

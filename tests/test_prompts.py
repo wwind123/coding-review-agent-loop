@@ -765,6 +765,22 @@ def test_completion_recovery_prompt_includes_workdir_and_scratch_guidance(tmp_pa
     assert "write them outside the repository checkout" in prompt
 
 
+def test_scratch_guidance_sends_temporary_test_data_to_scratch_and_keeps_fixture_scripts_tracked_2236(tmp_path):
+    guidance = _prompt_owner._scratch_file_guidance()
+    assert "unix sockets, temporary fixture data" in guidance
+    assert "collection or output directories" in guidance
+    assert "under /tmp/coding-review-agent-loop/scratch/<subdir>" in guidance
+    assert "never under bare /tmp" in guidance
+    assert "is refused" in guidance
+    assert "`run-tests --fixture` script is different" in guidance
+    assert "tracked executable file inside the checkout and never goes in scratch" in guidance
+    assert "never in a receipt citation" in guidance
+    # The protocol-label guidance is kept.
+    assert "safe descriptive labels such as handoff record" in guidance
+    prompt = build_completion_recovery_prompt(make_config(tmp_path, coder="claude"))
+    assert guidance in prompt
+
+
 def test_completion_recovery_prompt_instructs_foreground_only_continuation(tmp_path):
     config = make_config(tmp_path, coder="claude")
 

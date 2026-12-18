@@ -261,6 +261,8 @@ class ManagedTestInvocation:
     test_workers: int | None = None
     test_worker_memory: int | None = None
     test_worker_enforcement: str | None = None
+    # Only set when the caller opted in with ``allow_fixture_option`` (#2236).
+    fixture: str | None = None
 
 
 _MANAGED_RUN_TESTS_OPTIONS = frozenset(
@@ -379,6 +381,7 @@ def parse_managed_test_invocation(
     argv: Sequence[str],
     *,
     allow_command_name_launcher: bool = False,
+    allow_fixture_option: bool = False,
 ) -> ManagedTestInvocation | None:
     """Parse the exact wrapper contract, returning ``None`` for a bare command.
 
@@ -391,9 +394,20 @@ def parse_managed_test_invocation(
     ``allow_command_name_launcher=True`` so a separator-free PATH command name
     (``agent-loop run-tests ...`` or ``python3 -m coding_review_agent_loop.cli
     run-tests ...``) is recognized on the same terms.
+
+    ``--fixture`` is rejected unless ``allow_fixture_option=True`` (#2236).
+    Only the workdir guard opts in: it checks the fixture path itself and then
+    validates the inner command as its own clause.  Projections that would
+    drop the fixture (comment rendering, evidence, broker argv) keep failing
+    closed.
     """
     tokens = tuple(str(item) for item in argv)
     prefix_len = 0
+    allowed_options = (
+        _MANAGED_RUN_TESTS_OPTIONS | {"--fixture"}
+        if allow_fixture_option
+        else _MANAGED_RUN_TESTS_OPTIONS
+    )
     if (
         len(tokens) >= 2
         and _is_recognized_launcher(
@@ -425,6 +439,7 @@ def parse_managed_test_invocation(
     test_workers: int | None = None
     test_worker_memory: int | None = None
     test_worker_enforcement: str | None = None
+    fixture: str | None = None
     seen: set[str] = set()
     index = prefix_len
     delimiter = False
@@ -439,7 +454,7 @@ def parse_managed_test_invocation(
                 "managed run-tests options must end with `--` before the inner command."
             )
         name, equals, value = token.partition("=")
-        if name not in _MANAGED_RUN_TESTS_OPTIONS or name in seen:
+        if name not in allowed_options or name in seen:
             raise TestRuntimeConfigurationError(f"unknown or duplicate run-tests option: {token}")
         seen.add(name)
         if not equals:
@@ -466,6 +481,10 @@ def parse_managed_test_invocation(
                     test_worker_enforcement = parse_enforcement(value)
             except WorkerBudgetError as exc:
                 raise TestRuntimeConfigurationError(str(exc)) from exc
+        elif name == "--fixture":
+            if not value or value.startswith("-"):
+                raise TestRuntimeConfigurationError("--fixture requires a path value.")
+            fixture = value
         else:
             if not value or value.startswith("-"):
                 raise TestRuntimeConfigurationError("--memory-dir requires a path value.")
@@ -478,6 +497,7 @@ def parse_managed_test_invocation(
     return ManagedTestInvocation(
         tokens[index:], timeout, memory_dir, tokens[:prefix_len],
         test_workers, test_worker_memory, test_worker_enforcement,
+        fixture,
     )
 
 
@@ -687,6 +707,7 @@ def parse_managed_test_command(
     argv: Sequence[str],
     *,
     allow_command_name_launcher: bool = False,
+    allow_fixture_option: bool = False,
 ) -> ManagedTestInvocation | None:
     """Parse a managed wrapper after supported shell execution prefixes.
 
@@ -699,7 +720,9 @@ def parse_managed_test_command(
     if prefix_head is None:
         return None
     return parse_managed_test_invocation(
-        tokens[prefix_head:], allow_command_name_launcher=allow_command_name_launcher
+        tokens[prefix_head:],
+        allow_command_name_launcher=allow_command_name_launcher,
+        allow_fixture_option=allow_fixture_option,
     )
 
 

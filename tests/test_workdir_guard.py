@@ -2351,3 +2351,127 @@ def test_tokenize_delegates_to_strict_tokenize(text, expected):
         assert workdir_guard._tokenize(text) == text.split()
     else:
         assert workdir_guard._tokenize(text) == strict
+
+
+# ---------------------------------------------------------------------------
+# #2236: run-tests --fixture wrappers validate the inner command as its own
+# clause, under the unchanged confined scratch rules.
+# ---------------------------------------------------------------------------
+
+_LAUNCHERS_2236 = ['"${AGENT_LOOP_EXECUTABLE:-agent-loop}"', "agent-loop"]
+
+
+def _fixture_2511_command(launcher, value):
+    return (
+        f"{launcher} run-tests --timeout-seconds 240 "
+        "--fixture tests/frontend_qualification_fixture.sh -- node "
+        f"scripts/frontend_qualification.mjs --dev-verify-collect {value} --part standalone"
+    )
+
+
+@pytest.fixture
+def scratch_2236(tmp_path, monkeypatch):
+    root = tmp_path / "coding-review-agent-loop"
+    (root / "scratch").mkdir(parents=True)
+    monkeypatch.setattr(workdir_guard, "scratch_root", lambda: root)
+    return root
+
+
+@pytest.mark.parametrize("launcher", _LAUNCHERS_2236)
+@pytest.mark.parametrize("fixture_option", ["--fixture tests/f.sh", "--fixture=tests/f.sh"])
+def test_issue_2511_fixture_wrapped_scratch_value_is_kept_in_checkout(
+    tmp_path, scratch_2236, launcher, fixture_option,
+):
+    value = scratch_2236 / "scratch/issue-2511.IN7jbpaO/qualification"
+    command = _fixture_2511_command(launcher, value).replace(
+        "--fixture tests/frontend_qualification_fixture.sh", fixture_option
+    )
+    partition = workdir_guard.partition_reported_tests_by_workdir(
+        [command], assigned_workdir=tmp_path / "checkout"
+    )
+    assert partition.in_checkout == (command,)
+    assert partition.out_of_checkout == ()
+
+
+@pytest.mark.parametrize("launcher", _LAUNCHERS_2236)
+@pytest.mark.parametrize("escape", ["outside", "dotdot", "symlink"])
+def test_issue_2511_fixture_wrapped_escaping_value_is_refused(tmp_path, scratch_2236, launcher, escape):
+    if escape == "outside":
+        value = tmp_path / "elsewhere/qualification"
+    elif escape == "dotdot":
+        value = f"{scratch_2236}/scratch/../repos/qualification"
+    else:
+        store = scratch_2236 / "repos"
+        store.mkdir()
+        (scratch_2236 / "scratch/escape").symlink_to(store, target_is_directory=True)
+        value = scratch_2236 / "scratch/escape/qualification"
+    command = _fixture_2511_command(launcher, value)
+    with pytest.raises(workdir_guard.ReportWorkdirRefusal) as refusal:
+        workdir_guard.partition_reported_tests_by_workdir([command], assigned_workdir=tmp_path / "checkout")
+    assert "outside the assigned checkout" in str(refusal.value)
+    assert "qualification" in str(refusal.value)
+
+
+@pytest.mark.parametrize("fixture", ["/tmp/outside.sh", "../outside.sh"])
+def test_fixture_script_outside_checkout_is_refused(tmp_path, scratch_2236, fixture):
+    checkout = tmp_path / "checkout"
+    command = f"agent-loop run-tests --fixture {fixture} -- pytest tests/x.py"
+    with pytest.raises(AgentLoopError, match="outside the assigned checkout"):
+        validate_test_commands_within_workdir([command], assigned_workdir=checkout)
+    with pytest.raises(workdir_guard.ReportWorkdirRefusal, match="outside the assigned checkout"):
+        workdir_guard.partition_reported_tests_by_workdir([command], assigned_workdir=checkout)
+
+
+def test_fixture_script_in_scratch_is_not_exempt(tmp_path, scratch_2236):
+    fixture = scratch_2236 / "scratch/f.sh"
+    command = f"agent-loop run-tests --fixture {fixture} -- pytest tests/x.py"
+    with pytest.raises(workdir_guard.ReportWorkdirRefusal):
+        workdir_guard.partition_reported_tests_by_workdir([command], assigned_workdir=tmp_path / "checkout")
+
+
+def test_in_checkout_fixture_script_is_accepted(tmp_path, scratch_2236):
+    checkout = tmp_path / "checkout"
+    for fixture in ("tests/f.sh", f"{checkout}/tests/f.sh"):
+        command = f"agent-loop run-tests --timeout-seconds 45 --fixture {fixture} -- pytest tests/x.py"
+        validate_test_commands_within_workdir([command], assigned_workdir=checkout)
+        assert workdir_guard.partition_reported_tests_by_workdir(
+            [command], assigned_workdir=checkout
+        ).in_checkout == (command,)
+
+
+@pytest.mark.parametrize("options", [
+    "--fixture tests/f.sh --fixture tests/g.sh",
+    "--fixture tests/f.sh --rerun abc",
+])
+def test_malformed_fixture_wrapper_falls_back_to_strict_clause(tmp_path, scratch_2236, options):
+    value = scratch_2236 / "scratch/q"
+    command = f"agent-loop run-tests {options} -- node s.mjs --collect {value}"
+    with pytest.raises(workdir_guard.ReportWorkdirRefusal):
+        workdir_guard.partition_reported_tests_by_workdir([command], assigned_workdir=tmp_path / "checkout")
+
+
+def test_issue_2511_scratch_value_is_still_refused_for_receipt_citations(tmp_path, scratch_2236):
+    command = _fixture_2511_command("agent-loop", scratch_2236 / "scratch/issue-2511/qualification")
+    checkout = tmp_path / "checkout"
+    with pytest.raises(AgentLoopError):
+        validate_test_commands_within_workdir([command], assigned_workdir=checkout)
+    with pytest.raises(workdir_guard.ReportWorkdirRefusal):
+        workdir_guard.validate_test_observation_citations_within_workdir(
+            [SimpleNamespace(command=command)], assigned_workdir=checkout)
+
+
+def test_bare_tmp_socket_is_refused_with_scratch_pointer(tmp_path, scratch_2236):
+    command = "agent-loop run-tests --timeout-seconds 45 --fixture tests/f.sh -- pytest tests/x.py --sock /tmp/x.sock"
+    checkout = tmp_path / "checkout"
+    with pytest.raises(workdir_guard.ReportWorkdirRefusal) as display:
+        workdir_guard.partition_reported_tests_by_workdir([command], assigned_workdir=checkout)
+    with pytest.raises(AgentLoopError) as strict:
+        validate_test_commands_within_workdir([command], assigned_workdir=checkout)
+    for message in (str(display.value), str(strict.value)):
+        assert "/tmp/x.sock" in message
+        assert "outside the assigned checkout" in message
+        assert f"{scratch_2236 / 'scratch'}/<subdir>" in message
+        assert "sockets" in message
+        assert "--fixture script must stay a tracked file inside the checkout" in message
+    assert str(strict.value).startswith("Coder reported tests from outside the assigned checkout: '/tmp/x.sock'")
+    assert str(display.value).startswith("Coder reported a test command that names a path outside the assigned checkout")
