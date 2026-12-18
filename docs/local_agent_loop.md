@@ -9166,16 +9166,22 @@ Every coder prompt built by `coding_review_agent_loop.prompts` requires:
   full-suite verification for a genuinely broad change stays available; only
   the unnecessary or mis-targeted case is prohibited.
 - **Foreground execution under a bounded timeout.** Required completion
-  tests run in the foreground with visible output and a concrete stated cap
-  no greater than the configured finite run-level ceiling (1,800 seconds by
-  default). This is a maximum allowance for one individually justified
+  tests run in the foreground with visible output, bounded by the wrapper's
+  whole-command watchdog, which is no greater than the configured finite
+  run-level ceiling (1,800 seconds by default). Coders omit `--timeout-seconds`
+  for a command with no timing history and never pass a value below a rendered
+  recommendation (#2246). This is a maximum allowance for one individually justified
   command, not a default reason to choose a broad suite. Coders must not launch pytest in the background or
   spawn auxiliary shell loops that poll process IDs, `ps`/`kill -0`/`wait`,
   or task-output files to learn whether a test finished.
 - **A valid terminal path on timeout.** If a required test exceeds its
   bound, the coder terminates the run and returns a valid terminal response
   immediately, naming the exact command and the timeout, rather than
-  silently waiting or retrying with a broader selection. `build_task_prompt`
+  silently waiting or retrying with a broader selection. The one exception is
+  a self-chosen cap below the rendered recommendation (or the ceiling) whose
+  output was still making progress: that command gets exactly one rerun with
+  `--timeout-seconds` omitted, described under the `run-tests` wrapper.
+  `build_task_prompt`
   and `build_task_clarification_prompt` document a no-PR `AGENT_STATE:
   blocking` result for exactly this case, so a free-form task turn that must
   stop after a bounded timeout has an ordinary terminal path instead of
@@ -10923,9 +10929,25 @@ invocation. Omitted values inherit
 `AGENT_LOOP_CODER_TEST_TIMEOUT_CEILING_SECONDS`, falling back to the 1,800-second
 default outside agent-loop. Positive finite values at or below the ceiling are
 accepted; malformed or over-ceiling values are rejected before child spawn.
-Agents may use a learned sub-ceiling recommendation when rendered, but must
-continue to select focused tests and may split or shard long browser,
-integration, or end-to-end matrices.
+A learned sub-ceiling recommendation applies only when an agent passes it
+explicitly; agents must still select focused tests and may split or shard long
+browser, integration, or end-to-end matrices.
+
+Coders omit `--timeout-seconds` for a command with no rendered timing history,
+so the wrapper uses the ceiling, and pass it only to use a rendered
+recommendation. They never pass a value below that recommendation or, when no
+recommendation is rendered, below the ceiling (#2246). A timeout is normally an
+immediate terminal stop, with one exception. If all three of these hold, the
+coder reruns the same command exactly once with `--timeout-seconds` omitted:
+
+1. The watchdog fired at a cap the coder passed itself that was below the
+   rendered recommendation, or below the ceiling when none was rendered.
+2. The output was still making progress, for example tests were passing.
+3. The run is not already that retry.
+
+Every other timeout is terminal: at the ceiling, at the rendered
+recommendation, with no progress, or on the retry. The prompt and the
+sub-ceiling timeout advisory share the same clause text.
 
 ### Running a long or full suite
 
@@ -10981,7 +11003,9 @@ journal row.
   outside the orchestrator trusts an operator-set value.
 - **Timeout advisory.** A command that reaches its watchdog gets one more
   stderr line naming the chosen watchdog and the policy ceiling, with the
-  report-as-not-run rule.
+  report-as-not-run rule. When the watchdog was below the ceiling, the line
+  also says it came from an explicit `--timeout-seconds` and repeats the
+  single-retry clause from the coder prompt.
 - **Claude shell-limit sizing.** In Claude Code, `BASH_MAX_TIMEOUT_MS` is only
   the largest timeout the model may request; a Bash call without a timeout
   runs under `BASH_DEFAULT_TIMEOUT_MS`, about two minutes by default. For the

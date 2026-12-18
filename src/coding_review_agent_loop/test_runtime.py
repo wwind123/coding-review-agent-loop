@@ -2504,11 +2504,43 @@ def prelaunch_notice(chosen: float, policy: float, env: Mapping[str, str] | None
     )
 
 
+# Shared single-retry clause (#2246). It is interpolated verbatim into the coder
+# prompt and into the sub-ceiling timeout advisory so both surfaces state the
+# identical condition. The advisory cannot see the learned recommendation or the
+# command output, so the clause states the conditions for the coder to check.
+SELF_CAP_RETRY_RULE = (
+    "Single-retry exception: if the watchdog fired at a `--timeout-seconds` cap you passed "
+    "yourself that was below the rendered recommended whole-command timeout (or, when no "
+    "recommendation was rendered, below the run-level ceiling), the output was still making "
+    "progress (for example tests were still passing), and this run is not already that retry, "
+    "rerun the same command exactly once with `--timeout-seconds` omitted. Every other timeout "
+    "is terminal immediately: at the ceiling, at the rendered recommendation, with no progress, "
+    "or on that retry."
+)
+
+
 def timeout_advisory(chosen: float, policy: float) -> str:
-    return (
+    base = (
         f"agent-loop: advisory: this command reached its {chosen:g}s watchdog (the policy ceiling "
-        f"is {policy:g}s) and was stopped. A required broad or full suite that cannot finish within "
-        "the watchdog must be reported as not run, never as passed. This advisory is not test evidence."
+        f"is {policy:g}s) and was stopped. "
+    )
+    tail = "This advisory is not test evidence."
+    if chosen < policy:
+        # An omitted --timeout-seconds always resolves to the ceiling, so a
+        # sub-ceiling watchdog came from an explicit caller-chosen value.
+        return (
+            base
+            + "The watchdog was below the ceiling, so it came from an explicit `--timeout-seconds`. "
+            + SELF_CAP_RETRY_RULE
+            + " Otherwise a required broad or full suite that cannot finish within the watchdog "
+            "must be reported as not run, never as passed. "
+            + tail
+        )
+    return (
+        base
+        + "A required broad or full suite that cannot finish within the watchdog must be "
+        "reported as not run, never as passed. "
+        + tail
     )
 
 

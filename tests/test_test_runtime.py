@@ -4853,6 +4853,59 @@ def test_broker_timeout_prints_one_advisory_and_other_outcomes_print_nothing_new
     assert _TIMEOUT_ADVISORY not in capsys.readouterr().err
 
 
+_RETRY_CONDITIONS = (
+    "a `--timeout-seconds` cap you passed yourself",
+    "below the rendered recommended whole-command timeout",
+    "when no recommendation was rendered, below the run-level ceiling",
+    "the output was still making progress",
+    "this run is not already that retry",
+    "rerun the same command exactly once with `--timeout-seconds` omitted",
+    "at the ceiling, at the rendered recommendation, with no progress, or on that retry",
+)
+
+
+def test_sub_ceiling_timeout_advisory_carries_the_complete_single_retry_clause():
+    """#2246: a self-chosen cap far below the ceiling may be retried once."""
+    text = runtime.timeout_advisory(180, 1800)
+    assert text.startswith(_TIMEOUT_ADVISORY)
+    assert "reached its 180s watchdog (the policy ceiling is 1800s)" in text
+    assert "came from an explicit `--timeout-seconds`" in text
+    assert runtime.SELF_CAP_RETRY_RULE in text
+    for condition in _RETRY_CONDITIONS:
+        assert condition in text
+    # Otherwise branch keeps the report-as-not-run rule; never "passed".
+    assert "Otherwise a required broad or full suite" in text
+    assert "must be reported as not run, never as passed" in text
+    assert "This advisory is not test evidence." in text
+
+
+def test_ceiling_timeout_advisory_has_no_retry_clause_and_stays_terminal():
+    """#2246: a timeout at the ceiling stays an immediate terminal stop."""
+    text = runtime.timeout_advisory(1800, 1800)
+    assert runtime.SELF_CAP_RETRY_RULE not in text
+    assert "retry" not in text.lower()
+    assert "explicit `--timeout-seconds`" not in text
+    assert "must be reported as not run, never as passed" in text
+    assert text == (
+        "agent-loop: advisory: this command reached its 1800s watchdog (the policy ceiling "
+        "is 1800s) and was stopped. A required broad or full suite that cannot finish within "
+        "the watchdog must be reported as not run, never as passed. This advisory is not test evidence."
+    )
+
+
+@pytest.mark.parametrize("structured", [True, False])
+def test_prompt_and_sub_ceiling_advisory_state_the_identical_retry_clause(tmp_path, structured):
+    """#2246: prompt and advisory cannot drift on the retry condition."""
+    from coding_review_agent_loop import prompt_support
+
+    prompt = prompt_support._coder_local_test_scope_guidance(make_config(tmp_path), structured=structured)
+    advisory = runtime.timeout_advisory(180, 1800)
+    assert runtime.SELF_CAP_RETRY_RULE in prompt
+    assert runtime.SELF_CAP_RETRY_RULE in advisory
+    for condition in _RETRY_CONDITIONS:
+        assert condition in runtime.SELF_CAP_RETRY_RULE
+
+
 # --- Claude shell limits and backend cap facts (#1343) -----------------------
 
 
