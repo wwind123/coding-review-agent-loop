@@ -117,6 +117,9 @@ class AgentResult:
     # ``antigravity_tool_denied``; denials beside an answer are only logged.
     antigravity_denied_actions: tuple = ()
     has_antigravity_answer: bool = True
+    # Diagnostic only (#2251): the candidate-bearing ``agy models`` line for a
+    # direct caller's unknown entry.  No classifier reads it.
+    antigravity_model_diagnostic: str | None = None
 
     image_delivery_proof: ImageDeliveryProof | None = None
 

@@ -245,6 +245,7 @@ def _isolated_provider_config(config: "AgentLoopConfig", backend: AgentName, mod
             elif backend == "antigravity":
                 values["antigravity_model"] = None
                 values["antigravity_models"] = (model or config.antigravity_models[0],)
+                values["antigravity_model_argument"] = None
             return replace(config, **values), isolated
         except Exception as exc:
             raise SemanticDedupeConfigurationError(
@@ -299,6 +300,16 @@ def default_semantic_transport(
         text = result.text
         if backend == "antigravity":
             text = _strip_antigravity_json_fence(text)
+            diagnostic = getattr(result, "antigravity_model_diagnostic", None)
+            returncode = getattr(result, "returncode", None)
+            if returncode not in (None, 0) and diagnostic:
+                # Diagnostic only (#2251): the classification and deterministic
+                # fallback of the failed provider result are unchanged.
+                log(
+                    config,
+                    f"Semantic dedupe provider antigravity failed (exit {returncode}); "
+                    f"{diagnostic}",
+                )
         return SemanticProviderResult(text=text, result=result)
     finally:
         # The directory is outside the repository and contains no durable

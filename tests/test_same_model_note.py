@@ -141,7 +141,9 @@ AGY_QUOTA = (
     "error: RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).",
     1,
 )
-NOTE_OPUS = "note: Claude and Antigravity both reviewed with Claude Opus 5.5"
+# The default Antigravity chain names agy ids (#2251), so both members of the
+# pair are id-form and the note uses the first reviewer's id.
+NOTE_OPUS = "note: Claude and Antigravity both reviewed with claude-opus-5-5"
 
 
 def _agent_calls(runner):

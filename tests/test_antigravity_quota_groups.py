@@ -86,8 +86,8 @@ JSON_4H = (
     '    "details": [\n      {"retryDelay": "14400s"}\n    ]\n  }\n}'
 )
 HIGH_TRAFFIC = "Error: high traffic, try again in a minute"
-OPUS = "Claude Opus 5.5 (Medium)"
-GEM1 = "Gemini 4 Hydrogen (High)"
+OPUS = "claude-opus-5-5-medium"  # the default chain names stable agy ids (#2251)
+GEM1 = "gemini-4-hydrogen-high"
 # Test-local multi-Gemini chain for walk-mechanics tests that need several
 # entries in the gemini quota group. It is a fixture, not a production default.
 GEM2 = "Gemini Sibling B (High)"
@@ -1887,3 +1887,279 @@ def test_terminal_tool_line_reads_only_agy_frames():
     assert antigravity_terminal_tool_line(
         INVALID + "\n" + TRANSCRIPT_QUOTE + "one\ntwo\nthree\n", sig
     ) is None
+
+
+# --- stable agy ids and the `agy models` catalog (#2251) ------------------------
+
+# The issue's `agy models` output, with its exact single-tab separators: every
+# Gemini label dropped its "4" while the ids stayed the same.
+RENAMED_CATALOG = (
+    "gemini-4-hydrogen-high\tGemini Hydrogen (High)\n"
+    "gemini-4-neon-high\tGemini Neon (High)\n"
+    "claude-opus-5-5-medium\tClaude Opus 5.5 (Medium)\n"
+)
+HYDROGEN_LABEL = "Gemini Hydrogen (High)"
+OPUS_LABEL = "Claude Opus 5.5 (Medium)"
+STALE_LABEL = "Gemini 4 Hydrogen (High)"
+
+
+def _catalog_turn(tmp_path, outputs, *, catalog=RENAMED_CATALOG, runner=None, **overrides):
+    """``_turn`` with a stubbed catalog; also captures catalog and registry logs."""
+    from coding_review_agent_loop.agents import antigravity_models, registry
+
+    runner = runner or FakeRunner(
+        antigravity_outputs=list(outputs), antigravity_catalog_outputs=[(catalog, 0)]
+    )
+    extra: list[str] = []
+    with patch.object(antigravity_models, "log", lambda _c, m: extra.append(m)), \
+            patch.object(registry, "log", lambda _c, m: extra.append(m)):
+        response, error, models, sleeps, logs = _turn(tmp_path, [], runner=runner, **overrides)
+    catalog_calls = [c for c, _cwd in runner.commands if c[:1] == ["agy"] and "models" in c]
+    return response, error, models, sleeps, logs + extra, catalog_calls
+
+
+def test_id_entry_resolves_to_the_current_label_and_keeps_the_id_identity(
+    tmp_path, agy_catalog_from_runner, monkeypatch
+):
+    signatures = []
+    real_signature = agy.structured_output_signature
+    monkeypatch.setattr(
+        agy, "structured_output_signature",
+        lambda config, model: signatures.append(model) or real_signature(config, model),
+    )
+    with workdir_claims.workdir_claim_scope():
+        response, error, models, sleeps, logs, catalog_calls = _catalog_turn(
+            tmp_path, [("ok review", 0)], antigravity_models=(GEM1, OPUS),
+        )
+        response2, _e, models2, _s, logs2, _c = _catalog_turn(
+            tmp_path, [("again", 0)], antigravity_models=(GEM1, OPUS),
+            runner=FakeRunner(antigravity_outputs=[("again", 0)]),
+        )
+        assert agy.quota_memory_for_current_run().invalid_models() == {}
+    assert error is None and response.text == "ok review"
+    assert models == [HYDROGEN_LABEL] and models2 == [HYDROGEN_LABEL] and sleeps == []
+    assert len(catalog_calls) == 1
+    assert response.model_used == GEM1 and response2.model_used == GEM1
+    resolved = [line for line in logs + logs2 if "resolved to" in line]
+    assert resolved == [f'Antigravity model "{GEM1}" resolved to "{HYDROGEN_LABEL}" via agy models']
+    assert not any("observed model" in line for line in logs + logs2)
+    assert all(model == GEM1 for model in signatures)
+
+
+def test_id_entry_usage_record_keeps_the_configured_id(tmp_path, agy_catalog_from_runner):
+    import json
+    from coding_review_agent_loop.cli import run_pr_loop
+
+    seat = SeatAgent(ReviewerSeat("hydrogen", "antigravity", (GEM1, OPUS)), tmp_path / "hydrogen")
+    seat.workdir.mkdir()
+    runner = FakeRunner(
+        antigravity_catalog_outputs=[(RENAMED_CATALOG, 0)],
+        antigravity_outputs=[(structured_pr_review(reviewer=f"hydrogen (Google Antigravity: {GEM1})"), 0)],
+    )
+    config = make_config(
+        tmp_path, reviewer=(seat,), reviewer_seats=(seat,), agent_max_retries=0, pre_review_tests=False,
+    )
+    assert run_pr_loop(runner, pr_number=77, config=config) == 0
+    models = [cmd[cmd.index("--model") + 1] for cmd, _ in runner.commands
+              if cmd and cmd[0] == "agy" and "--model" in cmd]
+    assert models == [HYDROGEN_LABEL]
+    summary = json.loads(next(config.log_dir.glob("*-usage-summary.json")).read_text())
+    agy_calls = [call for call in summary["calls"] if call.get("backend") == "antigravity"]
+    assert agy_calls and all(call["model"] == GEM1 for call in agy_calls)
+    assert all(HYDROGEN_LABEL not in json.dumps(call) for call in agy_calls)
+
+
+def test_no_owner_validated_turn_resolves_once_and_forwards_the_label(
+    tmp_path, agy_catalog_from_runner, monkeypatch
+):
+    from coding_review_agent_loop.agents import antigravity_models
+
+    forwarded = []
+    real_argument = agy._antigravity_model_argument
+
+    def spy(runner, config, model):
+        forwarded.append(config.antigravity_model_argument)
+        return real_argument(runner, config, model)
+
+    monkeypatch.setattr(agy, "_antigravity_model_argument", spy)
+    queries = []
+    real_query = antigravity_models.query_antigravity_model_catalog
+    monkeypatch.setattr(
+        antigravity_models, "query_antigravity_model_catalog",
+        lambda runner, config: queries.append(1) or real_query(runner, config),
+    )
+    response, error, models, _s, _l, catalog_calls = _catalog_turn(
+        tmp_path, [("ok", 0)], antigravity_models=(GEM1,),
+    )
+    assert error is None and response.model_used == GEM1
+    assert models == [HYDROGEN_LABEL]
+    assert len(catalog_calls) == 1 and len(queries) == 1
+    assert forwarded == [HYDROGEN_LABEL]
+
+
+CATALOG_REJECTED = f'Antigravity model "{STALE_LABEL}" is not offered by agy models'
+
+
+def test_unknown_entry_falls_through_before_dispatch_without_retry_or_quota(
+    tmp_path, agy_catalog_from_runner
+):
+    with workdir_claims.workdir_claim_scope():
+        response, error, models, sleeps, logs, catalog_calls = _catalog_turn(
+            tmp_path, [("ok review", 0)], agent_max_retries=0,
+            antigravity_models=(STALE_LABEL, OPUS),
+        )
+        memory = agy.quota_memory_for_current_run()
+        assert memory.is_invalid(STALE_LABEL) and not memory.is_invalid(OPUS)
+        assert memory.catalog_rejection(STALE_LABEL).startswith(CATALOG_REJECTED)
+        assert all(memory.entry(g) is None for g in ("gemini", "claude"))
+    assert error is None and response.text == "ok review" and response.model_used == OPUS
+    assert models == [OPUS_LABEL] and sleeps == []  # no dispatch of the unknown entry
+    assert len(catalog_calls) == 1
+    rejection = [line for line in logs if line.startswith(CATALOG_REJECTED)]
+    assert len(rejection) == 1
+    assert "gemini-4-hydrogen-high = Gemini Hydrogen (High)" in rejection[0]
+    assert rejection[0].endswith("; skipping it for the rest of this run")
+    fallback = [line for line in logs if "is not offered by agy models; trying" in line]
+    assert len(fallback) == 1 and f"trying {OPUS} without delay" in fallback[0]
+    assert "gemini-4-hydrogen-high = Gemini Hydrogen (High)" in fallback[0]
+    # The post-dispatch #2233 wording is never used for a catalog rejection.
+    assert _rejected_logs(logs) == []
+    assert not any("rejected by agy as an invalid model selection" in line for line in logs)
+
+
+def test_unknown_entry_skip_on_a_reask_attempt_keeps_the_pending_reask(
+    tmp_path, agy_catalog_from_runner, monkeypatch
+):
+    """A pending re-ask reaching a catalog-rejected entry is dispatched unchanged."""
+    from coding_review_agent_loop.errors import MissingJudgementFieldError
+
+    stale_claude = "Claude Opus 5.4 (Medium)"  # outside the gemini group cooled below
+    config = make_config(tmp_path, agent_max_retries=0, antigravity_models=(GEM1, stale_claude, OPUS))
+    runner = FakeRunner(
+        antigravity_catalog_outputs=[(RENAMED_CATALOG, 0)],
+        antigravity_outputs=[("no verdict", 0), ("with verdict", 0)],
+    )
+    carries = []
+    real_replace = validated_agent.dataclasses_replace
+
+    def validate(text):
+        if text == "no verdict":
+            # The rejected response's entry becomes quota-cooling, so the
+            # re-ask moves forward onto the catalog-rejected entry first.
+            agy.quota_memory_for_current_run().mark_exhausted(
+                "gemini", None, "cooldown", QUOTA_4H, 0.0, cooldown_seconds=600
+            )
+            raise MissingJudgementFieldError(
+                "missing verdict", field_path="verdict", allowed_values=("approved", "blocking")
+            )
+        return text
+
+    def tracking_replace(obj, **changes):
+        if "retries" in changes:
+            carries.append(changes)
+        return real_replace(obj, **changes)
+
+    monkeypatch.setattr(validated_agent, "dataclasses_replace", tracking_replace)
+    with workdir_claims.workdir_claim_scope(), \
+            patch.object(validated_agent, "run_agent_result", wraps=validated_agent.run_agent_result) as invoke:
+        response = validated_agent._run_validated_agent(
+            runner, agent="antigravity", config=config, prompt="PROMPT", marker_description="none",
+            validate=validate, session_id="S1",
+        )
+        assert agy.quota_memory_for_current_run().is_invalid(stale_claude)
+    assert response.text == "with verdict"
+    assert invoke.call_count == 2
+    first, second = (call.kwargs for call in invoke.call_args_list)
+    assert second["prompt"] != first["prompt"] and "verdict" in second["prompt"][len("PROMPT"):]
+    assert second["session_id"] == "S1"
+    assert second["config"].antigravity_models == (OPUS,)
+    assert carries == []  # _carry_reask_for_retry never ran for the skip
+
+
+def test_every_entry_unknown_is_the_unsupported_model_stop_with_candidates(
+    tmp_path, agy_catalog_from_runner
+):
+    with workdir_claims.workdir_claim_scope():
+        _r, error, models, sleeps, logs, _c = _catalog_turn(
+            tmp_path, [("never", 0)], agent_max_retries=2,
+            antigravity_models=(STALE_LABEL, "Claude Opus 5.4 (Medium)"),
+            wait_for_quota_reset_seconds=SIX_HOURS,
+        )
+    assert models == [] and sleeps == []
+    assert type(error) is AgentInvocationError
+    assert error.failure_category == "unsupported_model"
+    message = str(error)
+    assert "Antigravity unavailable" not in message
+    assert CATALOG_REJECTED in message
+    assert "gemini-4-hydrogen-high = Gemini Hydrogen (High)" in message
+    assert "claude-opus-5-5-medium = Claude Opus 5.5 (Medium)" in message
+
+
+def test_unknown_later_entry_after_leaving_an_earlier_one_is_chain_exhausted(
+    tmp_path, agy_catalog_from_runner
+):
+    with workdir_claims.workdir_claim_scope():
+        _r, error, models, _s, _l, _c = _catalog_turn(
+            tmp_path, [_fail(HIGH_TRAFFIC), ("never", 0)], agent_max_retries=0,
+            antigravity_models=(GEM1, STALE_LABEL),
+        )
+    assert models == [HYDROGEN_LABEL]  # the earlier entry is not redispatched
+    assert type(error) is AgentInvocationError and error.failure_category == "transient"
+    assert CATALOG_REJECTED in str(error)
+    assert "gemini-4-hydrogen-high = Gemini Hydrogen (High)" in str(error)
+    assert "no later Antigravity chain model remains in this turn" in str(error)
+
+
+def test_unknown_entry_with_cooling_remaining_entries_uses_the_quota_stop(
+    tmp_path, agy_catalog_from_runner
+):
+    with patch.object(agy, "_now", FakeClock()), workdir_claims.workdir_claim_scope():
+        agy.quota_memory_for_current_run().mark_exhausted(
+            "claude", None, "cooldown", LIVE_SAMPLE, 0.0, cooldown_seconds=600
+        )
+        _r, error, models, sleeps, _l, _c = _catalog_turn(
+            tmp_path, [("never", 0)], agent_max_retries=1,
+            antigravity_models=(STALE_LABEL, OPUS),
+        )
+        state = agy.AntigravityAttemptState.from_config(
+            make_config(tmp_path, antigravity_models=(STALE_LABEL, OPUS)), 1
+        )
+        assert state._live_groups() == ("claude",)  # the invalid-only group is excluded
+    assert models == [] and sleeps == []
+    assert type(error) is AgentInvocationError and error.failure_category == "transient"
+    assert str(error).startswith("Antigravity unavailable on all models")
+    assert CATALOG_REJECTED in str(error)
+
+
+def test_unknown_entry_with_cooling_remaining_entries_waits_then_runs_the_live_entry(
+    tmp_path, agy_catalog_from_runner, advancing_sleeper
+):
+    clock, slept, _wait_logs = advancing_sleeper
+    with patch.object(agy, "_now", clock), workdir_claims.workdir_claim_scope():
+        agy.quota_memory_for_current_run().mark_exhausted(
+            "claude", 1800, "parsed", QUOTA_4H, 0.0, cooldown_seconds=600
+        )
+        response, error, models, _s, _l, _c = _catalog_turn(
+            tmp_path, [("after wait", 0)], agent_max_retries=0,
+            antigravity_models=(STALE_LABEL, OPUS), wait_for_quota_reset_seconds=SIX_HOURS,
+        )
+    assert error is None and response.text == "after wait"
+    assert models == [OPUS_LABEL]  # never a dispatch pinned to the unknown entry
+    assert sum(slept) >= 1800
+
+
+def test_agy_rejecting_a_resolved_label_uses_the_unchanged_2233_path(
+    tmp_path, agy_catalog_from_runner
+):
+    with workdir_claims.workdir_claim_scope():
+        response, error, models, _s, logs, _c = _catalog_turn(
+            tmp_path, [_invalid(), ("ok review", 0)], agent_max_retries=0,
+            antigravity_models=(GEM1, OPUS),
+        )
+        memory = agy.quota_memory_for_current_run()
+        assert memory.is_invalid(GEM1) and memory.catalog_rejection(GEM1) is None
+    assert error is None and response.model_used == OPUS
+    assert models == [HYDROGEN_LABEL, OPUS_LABEL]
+    assert len(_rejected_logs(logs)) == 1
+    assert any(f"{GEM1} rejected by agy as an invalid model selection; trying {OPUS}" in line
+               for line in logs)

@@ -1536,13 +1536,18 @@ snapshot with bounded, spillable excerpts.
 | Antigravity | `agy` | Accepted as `agy` or `antigravity`; supports coder and reviewer roles. |
 | Gemini | `gemini` | Legacy, best-effort path for accounts that still have CLI access. |
 
-The default Antigravity model chain is `Gemini 4 Hydrogen (High)`, then
-`Claude Opus 5.5 (Medium)` (served on a separate quota) for eligible capacity
-failures. A quota-exhausted provider is skipped as a whole quota group, so a
+The default Antigravity model chain is `gemini-4-hydrogen-high`, then
+`claude-opus-5-5-medium` (`Claude Opus 5.5 (Medium)`, served on a separate
+quota) for eligible capacity
+failures. Chain entries may be agy model ids or display labels: each is
+resolved through one cached `agy models` query per run to the label agy
+currently prints, and an entry agy no longer offers is skipped with a message
+listing the closest current ids and labels. A quota-exhausted provider is skipped as a whole quota group, so a
 Gemini exhaustion goes straight to Opus. A model agy rejects as an `invalid model
 selection` is skipped for the rest of the run; see
 [Quota groups and fallback](docs/local_agent_loop.md#quota-groups-and-fallback). Override it with `--antigravity-model` or
-`--antigravity-models`. Antigravity turns are single-shot and its usage totals
+`--antigravity-models`, for example
+`--antigravity-models gemini-4-hydrogen-high claude-opus-5-5-medium`. Antigravity turns are single-shot and its usage totals
 are estimated because `agy` does not expose token counts. A model that
 repeatedly answers in chat prose with no recoverable structured payload also
 falls back to the next chain model. When `agy` supports `--output-format`,
@@ -1577,7 +1582,7 @@ then the tool default. Use `--codex-reasoning-effort xhigh` (or the matching
 implementation option) for an explicit higher-effort Codex/Luna run. Claude
 accepts `low`, `medium`, `high`, `xhigh`, and `max` through `--claude-effort`.
 Antigravity's selected model already carries its tier, such as
-`Gemini 4 Hydrogen (High)`, and is not rewritten by this setting. Startup logs,
+`gemini-4-hydrogen-high` (`Gemini Hydrogen (High)`), and is not rewritten by this setting. Startup logs,
 signatures, usage records, and new round metadata distinguish configured effort
 from verified runtime observations; older records retain unknown values.
 

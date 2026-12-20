@@ -499,34 +499,33 @@ channel, not a sandbox. A classified run is a persisted non-evidence
 [Pre-collection launch failures](../local_agent_loop.md#pre-collection-launch-failures).
 
 **Antigravity quota-group fallback.** `agents/antigravity.py` derives a
-quota group per chain entry (an override or the model-name family) and
-keeps `AntigravityQuotaGroupMemory`, a locked map of exhausted groups with
-monotonic expiries: the parsed reset or a bounded
-`--antigravity-quota-cooldown-seconds` cooldown. The memory is keyed by the
-`workdir_claims` owner's `run_id`, dropped by a run finalizer, shared by nested
-loops, and reached from reviewer threads via `contextvars.copy_context()`;
-without an owner it is local to one attempt state. Exhaustion is classified in `transient.py` only from the matched
-provider error frame in raw lines, never the whole transcript; capacity
-wording takes precedence. Auth is a typed non-retryable
+quota group per chain entry (override or name family) and keeps
+`AntigravityQuotaGroupMemory`, a locked map of exhausted groups with monotonic
+expiries (parsed reset or bounded cooldown), keyed by the `workdir_claims`
+owner's `run_id`, dropped by a run finalizer and shared by nested loops and
+reviewer threads (`contextvars.copy_context()`); without an owner it is local
+to one attempt state. Exhaustion is classified in `transient.py` only from the
+matched provider error frame in raw lines; capacity wording takes precedence. Auth is a typed non-retryable
 `auth_failure`; billing wording counts only in a correlated retryable `429`
 frame (see the [CLI guide](../local_agent_loop.md#quota-groups-and-fallback)). For a silent agy turn (no response file; stdout empty
 or only agy's no-output or denial text) `AntigravityBackend.run` reads the agy
 CLI log this attempt created (pre-spawn inventory, name-stamp and mtime
-windows, sole turn in the turn registry; #2220). Its
-executor `RESOURCE_EXHAUSTED` `429` line becomes typed
-`AntigravityLogQuotaEvidence`, which `validated_agent.py` routes into the quota
-path before the exit, empty and format branches, unless a typed runner retry
-decision applies; a failed lookup changes nothing.
+windows, sole registered turn; #2220). Its `RESOURCE_EXHAUSTED` `429` line
+becomes typed `AntigravityLogQuotaEvidence`, routed into the quota path before
+the exit, empty and format branches unless a typed runner retry decision
+applies; a failed lookup changes nothing.
 `AntigravityAttemptState` is the `validated_agent.py` policy:
 transient failures retry then fall back to a later eligible entry; a verified
-exhaustion skips the whole group with no retry or sleep and makes at most one
-cross-group jump per turn; a second verified exhaustion is a shared-limit stop;
-and an all-groups-cooling state stops before invoking. Only when every group
-carries a parsed long reset is `QuotaResetExceededError` raised. It also keys by
-model those agy rejected with a nonzero `invalid model selection` exit
-(#2233): turns move forward past them, invalid-only groups are left out of
-reset and wait calculations, and an all-invalid chain is a non-retryable
-`unsupported_model` stop. Memory is not persisted across processes.
+exhaustion skips the group with no retry or sleep and at most one cross-group
+jump per turn; a second is a shared-limit stop; an all-groups-cooling state
+stops before invoking. Only a parsed long reset on every group raises
+`QuotaResetExceededError`. It also keys by model those agy rejected as an
+`invalid model selection` (#2233): turns move past them, invalid-only groups
+are left out of reset and wait calculations, and an all-invalid chain is a
+non-retryable `unsupported_model` stop. Memory is not persisted across processes.
+Before dispatch, `agents/antigravity_models.py` resolves ids or labels via one
+cached `agy models` query per run; only `--model` gets the label. Unoffered
+entries take the #2233 transitions undispatched, with candidates (#2251).
 
 **Antigravity structured output (#2029, #2039, #2049).**
 `agents/antigravity_structured.py` requests agy's schema-free
