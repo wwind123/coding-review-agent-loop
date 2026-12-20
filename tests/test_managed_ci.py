@@ -6417,7 +6417,7 @@ class PublicationRunner(ManualQualificationRunner):
         return super()._run_locked(args, cwd=cwd, check=check, input_text=input_text)
 
 
-def _publish(runner, tmp_path, **contract_overrides):
+def _publish(runner, tmp_path, *, keep_draft=False, **contract_overrides):
     config = make_config(tmp_path, managed_ci=True, managed_ci_trusted_actor="agent-loop")
     fields = {
         "issue_created_pr": True,
@@ -6429,7 +6429,7 @@ def _publish(runner, tmp_path, **contract_overrides):
     contract = v2_contract(**fields)
     return publish_manual_v2_qualification(
         runner, config=config, pr_number=7, expected_head_sha="6367c48dd193d56ea7b0baad25b19455e529f5ee",
-        contract=contract, reviewers=("Codex",),
+        contract=contract, reviewers=("Codex",), keep_draft=keep_draft,
     ), contract
 
 
@@ -16569,3 +16569,101 @@ def _decode_round_metadata_2086(payload):
     from coding_review_agent_loop.round_metadata import _decode_round_metadata
 
     return _decode_round_metadata(payload)
+
+
+# --- #2247: manual qualification keeps a draft while advisory checks remain ---
+
+
+def _ready_calls(runner):
+    return [command for command, _cwd in runner.commands if command[:3] == ["gh", "pr", "ready"]]
+
+
+def test_publish_manual_keep_draft_leaves_draft_labeled_and_audits_kept_wording(tmp_path):
+    runner = PublicationRunner()
+    assert runner.rest_pr["draft"] is True
+
+    qualified, _contract = _publish(runner, tmp_path, keep_draft=True)
+
+    assert qualified == "6367c48dd193d56ea7b0baad25b19455e529f5ee"
+    assert _ready_calls(runner) == []
+    assert runner.rest_pr["draft"] is True
+    assert _managed_label_deletes(runner) == []
+    assert runner.rest_pr["labels"] == [{"name": MANAGED_LABEL}]
+    # Provenance is still verified twice, before the readiness decision and before the record.
+    assert runner.event_reads == 2
+    audit_body = next(iter(runner.audit_comments.values()))["body"]
+    assert "left as a draft because advisory human checks remain at this head" in audit_body
+    assert "only after those checks are done" in audit_body
+    assert "it has no effect while the PR is ready" not in audit_body
+    assert f"qualified_head=6367c48dd193d56ea7b0baad25b19455e529f5ee" in audit_body
+    assert not any(command[:3] == ["gh", "pr", "merge"] for command, _cwd in runner.commands)
+
+
+def test_publish_manual_without_keep_draft_keeps_ready_wording(tmp_path):
+    runner = PublicationRunner()
+
+    _publish(runner, tmp_path)
+
+    assert len(_ready_calls(runner)) == 1
+    assert runner.rest_pr["draft"] is False
+    audit_body = next(iter(runner.audit_comments.values()))["body"]
+    assert "it has no effect while the PR is ready" in audit_body
+    assert "left as a draft" not in audit_body
+
+
+def _ready_concurrently(payload):
+    payload["draft"] = False
+    return payload
+
+
+def _drift_head(payload):
+    payload["head"] = dict(payload["head"], sha="other")
+    return payload
+
+
+def _drop_label(payload):
+    payload["labels"] = []
+    return payload
+
+
+@pytest.mark.parametrize(
+    "readback",
+    [_ready_concurrently, _drift_head, _drop_label, _without_draft],
+    ids=["concurrent-ready", "head-changed", "label-missing", "draft-missing"],
+)
+def test_publish_manual_keep_draft_readback_race_fails_closed(tmp_path, readback):
+    # PR reads: 0 stale-label cleanup, 1 initial guard, 2 recorded-base guard,
+    # 3 the read-back after the (skipped) readiness decision.
+    runner = PublicationRunner(pr_overrides={3: readback})
+
+    with pytest.raises(AgentLoopError, match="its exact head is not safely published"):
+        _publish(runner, tmp_path, keep_draft=True)
+
+    assert _ready_calls(runner) == []
+    assert not _audit_posted(runner)
+    assert len(_managed_label_deletes(runner)) == 1
+
+
+def test_publish_manual_keep_draft_is_ignored_for_adopted_pr(tmp_path):
+    runner = PublicationRunner(rest_pr={"draft": False})
+
+    qualified, _contract = _publish(
+        runner, tmp_path, keep_draft=True, issue_created_pr=False, adopted_existing_pr=True,
+    )
+
+    assert qualified == "6367c48dd193d56ea7b0baad25b19455e529f5ee"
+    assert _ready_calls(runner) == []
+    assert runner.rest_pr["draft"] is False
+    assert _managed_label_deletes(runner) == []
+    audit_body = next(iter(runner.audit_comments.values()))["body"]
+    assert "it has no effect while the PR is ready" in audit_body
+
+
+def test_publish_manual_keep_draft_adopted_still_requires_non_draft(tmp_path):
+    runner = PublicationRunner(rest_pr={"draft": True})
+
+    with pytest.raises(AgentLoopError, match="changed before manual qualification publication"):
+        _publish(runner, tmp_path, keep_draft=True, issue_created_pr=False, adopted_existing_pr=True)
+
+    assert _ready_calls(runner) == []
+    assert not _audit_posted(runner)

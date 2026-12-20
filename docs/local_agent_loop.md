@@ -8701,6 +8701,19 @@ be tested a second time. On a ready PR the label suppresses nothing: routing
 suppresses only a draft on an `agent-loop/managed-*` branch. Removing the label
 by hand still restores ordinary CI.
 
+Exception: under `--pr-human-evidence advisory`, if an advisory human check is
+still in effect at the qualified head (not waived at that head and not
+withdrawn), publication leaves an issue-created PR as a draft instead of
+marking it ready. The label, both provenance checks, the audit comment and the
+head guards are unchanged, and the read-back after publication must show the
+exact head, a draft, and the label. The human-checks comment, the audit
+comment and the terminal summary all say that the PR is still a draft. Once
+the checks are done, mark it ready (`gh pr ready <number> --repo OWNER/REPO`)
+or rerun `agent-loop pr <number> --managed-ci`; a rerun at a head with no
+effective advisory check readies it on the normal path. Then run the
+head-guarded merge command. An adopted PR is never re-drafted, and
+`--auto-merge` still stops at the human-checks hold.
+
 If publication fails at any step (head check, guard, either provenance check,
 readiness, verification after readiness, the audit write, or the final head
 check), the label is released before the error is reported. This happens
@@ -8743,7 +8756,9 @@ it rejects v1 instead of silently claiming qualification.
 When known human-only requests (effective advisory human checks or pending
 human-evidence obligations) remain at the qualified head, the manual-qualification
 summary says the PR still awaits human action, names each request, and gives the
-head-guarded merge command only for after that action is done.
+head-guarded merge command only for after that action is done. If publication
+kept the PR as a draft because advisory checks remain, the summary says so and
+tells you to mark it ready or rerun agent-loop before that merge command.
 
 A v2 issue-created PR has zero billed routing jobs at opening, zero hosted
 minutes per intermediate revision, one final matrix, and one rounded

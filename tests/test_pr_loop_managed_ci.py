@@ -1789,3 +1789,94 @@ def test_source_ready_retained_label_reenters_real_activation(tmp_path, monkeypa
     assert runner.rest_pr["labels"] == [{"name": "agent-loop-managed"}]
     assert sum("DELETE" in cmd for cmd, _ in runner.commands) == 1
     assert runner.dispatch_count == 0
+
+
+@pytest.mark.parametrize("cleared", [True, False], ids=["waived-at-head", "still-effective"])
+def test_source_kept_draft_rerun_after_check_clears_readies_through_real_publication(
+    tmp_path, monkeypatch, capsys, cleared,
+):
+    """Rows rerun-after-clear-readies and manual-advisory-keeps-draft (#2247).
+
+    A kept draft is readied once its advisory check clears; while the check is
+    still effective the real publication keeps it a labeled draft.
+
+    Entry normalization, activation, human-evidence seeding, ``keeps_draft``,
+    the hold and the real ``publish_manual_v2_qualification`` run against the
+    stateful transport; only the review turns and the managed dispatch/wait
+    are stubbed.
+    """
+    import coding_review_agent_loop.evidence_waiver as evidence_waiver
+    from coding_review_agent_loop.human_evidence_mode import HumanEvidenceRun, HumanCheck
+    from coding_review_agent_loop.managed_ci_types import ManagedCiOutcome
+    from coding_review_agent_loop.protocol import UnresolvedReviewItem
+    from test_managed_ci import QUALIFICATION_MARKER
+    from coding_review_agent_loop.unresolved_items import converted_evidence_obligation_identity
+    from test_managed_ci_source_resume import SourceRunner, root, config, SHA
+
+    runner = SourceRunner(codex_outputs=[structured_pr_review(state="approved", summary="Looks good.")])
+    root(runner, tmp_path)
+    assert runner.rest_pr["draft"] is True and runner.rest_pr["labels"] == [{"name": "agent-loop-managed"}]
+    run_config = config(tmp_path, pr_human_evidence="advisory", max_rounds=1)
+    # The earlier kept-draft run left an orchestrator human-checks record at HEAD
+    # for one converted advisory check, plus its kept-draft qualification record.
+    item = UnresolvedReviewItem(
+        item_id="item-7", reviewer="Orchestrator", source_round=1, text="Converted row row-a: live evidence.",
+        status="blocking", source_status="blocking", authority="machine",
+        obligation_kind="human-exact-head-evidence", lifecycle="evidence_deferred",
+        obligation_identity=converted_evidence_obligation_identity("row-a", "c" * 64),
+        converted_row_id="row-a", converted_matrix_identity="c" * 64,
+    )
+    earlier = HumanEvidenceRun(run_config, 7)
+    earlier.checks = (HumanCheck("Orchestrator", item.text, 1, SHA, "converted", item),)
+    earlier.hold(runner, head_sha=SHA, round_number=1, merging=False, draft=True)
+    runner.pr_payload["comments"].append({
+        "body": f"<!-- {QUALIFICATION_MARKER} qualified_head={SHA} -->\nPR was left as a draft.",
+        "author": {"login": "agent-loop"}, "createdAt": "2026-01-01T00:00:00Z",
+    })
+    human_check_comments = lambda: [c for c in runner.pr_payload["comments"]
+                                    if c["body"].startswith("## Human checks requested")]
+    assert len(human_check_comments()) == 1
+    if cleared:
+        # The operator has since waived the converted row at HEAD (#2217).
+        monkeypatch.setattr(evidence_waiver, "is_waived_check", lambda check, head: head == SHA)
+        monkeypatch.setattr(evidence_waiver, "is_waived_item", lambda item: item.converted_row_id == "row-a")
+    keeps = []
+    original_keeps = HumanEvidenceRun.keeps_draft
+    def spy(self, head_sha):
+        keeps.append((original_keeps(self, head_sha), self.checks))
+        return keeps[-1][0]
+    monkeypatch.setattr(HumanEvidenceRun, "keeps_draft", spy)
+    monkeypatch.setattr(pr_loop, "dispatch_final_qualification", lambda *a, **k: None)
+    monkeypatch.setattr(pr_loop, "wait_for_final_qualification",
+                        lambda *a, **k: ManagedCiOutcome(status="passed", head_sha=SHA))
+    monkeypatch.setattr(pr_loop_support, "merge_pr", lambda *a, **k: pytest.fail("manual qualification must not merge"))
+    runner.commands.clear()
+
+    assert run_pr_loop(runner, pr_number=7, config=run_config) == 0
+
+    commands = [cmd for cmd, _ in runner.commands]
+    # Entry normalization leaves the draft/labeled state alone, and activation accepts it.
+    assert not any("DELETE" in cmd and any("labels/agent-loop-managed" in part for part in cmd) for cmd in commands)
+    # The seeded list still carries the check; only a waiver at HEAD releases the draft.
+    assert [(kept, [c.identity for c in checks]) for kept, checks in keeps] == [
+        (not cleared, [earlier.checks[0].identity])
+    ]
+    readies = [cmd for cmd in commands if cmd[:3] == ["gh", "pr", "ready"]]
+    assert len(readies) == int(cleared) and not any("--undo" in cmd for cmd in readies)
+    assert runner.rest_pr["draft"] is not cleared
+    assert runner.rest_pr["labels"] == [{"name": "agent-loop-managed"}]
+    assert not any(cmd[:3] == ["gh", "pr", "merge"] for cmd in commands)
+    # The earlier draft-worded record at HEAD already covers a kept-draft hold.
+    assert len(human_check_comments()) == 1
+    records = [c["body"] for c in runner.audit_comments.values()
+               if QUALIFICATION_MARKER in c["body"] and "reviewers=" in c["body"]]
+    assert len(records) == 1
+    out = capsys.readouterr().out
+    if cleared:
+        assert "it has no effect while the PR is ready" in records[0]
+        assert f"PR #7 approved and qualified; manual merge required. Qualified head: {SHA}." in out
+        assert "awaits human action" not in out
+    else:
+        assert "left as a draft because advisory human checks remain at this head" in records[0]
+        assert "PR #7 approved and qualified, but it is left as a draft" in out
+        assert "gh pr ready 7 --repo OWNER/REPO" in out

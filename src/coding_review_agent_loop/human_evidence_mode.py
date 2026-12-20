@@ -39,6 +39,10 @@ HUMAN_CHECKS_FLOW = "pr-human-checks"
 HUMAN_CHECKS_HEADING = "## Human checks requested"
 # Bound on the rendered comment only; the durable list is lossless.
 HUMAN_CHECKS_RENDER_LIMIT = 50
+# The PR-independent part of the draft hold's wording.  ``seed()`` matches it in
+# recorded human-checks bodies, so a same-head rerun that needs the draft
+# wording (#2247) posts it once even after an earlier non-draft comment.
+HUMAN_CHECKS_DRAFT_SENTENCE = "is still a draft: this hold leaves it unmerged and does not mark it ready."
 _TEXT_LIMIT = 600
 _OPEN_STATUSES = frozenset({"blocking", "same-pr"})
 DISPLAY_ID_PREFIX = "human-check-"
@@ -359,8 +363,9 @@ def render_human_checks_comment(
     ]
     if draft:
         lines[-1:-1] = [
-            f"PR #{pr_number} is still a draft: this hold leaves it unmerged and does not mark it "
-            "ready. A human who decides to merge must mark it ready first.",
+            f"PR #{pr_number} {HUMAN_CHECKS_DRAFT_SENTENCE} A human who decides to merge must mark it "
+            "ready first, or rerun agent-loop, only after these checks are done, and then merge "
+            "with the head-guarded command.",
             "",
         ]
     for check in checks[:HUMAN_CHECKS_RENDER_LIMIT]:
@@ -394,7 +399,9 @@ class HumanEvidenceRun:
         self.pr_number = pr_number
         self.checks: tuple[HumanCheck, ...] = ()
         self.restore_pending = False
-        self.posted: set[tuple[str, tuple[str, ...]]] = set()
+        # (head, sorted check identities, draft wording): a draft hold is not
+        # satisfied by an earlier comment that lacked the draft wording (#2247).
+        self.posted: set[tuple[str, tuple[str, ...], bool]] = set()
         # Requester-scoped request/withdrawal events (#2105): (display ID,
         # reviewer) -> (position, kind) of the latest effective event.  A
         # position is (comment index, phase) for a recorded review and a
@@ -551,7 +558,10 @@ class HumanEvidenceRun:
         for record in check_records:
             metadata = record.metadata
             decoded = [HumanCheck.from_mapping(entry) for entry in metadata.human_checks]
-            self.posted.add((metadata.subject, tuple(sorted(c.identity for c in decoded if c))))
+            identities = tuple(sorted(c.identity for c in decoded if c))
+            self.posted.add((metadata.subject, identities, False))
+            if HUMAN_CHECKS_DRAFT_SENTENCE in (getattr(record, "body", "") or ""):
+                self.posted.add((metadata.subject, identities, True))
         if latest is None:
             return
         checks = tuple(check for check in listed if not self._tombstoned(check.origin_item))
@@ -617,6 +627,15 @@ class HumanEvidenceRun:
         head = active_projection().head if head_sha is None else head_sha
         return tuple(check for check in self.checks if not is_waived_check(check, head))
 
+    def keeps_draft(self, head_sha: str | None) -> bool:
+        """Manual qualification leaves the PR a draft (#2247): advisory checks remain at the head.
+
+        Uses the hold's projection, so a check waived at this head or
+        withdrawn does not keep the draft.  Freeze-mode obligations are out of
+        scope: the evidence gate blocks before publication.
+        """
+        return self.advisory and bool(head_sha) and bool(self.effective_checks(head_sha))
+
     def releases_freeze(self, items: Sequence[UnresolvedReviewItem]) -> bool:
         """A non-freeze resume releases a freeze unless screenshot items stay frozen."""
         from .unresolved_items import _frozen_evidence_obligations
@@ -631,7 +650,8 @@ class HumanEvidenceRun:
         Runs only after the finalization gate and ``_ensure_finalization_ready``.
         With an empty list (or outside advisory) it does nothing.  ``draft``
         marks the ordinary-recovery hold (#2106), which returns before
-        readiness: the PR stays a draft and the wording says so.
+        readiness, and the kept-draft manual qualification (#2247): the PR
+        stays a draft and the wording says so.
         """
         checks = self.effective_checks(head_sha)
         if not self.advisory or not checks or not head_sha:
@@ -640,7 +660,7 @@ class HumanEvidenceRun:
 
         # The hold is a terminal path: it carries the operator waivers too (#2217).
         waivers = render_waiver_summary()
-        key = (head_sha, tuple(sorted(check.identity for check in checks)))
+        key = (head_sha, tuple(sorted(check.identity for check in checks)), draft)
         if key not in self.posted:
             from .github import post_pr_comment
             from .round_metadata import PostedRoundMetadata, _attach_round_metadata

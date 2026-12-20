@@ -257,7 +257,11 @@ paths; label-addition, readiness, and draft-conversion events are deliberately
 not subscribed to.
 
 Explicit manual qualification keeps the managed label on the PR it readies, so
-no `unlabeled` event re-runs ordinary CI on the qualified head. A ready PR is
+no `unlabeled` event re-runs ordinary CI on the qualified head. It readies a
+non-adopted PR unless advisory human checks remain in effect at the qualified
+head (#2247); then the PR stays draft/labeled, a state every lifecycle
+classifier already recognises, and a later run readies it once no check is
+effective. A ready PR is
 never suppressed, and `unlabeled` still restores ordinary CI whenever the label
 is removed. Publication checks twice, before readiness and before the audit
 record, that the active label event is the contract's event and actor. Any

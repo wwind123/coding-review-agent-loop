@@ -3427,13 +3427,19 @@ def publish_manual_v2_qualification(
     contract: ManagedCiContract,
     reviewers: tuple[str, ...],
     verified_result: VerifiedManagedResult | None = None,
+    keep_draft: bool = False,
 ) -> str:
     """Publish a SHA-bound manual result on a ready PR that keeps its label.
 
     The managed label is retained on success, so no ``unlabeled`` event
     re-runs ordinary CI on the qualified head; it has no effect once the PR
-    is ready.  Any failure releases an owned or unprovable label before the
-    original error propagates, independent of the orchestrator's
+    is ready.  ``keep_draft`` (#2247, non-adopted only) leaves an
+    issue-created draft as a draft because advisory human checks remain at
+    the head: the read-back must then show the exact head, a draft, and the
+    label, and the record tells the operator to mark it ready (or rerun
+    agent-loop) only after those checks are done.  It is ignored for an
+    adopted PR.  Any failure releases an owned or unprovable label before
+    the original error propagates, independent of the orchestrator's
     interrupted-run preservation.
     """
     try:
@@ -3445,6 +3451,7 @@ def publish_manual_v2_qualification(
             contract=contract,
             reviewers=reviewers,
             verified_result=verified_result,
+            keep_draft=keep_draft,
         )
     except BaseException as original:
         fragment = _release_label_after_failed_publication(
@@ -3464,7 +3471,9 @@ def _publish_manual_v2_qualification(
     contract: ManagedCiContract,
     reviewers: tuple[str, ...],
     verified_result: VerifiedManagedResult | None = None,
+    keep_draft: bool = False,
 ) -> str:
+    keep_draft = keep_draft and not contract.adopted_existing_pr
     if contract.protocol_version != 2:
         raise AgentLoopError("Explicit managed-CI manual qualification requires protocol v2.")
     if verified_result is not None:
@@ -3514,7 +3523,7 @@ def _publish_manual_v2_qualification(
     )
 
     changed = not_published
-    if not contract.adopted_existing_pr:
+    if not contract.adopted_existing_pr and not keep_draft:
         ready = reconciled_pr_ready(
             runner, config=config, pr_number=pr_number, expected_head_sha=expected_head_sha,
         )
@@ -3530,7 +3539,7 @@ def _publish_manual_v2_qualification(
     after_labels = _label_names_or_none(after)
     if (
         after_head.get("sha") != expected_head_sha
-        or after.get("draft") is not False
+        or after.get("draft") is not keep_draft
         or after_labels is None
         or MANAGED_LABEL not in after_labels
     ):
@@ -3553,6 +3562,12 @@ def _publish_manual_v2_qualification(
     qualification_label = protocol_record_label(
         "managed_ci_qualified_head", pr_number=pr_number, head_sha=expected_head_sha
     )
+    label_effect = (
+        "the PR was left as a draft because advisory human checks remain at this head; while it "
+        "is a draft the label keeps ordinary CI from re-running on the qualified head. Mark it "
+        "ready, or re-run agent-loop, only after those checks are done."
+        if keep_draft else "it has no effect while the PR is ready."
+    )
     body = (
         f"{qualification_label}\n\n"
         f"<!-- {QUALIFICATION_MARKER} repo={config.repo} pr={pr_number} base={contract.base_ref or config.base} "
@@ -3560,7 +3575,7 @@ def _publish_manual_v2_qualification(
         f"protection={contract.protection_mode or 'unknown'} {result_fields} -->\n\n"
         f"Managed exact-head CI qualified `{expected_head_sha}` for manual merge. "
         "The managed label is retained so ordinary CI does not re-run on this qualified head; "
-        "it has no effect while the PR is ready. Removing the label, or re-running agent-loop "
+        f"{label_effect} Removing the label, or re-running agent-loop "
         "on this PR, returns it to ordinary CI."
     )
     if contract.protection_mode != "strict":

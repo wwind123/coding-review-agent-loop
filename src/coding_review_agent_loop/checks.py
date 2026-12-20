@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from .checkout_verification import gate_window
 from collections.abc import Sequence
+import shlex
 
 from .ci_health import CiInfrastructureStall, PullRequestCheck, partition_exclusion_notes
 from .config import AgentLoopConfig
@@ -285,15 +286,26 @@ def manual_qualification_merge_guidance(
     merge_command: str,
     risk: str,
     pending_items: Sequence[object] = (),
+    kept_draft: bool = False,
+    repo: str = "",
 ) -> str:
     """Managed-CI manual-qualification stop wording (#2243).
 
     With no known pending human-only requests the legacy sentence is returned
     unchanged.  Otherwise the PR (already readied by publication) is reported
     as awaiting human action and the head-guarded merge command is given only
-    for after that action is done.
+    for after that action is done.  ``kept_draft`` (#2247) reports a PR that
+    publication left as a draft and says how to make it ready afterwards.
     """
     waiting = _pending_items_text(pending_items)
+    if kept_draft:
+        ready = f"gh pr ready {pr_number}" + (f" --repo {shlex.quote(repo)}" if repo else "")
+        return (
+            f"PR #{pr_number} approved and qualified, but it is left as a draft because it still "
+            f"awaits human action, so it is not ready to merge. Waiting on: {waiting or 'human checks'}. "
+            f"Qualified head: {qualified_head}. After that action is done, mark it ready "
+            f"(`{ready}`) or rerun agent-loop, confirm the live head, and run `{merge_command}`.{risk}"
+        )
     if not waiting:
         return (
             f"PR #{pr_number} approved and qualified; manual merge required. "
