@@ -8403,7 +8403,9 @@ def run_pr_loop(
                                     sub_item_stall_rounds=config.no_progress_rounds,
                                     config=config,
                                 )
-                                if human_evidence.hold(runner, head_sha=pr_metadata.head_sha, round_number=round_number, merging=config.auto_merge):
+                                # #2247: manual qualification keeps an issue-created draft while advisory checks remain.
+                                keep_draft = not config.auto_merge and not managed_ci.adopted_existing_pr and human_evidence.keeps_draft(pr_metadata.head_sha)
+                                if human_evidence.hold(runner, head_sha=pr_metadata.head_sha, round_number=round_number, merging=config.auto_merge, draft=keep_draft):
                                     return 0
                                 if config.auto_merge:
                                     managed_ci_qualified = True
@@ -8449,6 +8451,7 @@ def run_pr_loop(
                                         contract=managed_ci,
                                         **({"verified_result": observed_result} if observed_result else {}),
                                         reviewers=tuple(str(reviewer) for reviewer in configured_reviewers),
+                                        keep_draft=keep_draft,
                                     )
                                     managed_ci_qualified = True
                                     merge_command = (
@@ -8461,7 +8464,7 @@ def run_pr_loop(
                                         else ""
                                     )
                                     print(
-                                        manual_qualification_merge_guidance(pr_number, qualified_head=qualified_head, merge_command=merge_command, risk=risk, pending_items=pending_human)
+                                        manual_qualification_merge_guidance(pr_number, qualified_head=qualified_head, merge_command=merge_command, risk=risk, pending_items=pending_human, kept_draft=keep_draft, repo=config.repo)
                                         + f" {FINAL_CONTEXT}: success."
                                         + announce_reduced_board_completion()
                                         + approved_pr_reopen_hint(pr_number)

@@ -581,3 +581,75 @@ def test_requestless_check_withdrawn_after_the_seeded_record_stays_withdrawn_on_
         first = run.normalize([item], round_number=3, head_sha=HEAD)
         second = run.normalize(first, round_number=3, head_sha=HEAD)
         assert [i.text for i in second] == ([] if withdrawn else [check.text])
+
+
+# --- #2247: keeps_draft and draft-aware human-checks deduplication -------------------------
+
+
+def test_keeps_draft_only_for_effective_advisory_checks(tmp_path, monkeypatch):
+    import coding_review_agent_loop.evidence_waiver as evidence_waiver
+
+    advisory = HumanEvidenceRun(make_config(tmp_path, pr_human_evidence="advisory"), 77)
+    assert advisory.keeps_draft(HEAD) is False  # empty list
+    advisory.checks = (_check(_native()),)
+    assert advisory.keeps_draft(HEAD) is True
+    assert advisory.keeps_draft(None) is False
+    monkeypatch.setattr(evidence_waiver, "is_waived_check", lambda check, head: head == HEAD)
+    assert advisory.keeps_draft(HEAD) is False  # waived at this head
+    assert advisory.keeps_draft(OTHER) is True  # the waiver is head-bound
+    for mode in ("freeze", "off"):
+        run = HumanEvidenceRun(make_config(tmp_path, pr_human_evidence=mode), 77)
+        run.checks = (_check(_native()),)
+        assert run.keeps_draft(OTHER) is False
+
+
+def _check_record(check, *, draft, index=5):
+    from types import SimpleNamespace
+    from coding_review_agent_loop.human_evidence_mode import render_human_checks_comment
+
+    body = render_human_checks_comment((check,), pr_number=77, head_sha=HEAD, draft=draft)
+    return SimpleNamespace(index=index, body=body, metadata=SimpleNamespace(
+        agent="Orchestrator", subject=HEAD, round_number=1, human_checks=(check.as_dict(),)))
+
+
+def _posted_check_bodies(runner):
+    return [c["body"] for c in runner.pr_payload["comments"]
+            if c["body"].startswith("## Human checks requested")]
+
+
+@pytest.mark.parametrize("recorded_draft", [False, True], ids=["non-draft-record", "draft-record"])
+def test_seeded_rerun_posts_draft_wording_once(tmp_path, recorded_draft):
+    """Row seeded-rerun-posts-draft-comment: an earlier non-draft comment does not satisfy a draft hold."""
+    from coding_review_agent_loop.human_evidence_mode import HUMAN_CHECKS_DRAFT_SENTENCE
+
+    check = _check(_native())
+    run = HumanEvidenceRun(make_config(tmp_path, pr_human_evidence="advisory"), 77)
+    run.seed([], [_check_record(check, draft=recorded_draft)])
+    assert [c.identity for c in run.checks] == [check.identity]
+    runner = FakeRunner()
+
+    assert run.hold(runner, head_sha=HEAD, round_number=2, merging=False) is False
+    assert _posted_check_bodies(runner) == []  # the non-draft key is always seeded
+    assert run.hold(runner, head_sha=HEAD, round_number=2, merging=False, draft=True) is False
+    posted = _posted_check_bodies(runner)
+    if recorded_draft:
+        assert posted == []
+    else:
+        assert len(posted) == 1
+        assert HUMAN_CHECKS_DRAFT_SENTENCE in posted[0] and "rerun agent-loop" in posted[0]
+    # Neither hold posts again at the same head and checks.
+    run.hold(runner, head_sha=HEAD, round_number=3, merging=False, draft=True)
+    run.hold(runner, head_sha=HEAD, round_number=3, merging=False)
+    assert len(_posted_check_bodies(runner)) == len(posted)
+
+
+def test_draft_sentence_constant_matches_rendered_draft_comment_only():
+    from coding_review_agent_loop.human_evidence_mode import (
+        HUMAN_CHECKS_DRAFT_SENTENCE,
+        render_human_checks_comment,
+    )
+
+    checks = (_check(_native()),)
+    assert HUMAN_CHECKS_DRAFT_SENTENCE in render_human_checks_comment(checks, pr_number=5, head_sha=HEAD, draft=True)
+    assert HUMAN_CHECKS_DRAFT_SENTENCE not in render_human_checks_comment(checks, pr_number=5, head_sha=HEAD)
+

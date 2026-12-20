@@ -310,6 +310,27 @@ def test_manual_qualification_guidance_empty_variant_is_legacy_sentence(risk):
 
 
 @pytest.mark.parametrize("risk", ["", RISK])
+def test_manual_qualification_guidance_kept_draft_variant(risk):
+    """Renderer kept-draft variant (#2247): draft, pending items, ready command, then the merge command."""
+    text = manual_qualification_merge_guidance(
+        77, qualified_head="abc", merge_command=CMD, risk=risk,
+        pending_items=[_item("item-3")], kept_draft=True, repo="OWNER/REPO",
+    )
+    assert text == (
+        "PR #77 approved and qualified, but it is left as a draft because it still awaits human action, "
+        f"so it is not ready to merge. Waiting on: [item-3] requested by Codex: {IMAGE_TEXT}. "
+        "Qualified head: abc. After that action is done, mark it ready (`gh pr ready 77 --repo OWNER/REPO`) "
+        f"or rerun agent-loop, confirm the live head, and run `{CMD}`.{risk}"
+    )
+    # The default keeps both existing variants byte-identical.
+    assert manual_qualification_merge_guidance(
+        77, qualified_head="abc", merge_command=CMD, risk=risk
+    ) == manual_qualification_merge_guidance(
+        77, qualified_head="abc", merge_command=CMD, risk=risk, kept_draft=False, repo="OWNER/REPO"
+    )
+
+
+@pytest.mark.parametrize("risk", ["", RISK])
 def test_manual_qualification_guidance_pending_variant_conditions_command(risk):
     """Row renderer-variants (pending items, strict and non-strict)."""
     text = manual_qualification_merge_guidance(
@@ -327,7 +348,8 @@ def test_manual_qualification_guidance_pending_variant_conditions_command(risk):
     assert "manual merge required" not in text and "draft" not in text
 
 
-def _managed_manual(monkeypatch, tmp_path, *, evidence=()):
+def _managed_manual(monkeypatch, tmp_path, *, evidence=(), runner=None, auto_merge=False, adopted=False,
+                    hold_kwargs=None, publish_kwargs=None):
     from coding_review_agent_loop import pr_loop, pr_loop_support
     from coding_review_agent_loop.managed_ci_types import ManagedCiContract, ManagedCiOutcome
 
@@ -338,9 +360,17 @@ def _managed_manual(monkeypatch, tmp_path, *, evidence=()):
     def spy(self, *args, **kwargs):
         result = original(self, *args, **kwargs)
         holds.append(result)
+        if hold_kwargs is not None:
+            hold_kwargs.append(kwargs)
         return result
 
-    contract = ManagedCiContract(protocol_version=2, protection_mode="voluntary")
+    def publish(*args, **kwargs):
+        if publish_kwargs is not None:
+            publish_kwargs.append(kwargs)
+        published.append(kwargs["expected_head_sha"])
+        return HEAD
+
+    contract = ManagedCiContract(protocol_version=2, protection_mode="voluntary", adopted_existing_pr=adopted)
     monkeypatch.setattr(HumanEvidenceRun, "hold", spy)
     monkeypatch.setattr(pr_loop, "activate_managed_ci", lambda *args, **kwargs: contract)
     monkeypatch.setattr(pr_loop, "dispatch_final_qualification", lambda *args, **kwargs: None)
@@ -349,17 +379,14 @@ def _managed_manual(monkeypatch, tmp_path, *, evidence=()):
         "wait_for_final_qualification",
         lambda *args, **kwargs: ManagedCiOutcome(status="passed", head_sha=HEAD),
     )
-    monkeypatch.setattr(
-        pr_loop,
-        "publish_manual_v2_qualification",
-        lambda *args, **kwargs: published.append(kwargs["expected_head_sha"]) or HEAD,
-    )
+    monkeypatch.setattr(pr_loop, "publish_manual_v2_qualification", publish)
+    monkeypatch.setattr(pr_loop, "prepare_v2_merge", lambda *a, **k: pytest.fail("the hold must stop before merge"))
     monkeypatch.setattr(
         pr_loop_support, "merge_pr", lambda *args, **kwargs: pytest.fail("manual qualification must not merge")
     )
-    runner = _runner(is_draft=False, evidence=list(evidence))
-    config = _config(tmp_path, managed_ci=True, max_rounds=1)
-    assert config.pr_human_evidence == "advisory" and not config.auto_merge
+    runner = runner or _runner(is_draft=False, evidence=list(evidence))
+    config = _config(tmp_path, managed_ci=True, max_rounds=1, auto_merge=auto_merge)
+    assert config.pr_human_evidence == "advisory" and config.auto_merge is auto_merge
     assert run_pr_loop(runner, pr_number=77, config=config) == 0
     return runner, published, holds
 
@@ -382,17 +409,95 @@ def test_manual_qualification_no_pending_summary_unchanged(tmp_path, capsys, mon
     assert _writes(runner) == [] and _draft_reads(runner) == []
 
 
-def test_manual_qualification_advisory_pending_names_check(tmp_path, capsys, monkeypatch):
-    """Row manual-advisory-pending."""
-    runner, published, holds = _managed_manual(monkeypatch, tmp_path, evidence=[IMAGE_TEXT])
+KEPT = "approved and qualified, but it is left as a draft because it still awaits human action"
+
+
+def _human_check_comments(runner):
+    return [c["body"] for c in runner.pr_payload["comments"] if c["body"].startswith("## Human checks requested")]
+
+
+def test_manual_qualification_advisory_pending_keeps_draft_and_names_check(tmp_path, capsys, monkeypatch):
+    """Rows manual-advisory-pending and manual-advisory-keeps-draft (#2247)."""
+    from coding_review_agent_loop.human_evidence_mode import HUMAN_CHECKS_DRAFT_SENTENCE
+
+    hold_kwargs, publish_kwargs = [], []
+    runner, published, holds = _managed_manual(
+        monkeypatch, tmp_path, evidence=[IMAGE_TEXT], hold_kwargs=hold_kwargs, publish_kwargs=publish_kwargs,
+    )
     out = capsys.readouterr().out
-    assert f"PR #77 {AWAITS}" in out
+    assert f"PR #77 {KEPT}" in out
     assert "Waiting on: [item-1] requested by Codex: " + IMAGE_TEXT in out
-    assert QUALIFIED not in out
-    assert "only after that action is done and you have confirmed the live head." in out
-    assert f"match-head-commit {HEAD}` after confirming" not in out
+    assert QUALIFIED not in out and AWAITS not in out
+    assert "mark it ready (`gh pr ready 77 --repo OWNER/REPO`) or rerun agent-loop" in out
+    assert f"confirm the live head, and run `gh pr merge 77 --repo OWNER/REPO --merge --match-head-commit {HEAD}`" in out
     assert published == [HEAD] and holds == [False]
+    assert [k["draft"] for k in hold_kwargs] == [True] and hold_kwargs[0]["merging"] is False
+    assert [k["keep_draft"] for k in publish_kwargs] == [True]
+    [body] = _human_check_comments(runner)
+    assert HUMAN_CHECKS_DRAFT_SENTENCE in body and "rerun agent-loop" in body
     assert _writes(runner) == [] and _draft_reads(runner) == []
+
+
+def test_manual_qualification_without_checks_publishes_ready_path(tmp_path, capsys, monkeypatch):
+    """Row manual-no-effective-check-readies: no check means keep_draft=False and an undrafted hold."""
+    hold_kwargs, publish_kwargs = [], []
+    _managed_manual(monkeypatch, tmp_path, hold_kwargs=hold_kwargs, publish_kwargs=publish_kwargs)
+    assert _legacy_line() in capsys.readouterr().out
+    assert [k["draft"] for k in hold_kwargs] == [False]
+    assert [k["keep_draft"] for k in publish_kwargs] == [False]
+
+
+def test_manual_qualification_adopted_pr_never_keeps_draft(tmp_path, capsys, monkeypatch):
+    """Row adopted-unchanged: an adopted contract passes keep_draft=False even with an effective check."""
+    hold_kwargs, publish_kwargs = [], []
+    runner, published, holds = _managed_manual(
+        monkeypatch, tmp_path, evidence=[IMAGE_TEXT], adopted=True,
+        hold_kwargs=hold_kwargs, publish_kwargs=publish_kwargs,
+    )
+    out = capsys.readouterr().out
+    assert f"PR #77 {AWAITS}" in out and KEPT not in out
+    assert [k["draft"] for k in hold_kwargs] == [False]
+    assert [k["keep_draft"] for k in publish_kwargs] == [False]
+    [body] = _human_check_comments(runner)
+    assert "is still a draft" not in body
+    assert _writes(runner) == []
+
+
+def test_auto_merge_hold_with_effective_check_is_unchanged(tmp_path, capsys, monkeypatch):
+    """Row auto-merge-hold-unchanged: hold(merging=True) stops before publication or merge."""
+    hold_kwargs, publish_kwargs = [], []
+    runner, published, holds = _managed_manual(
+        monkeypatch, tmp_path, evidence=[IMAGE_TEXT], auto_merge=True,
+        hold_kwargs=hold_kwargs, publish_kwargs=publish_kwargs,
+    )
+    out = capsys.readouterr().out
+    assert "PR #77 approved but not merged: 1 human check(s) requested" in out
+    assert holds == [True] and published == [] and publish_kwargs == []
+    assert [k["draft"] for k in hold_kwargs] == [False]
+    [body] = _human_check_comments(runner)
+    assert "is still a draft" not in body
+    assert _writes(runner) == []
+
+
+def test_seeded_same_head_rerun_posts_draft_worded_comment(tmp_path, capsys, monkeypatch):
+    """Row seeded-rerun-posts-draft-comment: an earlier non-draft record does not suppress the draft wording."""
+    from coding_review_agent_loop.human_evidence_mode import HUMAN_CHECKS_DRAFT_SENTENCE
+
+    runner = _runner(is_draft=False, evidence=[IMAGE_TEXT])
+    # First run: an ordinary (non-managed) approved stop posts the non-draft comment at HEAD.
+    assert run_pr_loop(runner, pr_number=77, config=_config(tmp_path, auto_merge=False, max_rounds=1)) == 0
+    [earlier] = _human_check_comments(runner)
+    assert HUMAN_CHECKS_DRAFT_SENTENCE not in earlier
+    runner.codex_outputs.append(_evidence_review(evidence=[IMAGE_TEXT]))
+    capsys.readouterr()
+
+    hold_kwargs, publish_kwargs = [], []
+    _managed_manual(monkeypatch, tmp_path, runner=runner, hold_kwargs=hold_kwargs, publish_kwargs=publish_kwargs)
+    assert f"PR #77 {KEPT}" in capsys.readouterr().out
+    assert [k["keep_draft"] for k in publish_kwargs] == [True]
+    comments = _human_check_comments(runner)
+    assert len(comments) == 2 and comments[0] == earlier
+    assert HUMAN_CHECKS_DRAFT_SENTENCE in comments[1]
 
 
 def test_manual_qualification_waived_check_summary_unchanged(tmp_path, capsys, monkeypatch):

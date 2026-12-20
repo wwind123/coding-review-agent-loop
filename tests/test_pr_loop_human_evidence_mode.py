@@ -1333,9 +1333,16 @@ def test_only_the_ordinary_recovery_hold_sites_pass_draft():
     # The ordinary-recovery sites pass the hold as `hold=lambda: human_evidence.hold(...)`.
     recovery_holds = {id(keyword.value.body) for keyword in ast.walk(tree) if isinstance(keyword, ast.keyword)
                       and keyword.arg == "hold" and isinstance(keyword.value, ast.Lambda)}
-    drafted = [any(k.arg == "draft" and k.value.value is True for k in call.keywords) for call in holds]
+    drafted = [any(k.arg == "draft" and isinstance(k.value, ast.Constant) and k.value.value is True
+                   for k in call.keywords) for call in holds]
     assert len(holds) == 6 and drafted.count(True) == 3
-    assert all(any(k.arg == "draft" for k in call.keywords) == (id(call) in recovery_holds) for call in holds)
+    # #2247: the managed-success site passes the computed `keep_draft`; every
+    # other non-recovery site passes no draft flag.
+    kept = [call for call in holds if any(k.arg == "draft" and isinstance(k.value, ast.Name)
+                                          and k.value.id == "keep_draft" for k in call.keywords)]
+    assert len(kept) == 1 and id(kept[0]) not in recovery_holds
+    assert all(any(k.arg == "draft" for k in call.keywords) == (id(call) in recovery_holds)
+               for call in holds if call is not kept[0])
 
 
 @pytest.mark.parametrize("mode", ["advisory", "freeze"])

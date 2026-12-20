@@ -50,3 +50,5 @@ never rewritten or deleted. The detail doc describes the current design.
 - Original-baseline repair handoff waits within the existing CI timeout and poll settings, revalidating identity and trust on every observation. Pre-dispatch managed repair checkpoints retain their current round so timeout and resume preserve the coder budget (#1938).
 
 - Source-managed creation publication filters existing audit candidates by the live actor's exact login and integer ID before body inspection, so foreign quotations cannot suppress creation. Trusted candidates still require full authentication and cannot be replaced on refusal (#1951).
+
+- Manual managed-CI qualification without `--auto-merge` leaves a non-adopted PR draft/labeled while advisory human checks remain effective at the qualified head, using the hold's waiver-aware projection; the read-back then requires a draft and the label, all guards and failure release are unchanged, and human-checks deduplication distinguishes draft wording so a same-head rerun posts it once. Adopted PRs and the auto-merge hold are unchanged (#2247).
