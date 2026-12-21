@@ -1029,44 +1029,165 @@ def _grep_pattern_indices(tokens: Sequence[str], head: int | None) -> set[int]:
     return patterns
 
 
-def _scratch_option_values(tokens: Sequence[str], head: int | None) -> dict[int, str]:
-    """Eligible occurrences only; never grant a path-wide exemption."""
-    root = scratch_root()
-    confined = root / "scratch"
-    values: dict[int, str] = {}
+# Output-only pytest options whose confined scratch value is accepted as an
+# ``output`` in both the display partition and the strict validator (#2255).
+# Configuration, ignore, working-directory and plugin options are deliberately
+# absent: they change what runs, so their values keep the ordinary guard.
+_SCRATCH_OUTPUT_OPTIONS = frozenset({
+    "--basetemp", "--junitxml", "--junit-xml", "--cache-dir", "--html", "--log-file",
+})
+# Options whose value loads code or chooses a program; never a scratch input,
+# even after npm's forwarding separator.
+_PROGRAM_VALUE_OPTIONS = frozenset({
+    "--require", "--import", "--loader", "--experimental-loader", "--test-reporter",
+    "--exec", "--node-options", "--interpreter", "--python",
+})
+
+
+def _confined_scratch_value(value: str) -> bool:
+    """Whether ``value`` lies lexically *and* canonically under the confined scratch dir.
+
+    Relative values, ``..`` components and symlink escapes are refused; the
+    repository stores and run checkouts beside ``scratch/`` under the shared
+    root are never confined.
+    """
     try:
+        root = scratch_root()
+        confined = root / "scratch"
         if confined.resolve() != root.parent.resolve() / root.name / "scratch":
-            return values
-        index = (head + 1) if head is not None else len(tokens)
-        while index < len(tokens):
-            token = tokens[index]
-            if token == "--":
-                break
-            flag, equals, value = token.partition("=")
-            guarded = (
-                _VALUE_TAKING_OPTIONS | WORKDIR_FLAGS | INTERPRETER_VALUE_FLAGS
-                | OUTPUT_VALUE_FLAGS | _BOOLEAN_LONG_FLAGS
-            )
-            if token.startswith("--") and flag not in guarded:
-                value_index = index if equals else index + 1
-                if not equals and value_index < len(tokens):
-                    value = tokens[value_index]
-                    if value.startswith("-"):
-                        index += 1
-                        continue
-                path = Path(value).expanduser()
-                if (
-                    value and path.is_absolute() and ".." not in path.parts
-                    and path.is_relative_to(confined)
-                    and path.resolve().is_relative_to(confined.resolve())
-                ):
-                    values[value_index] = value
-                if not equals:
-                    index += 1
-            index += 1
+            return False
+        path = Path(value).expanduser()
+        return bool(
+            value and path.is_absolute() and ".." not in path.parts
+            and path.is_relative_to(confined)
+            and path.resolve().is_relative_to(confined.resolve())
+        )
     except (OSError, RuntimeError, ValueError):
-        return {}
+        return False
+
+
+def _scratch_long_option_values(
+    tokens: Sequence[str], start: int, end: int, *, strict: bool = False
+) -> dict[int, str]:
+    """Confined values of generic long options in ``tokens[start:end]``.
+
+    Eligible occurrences only; never a path-wide exemption.  The scan stops at
+    a ``--`` terminator, a separate value never consumes an option-shaped next
+    token, and guarded options (configuration, working directory, interpreter,
+    known outputs, booleans) never qualify.  ``strict`` scans, which grant
+    receipt authority, also refuse code-loading/program options.
+    """
+    guarded = (
+        _VALUE_TAKING_OPTIONS | WORKDIR_FLAGS | INTERPRETER_VALUE_FLAGS
+        | OUTPUT_VALUE_FLAGS | _BOOLEAN_LONG_FLAGS
+    )
+    if strict:
+        guarded = guarded | _PROGRAM_VALUE_OPTIONS
+    values: dict[int, str] = {}
+    index = start
+    end = min(end, len(tokens))
+    while index < end:
+        token = tokens[index]
+        if token == "--":
+            break
+        flag, equals, value = token.partition("=")
+        if token.startswith("--") and flag not in guarded:
+            value_index = index if equals else index + 1
+            if not equals:
+                if value_index >= end:
+                    break
+                value = tokens[value_index]
+                if value.startswith("-"):
+                    index += 1
+                    continue
+            if _confined_scratch_value(value):
+                values[value_index] = value
+            if not equals:
+                index += 1
+        index += 1
     return values
+
+
+def _scratch_output_option_values(tokens: Sequence[str], head: int | None) -> dict[int, str]:
+    """Confined values of the known output-only options (separate or ``=`` form)."""
+    values: dict[int, str] = {}
+    index = (head + 1) if head is not None else len(tokens)
+    while index < len(tokens):
+        token = tokens[index]
+        if token == "--" and index != _npm_forwarding_separator(tokens, head):
+            break
+        flag, equals, value = token.partition("=")
+        if flag in _SCRATCH_OUTPUT_OPTIONS:
+            if equals:
+                if _confined_scratch_value(value):
+                    values[index] = value
+            elif index + 1 < len(tokens):
+                value = tokens[index + 1]
+                if not value.startswith("-") and _confined_scratch_value(value):
+                    values[index + 1] = value
+                index += 1
+        index += 1
+    return values
+
+
+def _scratch_option_values(tokens: Sequence[str], head: int | None) -> dict[int, str]:
+    """Display-only confined values of generic long options (#2236).
+
+    npm's recognized forwarding separator is skipped rather than treated as a
+    terminator; a second ``--`` ends the scan.
+    """
+    if head is None:
+        return {}
+    forwarding = _npm_forwarding_separator(tokens, head)
+    if forwarding is None:
+        return _scratch_long_option_values(tokens, head + 1, len(tokens))
+    values = _scratch_long_option_values(tokens, head + 1, forwarding)
+    values.update(_scratch_long_option_values(tokens, forwarding + 1, len(tokens)))
+    return values
+
+
+def _npm_forwarded_scratch_values(tokens: Sequence[str], forwarding: int | None) -> dict[int, str]:
+    """Confined long-option values npm forwards to its script (both modes, #2255)."""
+    if forwarding is None:
+        return {}
+    return _scratch_long_option_values(tokens, forwarding + 1, len(tokens), strict=True)
+
+
+def _verified_forwarded_scratch_suffix(
+    argv: Sequence[str] | str, executed_argv: Sequence[str] | None
+) -> int:
+    """Length of the npm-forwarded suffix verifiably appended to ``executed_argv``.
+
+    ``executed_argv`` is the argv package-script resolution froze: the script
+    body followed by the tokens npm forwarded, with no separator.  The suffix
+    is trusted only when it equals, token for token, the forwarded tokens of
+    the reported ``npm run NAME -- ...`` command (with no second ``--``), and
+    at least one of those tokens is a long option with a confined scratch
+    value.  Otherwise 0: no exemption.
+    """
+    if not executed_argv:
+        return 0
+    tokens = list(_argv_tokens(argv))
+    try:
+        managed = parse_managed_test_command(tokens, allow_command_name_launcher=True)
+    except (ValueError, TestRuntimeConfigurationError):
+        managed = None
+    if managed is not None:
+        tokens = list(managed.inner_argv)
+    _, head = _program_position_indices(tokens)
+    forwarding = _npm_forwarding_separator(tokens, head)
+    if forwarding is None:
+        return 0
+    forwarded = tokens[forwarding + 1 :]
+    if not forwarded or "--" in forwarded:
+        return 0
+    executed = [str(item) for item in executed_argv]
+    count = len(forwarded)
+    if count >= len(executed) or executed[-count:] != forwarded:
+        return 0
+    if not _scratch_long_option_values(forwarded, 0, count, strict=True):
+        return 0
+    return count
 
 
 def _npm_forwarding_separator(tokens: Sequence[str], head: int | None) -> int | None:
@@ -1085,7 +1206,9 @@ def _npm_forwarding_separator(tokens: Sequence[str], head: int | None) -> int | 
     return None
 
 
-def _path_roles(clause: _Clause, *, display_partition: bool = False) -> list[tuple[str, str]]:
+def _path_roles(
+    clause: _Clause, *, display_partition: bool = False, forwarded_scratch_suffix: int = 0
+) -> list[tuple[str, str]]:
     tokens = clause.tokens
     n = len(tokens)
     program_positions, head = _program_position_indices(tokens)
@@ -1101,7 +1224,28 @@ def _path_roles(clause: _Clause, *, display_partition: bool = False) -> list[tup
             promoted_idx = first_path_idx
 
     results: list[tuple[str, str]] = []
-    option_values = _scratch_option_values(tokens, head) if display_partition else {}
+    # Eligible confined scratch values, index -> (value, role).  Display adds
+    # generic long options (#2236); both modes accept known output-only
+    # options and npm-forwarded script options (#2255), and a verified
+    # forwarded suffix of a frozen package-script argv.
+    option_values: dict[int, tuple[str, str]] = {}
+    if display_partition:
+        option_values.update(
+            (i, (v, "scratch_input")) for i, v in _scratch_option_values(tokens, head).items()
+        )
+    option_values.update(
+        (i, (v, "scratch_input"))
+        for i, v in _npm_forwarded_scratch_values(tokens, forwarding).items()
+    )
+    if 0 < forwarded_scratch_suffix < n:
+        suffix_start = n - forwarded_scratch_suffix
+        option_values.update(
+            (i, (v, "scratch_input"))
+            for i, v in _scratch_long_option_values(tokens, suffix_start, n, strict=True).items()
+        )
+    option_values.update(
+        (i, (v, "output")) for i, v in _scratch_output_option_values(tokens, head).items()
+    )
     idx = 0
     terminated = False
     while idx < n:
@@ -1123,7 +1267,7 @@ def _path_roles(clause: _Clause, *, display_partition: bool = False) -> list[tup
             idx += 1
             continue
         if idx in option_values:
-            results.append((option_values[idx], "scratch_input"))
+            results.append(option_values[idx])
             idx += 1
             continue
 
@@ -1281,7 +1425,9 @@ def scratch_refusal_pointer() -> str:
     return (
         " Put temporary sockets, fixture data, outputs and collection "
         f"directories under {scratch_root() / 'scratch'}/<subdir> and pass "
-        "them as --option VALUE; a run-tests --fixture script must stay a "
+        "them as --option VALUE (output options such as "
+        f"{', '.join(sorted(_SCRATCH_OUTPUT_OPTIONS))}, or a long option npm "
+        "forwards after 'npm run NAME --', are accepted there); a run-tests --fixture script must stay a "
         "tracked file inside the checkout; other paths outside the checkout "
         "are refused."
     )
@@ -1815,6 +1961,7 @@ def _validate_command_contents(
     origin: Origin,
     path_violations: list[str] | None = None,
     display_partition: bool = False,
+    forwarded_scratch_suffix: int = 0,
 ) -> None:
     for raw_windows in WINDOWS_PATH_RE.findall(command):
         if _windows_path_is_exempt(command, raw_windows, origin):
@@ -1838,8 +1985,13 @@ def _validate_command_contents(
         ):
             ordinary_clauses.append(clause)
 
+    # A verified forwarded suffix belongs to the single frozen script argv; it
+    # never applies to a command that splits into several clauses.
+    suffix = forwarded_scratch_suffix if len(clauses) == 1 else 0
     for clause in ordinary_clauses:
-        for raw_path, role in _path_roles(clause, display_partition=display_partition):
+        for raw_path, role in _path_roles(
+            clause, display_partition=display_partition, forwarded_scratch_suffix=suffix
+        ):
             _check_path_role(
                 raw_path,
                 role,
@@ -1958,12 +2110,15 @@ def _validate_single_command(
     origin: Origin,
     path_violations: list[str] | None = None,
     display_partition: bool = False,
+    forwarded_scratch_suffix: int = 0,
 ) -> None:
     if not _validate_managed_command(
         command, assigned=assigned, origin=origin, path_violations=path_violations, display_partition=display_partition
     ):
         _validate_command_contents(
-            command, assigned=assigned, origin=origin, path_violations=path_violations, display_partition=display_partition
+            command, assigned=assigned, origin=origin, path_violations=path_violations,
+            display_partition=display_partition,
+            forwarded_scratch_suffix=forwarded_scratch_suffix,
         )
 
 
@@ -2143,7 +2298,10 @@ def command_is_admissible_evidence(
     if violations is None or violations:
         return False
     if executed_argv:
-        executed = _command_path_violations(executed_argv, assigned_workdir=assigned_workdir)
+        executed = _command_path_violations(
+            executed_argv, assigned_workdir=assigned_workdir,
+            forwarded_scratch_suffix=_verified_forwarded_scratch_suffix(argv, executed_argv),
+        )
         return executed is not None and not executed
     return True
 
@@ -2165,7 +2323,10 @@ def command_targets_outside_workdir(
     ``executed_argv`` is supplied it is the argv judged (#1294).
     """
     judged = executed_argv if executed_argv else argv
-    log = _command_path_violations(judged, assigned_workdir=assigned_workdir)
+    log = _command_path_violations(
+        judged, assigned_workdir=assigned_workdir,
+        forwarded_scratch_suffix=_verified_forwarded_scratch_suffix(argv, executed_argv),
+    )
     if not isinstance(log, _PathLog) or not log:
         return False
     command = judged if isinstance(judged, str) else shlex.join(_argv_tokens(judged))
@@ -2447,8 +2608,13 @@ def _command_path_violations(
     argv: Sequence[str] | str,
     *,
     assigned_workdir: Path,
+    forwarded_scratch_suffix: int = 0,
 ) -> "_PathLog | None":
-    """Out-of-checkout paths in ``argv``, or ``None`` when unvalidatable."""
+    """Out-of-checkout paths in ``argv``, or ``None`` when unvalidatable.
+
+    ``forwarded_scratch_suffix`` comes only from
+    :func:`_verified_forwarded_scratch_suffix` for a frozen package-script argv.
+    """
     command = argv if isinstance(argv, str) else shlex.join(str(item) for item in argv)
     if not command.strip():
         return None
@@ -2459,6 +2625,7 @@ def _command_path_violations(
             assigned=_canonical(assigned_workdir),
             origin="structured",
             path_violations=violations,
+            forwarded_scratch_suffix=forwarded_scratch_suffix,
         )
     except AgentLoopError:
         return None
@@ -2484,8 +2651,9 @@ def validate_test_observation_citations_within_workdir(
         )
     except AgentLoopError as exc:
         raise ReportWorkdirRefusal(
-            "Receipt citations must be admissible checkout evidence; scratch-input "
-            "display acceptance grants no receipt authority. Supply admissible replacement "
+            "Receipt citations must be admissible checkout evidence; only generic "
+            "scratch inputs on commands other than an npm-forwarded script option remain "
+            "display-only and grant no receipt authority. Supply admissible replacement "
             "evidence without hiding failing observations. " + str(exc)
         ) from exc
 

@@ -46,6 +46,7 @@ from .salvage import (
     SalvageArtifacts,
     SalvageContext,
     capture_salvage_artifacts,
+    describe_unpushed_preservation,
     post_salvage_comment,
 )
 from .transient import (
@@ -1400,6 +1401,7 @@ def _capture_failed_run_salvage_diagnostic(
             failure_reason=compacted_failure_reason,
             required_marker=marker_description,
             result=result,
+            base_branch=getattr(config, "base", None),
         )
     except (AgentLoopError, OSError) as exc:
         log(
@@ -1429,11 +1431,19 @@ def _capture_failed_run_salvage_diagnostic(
             if comment_posted
             else " No GitHub salvage comment was posted."
         )
+        unpushed_note = describe_unpushed_preservation(artifacts)
+        if unpushed_note:
+            unpushed_note = " " + unpushed_note
+        if artifacts.probe_error:
+            unpushed_note += (
+                f" The unpushed-commit probe failed ({artifacts.probe_error}); "
+                "committed work may be missing from the patch."
+            )
         return _PatchSalvageDiagnostic(
             artifacts=artifacts,
             line=(
                 "Implementation salvage artifacts were written to "
-                f"{artifacts.summary_path}; patch: {artifacts.patch_path}.{comment_note}"
+                f"{artifacts.summary_path}; patch: {artifacts.patch_path}.{unpushed_note}{comment_note}"
             ),
         )
 

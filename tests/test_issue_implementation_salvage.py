@@ -761,3 +761,80 @@ def test_recovery_selection_ignores_foreign_salvage_before_coder_prompt(
     if trusted_remote == "newer":
         assert "NEWER-TRUSTED-RECOVERY" in prompt
     assert "ignored loop record" in capsys.readouterr().err
+
+
+# --- #2255: invalid final response after a local commit ---
+
+from coding_review_agent_loop.salvage import latest_salvage_context  # noqa: E402
+from coding_review_agent_loop.github import IssueComment  # noqa: E402
+import coding_review_agent_loop.workdirs as _workdirs  # noqa: E402
+from salvage_git_helpers import GitRunner, commit_change, make_issue_repo  # noqa: E402
+
+
+def _failed_run_2255(tmp_path, monkeypatch, runner, checkout):
+    config = make_config(tmp_path / "cfg", base="main", coder="codex")
+    monkeypatch.setattr(agent_failure, "active_workdir", lambda _config: checkout)
+    context = SalvageContext(
+        repo=config.repo, issue_number=2598, scope="issue-implementation", agent="codex",
+        run_id="run-2598",
+    )
+    diagnostic = agent_failure._capture_failed_run_salvage_diagnostic(
+        runner=runner, config=config, agent_name="codex", salvage_context=context,
+        operation_description="issue implementation", failure_category="invalid-response",
+        failure_reason="Coder reported a test command outside the checkout",
+        classification_text="", marker_description="structured issue_implementation",
+        result=None,
+    )
+    return config, diagnostic
+
+
+def test_invalid_response_with_local_commit_is_salvaged_for_resume(tmp_path, monkeypatch):
+    checkout = make_issue_repo(tmp_path / "repo", branch="issue-2598-fitted-closing-evidence")
+    sha = commit_change(checkout, "new\n", "Fitted closing evidence")
+    runner = GitRunner()
+
+    config, diagnostic = _failed_run_2255(tmp_path, monkeypatch, runner, checkout)
+
+    assert diagnostic.artifacts is not None
+    assert "no tracked/staged" not in diagnostic.line
+    assert (
+        "1 unpushed commit(s) ahead of main on issue-2598-fitted-closing-evidence were preserved"
+        in diagnostic.line
+    )
+    assert "A GitHub salvage comment was posted to issue #2598." in diagnostic.line
+    assert diagnostic.artifacts.bundle_path.is_file()
+    assert "+new" in diagnostic.artifacts.patch_path.read_text(encoding="utf-8")
+    # The breadcrumb reaches the existing resume path on a fresh host.
+    comments = [
+        IssueComment(author="bot", created_at=raw["createdAt"], body=raw["body"])
+        for raw in runner.issue_comments
+    ]
+    resumed = latest_salvage_context(
+        tmp_path / "fresh-logs", comments, repo=config.repo, issue_number=2598,
+        scope="issue-implementation",
+    )
+    assert resumed is not None
+    assert sha[:12] in resumed and "Fitted closing evidence" in resumed
+    assert str(diagnostic.artifacts.bundle_path) in resumed
+    # And to the local record on the same host.
+    local = latest_salvage_context(
+        config.log_dir, [], repo=config.repo, issue_number=2598, scope="issue-implementation",
+    )
+    assert sha[:12] in local
+    # The coder's commit was not pushed.
+    assert not any(call[1] == "push" for call in runner.git_calls)
+
+
+def test_invalid_response_probe_failure_reports_capture_failure_not_no_diff(tmp_path, monkeypatch):
+    checkout = make_issue_repo(tmp_path / "repo")
+    commit_change(checkout, "new\n", "Committed work")
+
+    _config, diagnostic = _failed_run_2255(
+        tmp_path, monkeypatch, GitRunner(fail_git=("log",)), checkout
+    )
+
+    assert diagnostic.artifacts is None
+    assert "capture failed" in diagnostic.line
+    assert "could not determine whether unpushed commits exist" in diagnostic.line
+    assert "preserving the original agent failure" in diagnostic.line
+    assert "no tracked/staged" not in diagnostic.line
