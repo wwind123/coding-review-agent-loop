@@ -583,17 +583,17 @@ recovery still requires the original host-local spool.
 Resume reconstructs state from recorded evidence and then checks it against the
 live PR, issue, plan, requirements, and policy. GitHub metadata is durable but
 not a blanket authorization token. A lost local response or uncommitted patch
-cannot necessarily be recovered from GitHub alone. Default managed checkouts are
-removed at run end. Before terminal implementation
-reporting, valid no-PR stops capture tracked/staged changes through the existing
-salvage mechanism. Task blocking and terminal clarification stops save local-only salvage;
+may not be recoverable from GitHub alone. Managed checkouts are removed at run
+end. Before terminal reporting, valid no-PR stops capture tracked/staged changes and unpushed commits
+ahead of the base (#2255: merge-base patch, host-local bundle, bounded breadcrumb
+metadata). A failed commit probe on a clean tree fails capture, never no-diff.
+Task blocking and terminal clarification stops save local-only salvage;
 answered clarification continues without capture. Capture/publication errors are
-additive diagnostics and preserve the original terminal reason. Valid terminal
-categories use the existing metadata field and breadcrumb schema, while historical
-failed-acquisition records retain their failure semantics.
+additive and preserve the terminal reason. Valid terminal categories reuse the
+metadata field and breadcrumb schema; historical failed-acquisition records keep
+failure semantics.
 
-Terminal diagnostics retain the coder's concise reason before additive local
-salvage details, including when committed work leaves no tracked/staged diff.
+Terminal diagnostics keep the coder's concise reason before salvage details.
 The shared terminal-response diagnostic helper labels a clearly supplied
 same-repository PR as reported and unverified; it does not scan quoted issue
 history or accept invalid, conflicting or foreign-repository identities.
@@ -611,7 +611,7 @@ terminal context, and structured responses for other roles cannot become legacy
 coder prose through a blocking footer. A structured implementation's blocking state alone is insufficient
 to identify a terminal stop because successful PR envelopes use that state too.
 These diagnostics do not authenticate or adopt a PR, publish a handoff, start
-review/CI/merge, change retry allowances, or extend persisted salvage schemas.
+review/CI/merge, change retry allowances, or bump the salvage schema version.
 
 Untracked contents are intentionally excluded; intended new files must be staged
 before required tests. Default relative artifact directories are isolated per run.

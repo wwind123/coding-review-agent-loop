@@ -2475,3 +2475,224 @@ def test_bare_tmp_socket_is_refused_with_scratch_pointer(tmp_path, scratch_2236)
         assert "--fixture script must stay a tracked file inside the checkout" in message
     assert str(strict.value).startswith("Coder reported tests from outside the assigned checkout: '/tmp/x.sock'")
     assert str(display.value).startswith("Coder reported a test command that names a path outside the assigned checkout")
+
+
+# --- #2255: confined scratch values of output-only and npm-forwarded options ---
+
+
+def _scratch_setup_2255(tmp_path, monkeypatch):
+    root = tmp_path / "scratch-root"
+    (root / "scratch").mkdir(parents=True)
+    monkeypatch.setattr(workdir_guard, "scratch_root", lambda: root)
+    checkout = tmp_path / "checkout"
+    (checkout / "tests").mkdir(parents=True)
+    return root / "scratch", checkout
+
+
+def _strict_accepts(command, checkout):
+    try:
+        validate_test_commands_within_workdir([command], assigned_workdir=checkout)
+    except workdir_guard.AgentLoopError:
+        return False
+    return True
+
+
+def _partition(command, checkout):
+    try:
+        return workdir_guard.partition_reported_tests_by_workdir([command], assigned_workdir=checkout)
+    except workdir_guard.AgentLoopError:
+        return None
+
+
+def test_issue_2598_basetemp_scratch_command_passes_both_validators(tmp_path, monkeypatch):
+    scratch, checkout = _scratch_setup_2255(tmp_path, monkeypatch)
+    command = (
+        ".venv/bin/python -m pytest tests/test_dev_resummarize.py -q -n 0 "
+        f"--basetemp {scratch}/issue-2598-398661/dev"
+    )
+
+    validate_test_commands_within_workdir([command], assigned_workdir=checkout)
+    partition = workdir_guard.partition_reported_tests_by_workdir([command], assigned_workdir=checkout)
+
+    assert partition.in_checkout == (command,)
+    assert partition.out_of_checkout == ()
+    assert workdir_guard.command_is_admissible_evidence(command, assigned_workdir=checkout)
+    assert not workdir_guard.command_targets_outside_workdir(command, assigned_workdir=checkout)
+
+
+@pytest.mark.parametrize("option", ["--junitxml", "--junit-xml", "--cache-dir", "--html", "--log-file", "--basetemp"])
+@pytest.mark.parametrize("equals", [False, True])
+def test_scratch_output_options_pass_both_validators(tmp_path, monkeypatch, option, equals):
+    scratch, checkout = _scratch_setup_2255(tmp_path, monkeypatch)
+    value = f"{scratch}/sub/out"
+    spelled = f"{option}={value}" if equals else f"{option} {value}"
+    command = f"python -m pytest tests -q {spelled}"
+
+    assert _strict_accepts(command, checkout)
+    assert _partition(command, checkout).in_checkout == (command,)
+
+
+def test_scratch_basetemp_with_real_outside_target_is_refused(tmp_path, monkeypatch):
+    scratch, checkout = _scratch_setup_2255(tmp_path, monkeypatch)
+    outside = tmp_path / "baseline" / "tests"
+    mixed = f"python -m pytest tests {outside} --basetemp {scratch}/b"
+    only_outside = f"python -m pytest {outside} --basetemp {scratch}/b"
+
+    assert not _strict_accepts(mixed, checkout)
+    assert _partition(mixed, checkout) is None
+    assert not workdir_guard.command_is_admissible_evidence(mixed, assigned_workdir=checkout)
+    assert not _strict_accepts(only_outside, checkout)
+    partition = _partition(only_outside, checkout)
+    assert partition is not None
+    assert partition.in_checkout == ()
+    assert partition.out_of_checkout == (only_outside,)
+
+
+def test_basetemp_outside_or_escaping_scratch_is_refused(tmp_path, monkeypatch):
+    scratch, checkout = _scratch_setup_2255(tmp_path, monkeypatch)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    link = scratch / "escape-link"
+    link.symlink_to(elsewhere, target_is_directory=True)
+    for value in (str(tmp_path / "other"), f"{scratch}/../x", f"{link}/inner", "/tmp/not-scratch"):
+        command = f"python -m pytest tests --basetemp {value}"
+        assert not _strict_accepts(command, checkout), value
+        assert not workdir_guard.command_is_admissible_evidence(command, assigned_workdir=checkout)
+
+
+@pytest.mark.parametrize(
+    "spelled",
+    ["-c {v}/pytest.ini", "--confcutdir {v}", "--rootdir {v}", "--ignore {v}/x",
+     "--rootdir={v}", "--confcutdir={v}"],
+)
+def test_config_options_with_scratch_values_stay_guarded(tmp_path, monkeypatch, spelled):
+    scratch, checkout = _scratch_setup_2255(tmp_path, monkeypatch)
+    command = "python -m pytest tests " + spelled.format(v=f"{scratch}/cfg")
+
+    assert not _strict_accepts(command, checkout)
+    assert _partition(command, checkout) is None
+
+
+@pytest.mark.parametrize("equals", [False, True])
+def test_npm_forwarded_scratch_option_passes_both_validators(tmp_path, monkeypatch, equals):
+    scratch, checkout = _scratch_setup_2255(tmp_path, monkeypatch)
+    value = f"{scratch}/p"
+    command = f"npm run e2e -- --panel={value}" if equals else f"npm run e2e -- --panel {value}"
+
+    assert _strict_accepts(command, checkout)
+    assert _partition(command, checkout).in_checkout == (command,)
+
+
+@pytest.mark.parametrize(
+    "command_template",
+    ["npm run e2e -- --config {v}/c.json", "npm run e2e -- --config={v}/c.json",
+     "npm run e2e -- -- {v}/p", "npm run e2e -- --require {v}/hook.cjs"],
+)
+def test_npm_forwarded_config_positional_and_program_values_stay_guarded(
+    tmp_path, monkeypatch, command_template
+):
+    scratch, checkout = _scratch_setup_2255(tmp_path, monkeypatch)
+    command = command_template.format(v=scratch)
+
+    assert not _strict_accepts(command, checkout)
+    if "--require" not in command:
+        assert _partition(command, checkout) is None
+
+
+def test_generic_option_on_non_npm_command_stays_display_only(tmp_path, monkeypatch):
+    scratch, checkout = _scratch_setup_2255(tmp_path, monkeypatch)
+    command = f"node --test --panel {scratch}/p tests/t.js"
+
+    assert not _strict_accepts(command, checkout)
+    assert _partition(command, checkout).in_checkout == (command,)
+    assert not workdir_guard.command_is_admissible_evidence(command, assigned_workdir=checkout)
+
+
+def _write_package_2255(checkout, body):
+    import json as _json
+
+    (checkout / "package.json").write_text(_json.dumps({"scripts": {"e2e": body}}), encoding="utf-8")
+
+
+def _frozen(command, checkout):
+    resolution = runtime.resolve_package_script(shlex.split(command), cwd=checkout)
+    assert isinstance(resolution, runtime.PackageScriptResolution)
+    return resolution.executed_argv
+
+
+@pytest.mark.parametrize("equals", [False, True])
+def test_frozen_package_script_argv_admits_verified_forwarded_scratch_suffix(
+    tmp_path, monkeypatch, equals
+):
+    scratch, checkout = _scratch_setup_2255(tmp_path, monkeypatch)
+    _write_package_2255(checkout, "node --test tests/test_capture.js")
+    value = f"{scratch}/p"
+    command = f"npm run e2e -- --panel={value}" if equals else f"npm run e2e -- --panel {value}"
+    executed = _frozen(command, checkout)
+
+    assert executed[:3] == ("node", "--test", "tests/test_capture.js")
+    assert workdir_guard.command_is_admissible_evidence(
+        command, assigned_workdir=checkout, executed_argv=executed
+    )
+    assert not workdir_guard.command_targets_outside_workdir(
+        command, assigned_workdir=checkout, executed_argv=executed
+    )
+    wrapped = f"agent-loop run-tests -- {command}"
+    assert workdir_guard.command_is_admissible_evidence(
+        wrapped, assigned_workdir=checkout, executed_argv=executed
+    )
+    if not equals:
+        # Without the reported npm argv, the same frozen tokens are a generic
+        # option on a directly invoked command: strict-refused.
+        assert not workdir_guard.command_is_admissible_evidence(
+            list(executed), assigned_workdir=checkout
+        )
+
+
+@pytest.mark.parametrize(
+    "body",
+    ["node --test tests/test_capture.js --panel /tmp/not-scratch",
+     "node --test /tmp/outside/test_capture.js"],
+)
+def test_frozen_argv_never_exempts_script_body_tokens(tmp_path, monkeypatch, body):
+    scratch, checkout = _scratch_setup_2255(tmp_path, monkeypatch)
+    _write_package_2255(checkout, body)
+    command = f"npm run e2e -- --panel {scratch}/p"
+    executed = _frozen(command, checkout)
+
+    assert not workdir_guard.command_is_admissible_evidence(
+        command, assigned_workdir=checkout, executed_argv=executed
+    )
+
+
+def test_frozen_argv_scratch_in_body_not_forwarded_is_refused(tmp_path, monkeypatch):
+    scratch, checkout = _scratch_setup_2255(tmp_path, monkeypatch)
+    _write_package_2255(checkout, f"node --test tests/test_capture.js --panel {scratch}/body")
+    command = f"npm run e2e -- --panel {scratch}/p"
+    executed = _frozen(command, checkout)
+
+    assert not workdir_guard.command_is_admissible_evidence(
+        command, assigned_workdir=checkout, executed_argv=executed
+    )
+
+
+def test_frozen_argv_with_mismatched_suffix_gets_no_exemption(tmp_path, monkeypatch):
+    scratch, checkout = _scratch_setup_2255(tmp_path, monkeypatch)
+    command = f"npm run e2e -- --panel {scratch}/p"
+    mismatched = ("node", "--test", "tests/test_capture.js", "--panel", f"{scratch}/other")
+
+    assert workdir_guard._verified_forwarded_scratch_suffix(command, mismatched) == 0
+    assert not workdir_guard.command_is_admissible_evidence(
+        command, assigned_workdir=checkout, executed_argv=mismatched
+    )
+
+
+def test_frozen_argv_forwarded_config_is_refused(tmp_path, monkeypatch):
+    scratch, checkout = _scratch_setup_2255(tmp_path, monkeypatch)
+    _write_package_2255(checkout, "node --test tests/test_capture.js")
+    command = f"npm run e2e -- --panel {scratch}/p --config {scratch}/c.json"
+    executed = _frozen(command, checkout)
+
+    assert not workdir_guard.command_is_admissible_evidence(
+        command, assigned_workdir=checkout, executed_argv=executed
+    )

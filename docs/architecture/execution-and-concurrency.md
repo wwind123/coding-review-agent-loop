@@ -656,13 +656,12 @@ forms, including managed wrappers and nested shells. Traversal and symlink
 escapes fail closed; repository stores and run checkouts under the shared root
 are excluded. Each occurrence is checked: targets, operands after `--`, programs,
 working directories, and execution-affecting config/ignore options retain their
-guards. Fresh handoffs and resumed reviewer context share this display policy.
-It grants no receipt or matrix authority. Strict citations, freeform reports,
-and failure reconciliation retain their existing checkout requirements.
-Generic equals-form values such as `--junitxml=/tmp/report.xml` and
-`--basetemp=/tmp/pytest` retain their prior classification; the display policy
-does not turn them into execution inputs. Known config and ignore option values
-remain guarded in both separate and equals forms.
+guards. Fresh handoffs and resumed reviewer context share this display policy,
+which grants generic options no receipt or matrix authority. Confined values of
+`--basetemp`, `--junitxml`, `--junit-xml`, `--cache-dir`, `--html`, `--log-file`
+and of long options that `npm run NAME --` forwards are strictly admissible too
+(#2255); frozen script argv exempts only the exactly matching forwarded suffix.
+Config and ignore values stay guarded in both forms.
 
 Report guards, protocol receipt matching and receipt rendering share the strict
 `test_runtime.py` managed wrapper grammar (#1768). Rendering projects original

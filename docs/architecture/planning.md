@@ -282,8 +282,10 @@ re-ask quotes the refusal and asks the coder to resubmit a corrected `tests_run`
 `test_observations` left alone). A refused receipt citation stays
 `report-workdir` and keeps the citation wording; it is a fresh-evidence cause,
 while the `tests_run` correction is resend-only and keeps the active catalog.
-Both spend the shared two-re-ask budget. A scratch-input receipt remains inadmissible:
-feedback requests admissible replacement evidence without hiding failures.
+Both spend the shared two-re-ask budget. A generic scratch-input receipt remains inadmissible:
+feedback requests admissible replacement evidence without hiding failures. Confined
+scratch values of known output-only options and npm-forwarded script options are
+admissible (#2255).
 The report, citation and receipt-admission guards share output-destination
 interpretation: explicit long output options may point outside the checkout.
 For recognized `npm run NAME --` and `npm run-script NAME --` commands, the

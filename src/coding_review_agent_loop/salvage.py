@@ -75,6 +75,22 @@ class SalvageArtifacts:
     summary_path: Path
     metadata_path: Path
     summary: str
+    # Unpushed-commit capture (#2255).  Defaults keep legacy constructors valid.
+    base_branch: str | None = None
+    branch: str | None = None
+    diff_base: str | None = None
+    unpushed_commits: tuple[tuple[str, str], ...] = ()
+    unpushed_commits_path: Path | None = None
+    bundle_path: Path | None = None
+    bundle_error: str | None = None
+    probe_error: str | None = None
+
+
+@dataclass(frozen=True)
+class _UnpushedProbe:
+    base_ref: str
+    diff_base: str | None
+    commits: tuple[tuple[str, str], ...]
 
 
 class SalvageCaptureError(AgentLoopError):
@@ -119,6 +135,111 @@ def _required_git_output(
     return result.stdout
 
 
+def _git_probe(runner: Runner, checkout: Path, args: tuple[str, ...]):
+    """Run one read-only probe; runner exceptions become a capture error."""
+    try:
+        return runner.run(("git", *args), cwd=checkout, check=False)
+    except AgentLoopError as exc:
+        raise SalvageCaptureError(f"git {' '.join(args)} could not run: {exc}") from exc
+
+
+def _current_branch(runner: Runner, checkout: Path) -> str | None:
+    try:
+        result = runner.run(("git", "rev-parse", "--abbrev-ref", "HEAD"), cwd=checkout, check=False)
+    except AgentLoopError:
+        return None
+    branch = (result.stdout or "").strip()
+    return branch if result.returncode == 0 and branch else None
+
+
+def _probe_unpushed_commits(runner: Runner, checkout: Path, base_branch: str) -> _UnpushedProbe:
+    """List commits on HEAD that are ahead of the base and on no remote-tracking ref.
+
+    Raises :class:`SalvageCaptureError` when any step cannot be determined, so
+    a caller never mistakes an unknown state for "no unpushed commits".
+    """
+    base_ref: str | None = None
+    for candidate in (f"refs/remotes/origin/{base_branch}", f"refs/heads/{base_branch}"):
+        # Judge by exit code: an empty stdout with exit 0 is still a match.
+        result = _git_probe(runner, checkout, ("rev-parse", "--verify", "--quiet", f"{candidate}^{{commit}}"))
+        if result.returncode == 0:
+            base_ref = candidate
+            break
+    if base_ref is None:
+        raise SalvageCaptureError(f"base branch {base_branch!r} has no local or origin ref")
+    # Explicit ``^<base_ref>`` keeps the base negative however later arguments
+    # are edited; ``--not --remotes`` excludes everything already pushed.
+    listed = _git_probe(
+        runner, checkout,
+        ("log", "--reverse", "--no-decorate", "--format=%H%x09%s",
+         "HEAD", f"^{base_ref}", "--not", "--remotes"),
+    )
+    if listed.returncode != 0:
+        details = (listed.stderr or listed.stdout or "").strip()
+        raise SalvageCaptureError(
+            f"listing unpushed commits failed (exit {listed.returncode}){': ' + details if details else ''}"
+        )
+    commits: list[tuple[str, str]] = []
+    for line in (listed.stdout or "").splitlines():
+        sha, _, subject = line.partition("\t")
+        if sha.strip():
+            commits.append((sha.strip(), subject))
+    if not commits:
+        return _UnpushedProbe(base_ref=base_ref, diff_base=None, commits=())
+    merge_base = _git_probe(runner, checkout, ("merge-base", "HEAD", base_ref))
+    diff_base = (merge_base.stdout or "").strip() if merge_base.returncode == 0 else ""
+    if not diff_base:
+        parent = _git_probe(runner, checkout, ("rev-parse", "--verify", "--quiet", f"{commits[0][0]}^"))
+        diff_base = (parent.stdout or "").strip() if parent.returncode == 0 else ""
+    if not diff_base:
+        raise SalvageCaptureError(
+            f"could not find a diff base for {len(commits)} unpushed commit(s) ahead of {base_ref}"
+        )
+    return _UnpushedProbe(base_ref=base_ref, diff_base=diff_base, commits=tuple(commits))
+
+
+def _unpushed_section(
+    *,
+    base_branch: str | None,
+    branch: str | None,
+    diff_base: str | None,
+    commits: Sequence[tuple[str, str]],
+    commit_count: int,
+    bundle_location: str | None,
+    note: str | None = None,
+    heading: str = "## Unpushed Commits",
+) -> str:
+    """Shared rendering of unpushed-commit context for local and remote summaries."""
+    if not commit_count and not note:
+        return ""
+    lines = [
+        "",
+        heading,
+        "",
+        f"- Base branch: `{base_branch or 'unknown'}`",
+        f"- Branch: `{branch or 'unknown'}`",
+    ]
+    if commit_count:
+        lines.append(f"- Diff base: `{diff_base or 'unknown'}`")
+        lines.append(
+            f"- {commit_count} unpushed commit(s) ahead of `{base_branch or 'base'}` "
+            "(committed locally, never pushed):"
+        )
+        for sha, subject in commits:
+            lines.append(f"  - `{sha[:12]}` {subject}")
+        if len(commits) < commit_count:
+            lines.append(f"  - ... {commit_count - len(commits)} more not listed")
+    if bundle_location:
+        lines.append(
+            f"- Host-local bundle (exists only on the machine that produced this attempt): "
+            f"`{bundle_location}`; recover with `git fetch {bundle_location} HEAD` "
+            "and inspect `FETCH_HEAD`."
+        )
+    if note:
+        lines.append(f"- Note: {note}")
+    return "\n".join(lines) + "\n"
+
+
 def _best_effort_diff_check(runner: Runner, checkout: Path) -> tuple[str, int | None]:
     try:
         result = runner.run(("git", "diff", "--check"), cwd=checkout, check=False)
@@ -160,6 +281,8 @@ def _summary_text(
     result: AgentResult | None,
     status_text: str,
     diff_check_returncode: int | None,
+    diff_base_label: str = "HEAD",
+    unpushed_section: str = "",
 ) -> str:
     response_file_missing = result is None or result.response_file_text is None
     response_status = (
@@ -184,7 +307,7 @@ def _summary_text(
     if any(line.startswith("??") for line in status_text.splitlines()):
         untracked_note = (
             "\n- Untracked files appear in `changed-files.txt`; `partial.patch` "
-            "contains only `git diff HEAD --binary` output."
+            f"contains only `git diff {diff_base_label} --binary` output."
         )
     approved_hash_line = (
         f"\n- Approved plan hash: `{context.approved_plan_hash}`"
@@ -222,7 +345,7 @@ applicable.
 - Diff stat: `{diff_stat_path}`
 - Diff check: `{diff_check_path}`
 - Metadata: `{metadata_path}`
-"""
+{unpushed_section}"""
 
 
 def capture_salvage_artifacts(
@@ -235,33 +358,67 @@ def capture_salvage_artifacts(
     failure_reason: str,
     required_marker: str,
     result: AgentResult | None,
+    base_branch: str | None = None,
 ) -> SalvageArtifacts | None:
     """Capture cheap local diagnostics for a failed mutating implementation run.
 
-    Returns None when the checkout has no tracked/staged diff against HEAD. This
-    intentionally avoids turning untracked-only work into a misleading patch.
+    With ``base_branch``, commits on HEAD that are ahead of the base and on no
+    remote-tracking ref are preserved too (#2255): the patch is taken against
+    the merge-base, and a host-local bundle plus commit list are written.
+
+    Returns None only when the checkout has no tracked/staged diff against HEAD
+    and (when probed) zero unpushed commits were verified.  This intentionally
+    avoids turning untracked-only work into a misleading patch.  A failed
+    commit probe with a clean tree raises :class:`SalvageCaptureError`; it is
+    never reported as "no diff".
     """
 
-    diff_text = _required_git_output(
+    head_diff_text = _required_git_output(
         runner,
         checkout,
         ("diff", "HEAD", "--binary"),
         label="partial patch",
     )
-    if not diff_text.strip():
+    probe: _UnpushedProbe | None = None
+    probe_error: str | None = None
+    branch: str | None = None
+    if base_branch:
+        branch = _current_branch(runner, checkout)
+        try:
+            probe = _probe_unpushed_commits(runner, checkout, base_branch)
+        except SalvageCaptureError as exc:
+            probe_error = str(exc)
+        if probe_error is not None and not head_diff_text.strip():
+            raise SalvageCaptureError(
+                f"could not determine whether unpushed commits exist on {branch or 'HEAD'} "
+                f"({probe_error}); committed work may be missing"
+            )
+    commits = probe.commits if probe is not None else ()
+    if not commits and not head_diff_text.strip():
         return None
 
+    diff_base = probe.diff_base if probe is not None and commits else None
+    diff_ref = diff_base or "HEAD"
+    if diff_base:
+        diff_text = _required_git_output(
+            runner, checkout, ("diff", diff_base, "--binary"), label="base-relative patch",
+        )
+        diff_stat_text = _required_git_output(
+            runner, checkout, ("diff", "--stat", diff_base), label="diff stat",
+        )
+    else:
+        diff_text = head_diff_text
+        diff_stat_text = _required_git_output(
+            runner,
+            checkout,
+            ("diff", "--stat", "HEAD"),
+            label="diff stat",
+        )
     status_text = _required_git_output(
         runner,
         checkout,
         ("status", "--short"),
         label="changed file status",
-    )
-    diff_stat_text = _required_git_output(
-        runner,
-        checkout,
-        ("diff", "--stat", "HEAD"),
-        label="diff stat",
     )
     diff_check_text, diff_check_returncode = _best_effort_diff_check(runner, checkout)
 
@@ -284,6 +441,50 @@ def capture_salvage_artifacts(
     _write_text(diff_stat_path, diff_stat_text or "(no diff stat output)\n")
     _write_text(diff_check_path, diff_check_text)
 
+    unpushed_commits_path: Path | None = None
+    bundle_path: Path | None = None
+    bundle_error: str | None = None
+    if commits and diff_base:
+        unpushed_commits_path = artifacts_dir / "unpushed-commits.txt"
+        _write_text(
+            unpushed_commits_path,
+            "\n".join(f"{sha} {subject}" for sha, subject in commits),
+        )
+        candidate = artifacts_dir / "unpushed.bundle"
+        try:
+            _required_git_output(
+                runner, checkout, ("bundle", "create", str(candidate), f"{diff_base}..HEAD"),
+                label="unpushed-commit bundle",
+            )
+            bundle_path = candidate
+        except AgentLoopError as exc:
+            if not diff_text.strip():
+                # Neither a patch nor a bundle would preserve the commits.
+                raise SalvageCaptureError(
+                    f"{len(commits)} unpushed commit(s) were found but could not be preserved: {exc}"
+                ) from exc
+            bundle_error = str(exc)
+
+    notes: list[str] = []
+    if probe_error is not None:
+        notes.append(
+            f"The unpushed-commit probe failed ({probe_error}); committed work may be missing "
+            "from this patch, which contains only the working-tree diff against HEAD."
+        )
+    if bundle_error is not None:
+        notes.append(f"The bundle could not be written ({bundle_error}); use the patch.")
+    if commits and not diff_text.strip():
+        notes.append("The unpushed commits have an empty net diff against the base; use the bundle.")
+    unpushed_section = _unpushed_section(
+        base_branch=base_branch,
+        branch=branch,
+        diff_base=diff_base,
+        commits=commits,
+        commit_count=len(commits),
+        bundle_location=str(bundle_path) if bundle_path is not None else None,
+        note=" ".join(notes) or None,
+    )
+
     summary = _summary_text(
         context=context,
         artifacts_dir=artifacts_dir,
@@ -298,6 +499,8 @@ def capture_salvage_artifacts(
         result=result,
         status_text=status_text,
         diff_check_returncode=diff_check_returncode,
+        diff_base_label=diff_ref,
+        unpushed_section=unpushed_section,
     )
     _write_text(summary_path, summary)
 
@@ -325,6 +528,18 @@ def capture_salvage_artifacts(
         "diff_check_returncode": diff_check_returncode,
         "summary": str(summary_path),
     }
+    if base_branch:
+        metadata.update({
+            "base_branch": base_branch,
+            "branch": branch,
+            "diff_base": diff_base,
+            "unpushed_commits": [{"sha": sha, "subject": subject} for sha, subject in commits],
+            "unpushed_commit_count": len(commits),
+            "unpushed_commits_file": None if unpushed_commits_path is None else str(unpushed_commits_path),
+            "bundle": None if bundle_path is None else str(bundle_path),
+            "bundle_error": bundle_error,
+            "unpushed_probe_error": probe_error,
+        })
     metadata_path.write_text(json.dumps(metadata, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
     return SalvageArtifacts(
@@ -336,6 +551,26 @@ def capture_salvage_artifacts(
         summary_path=summary_path,
         metadata_path=metadata_path,
         summary=summary,
+        base_branch=base_branch,
+        branch=branch,
+        diff_base=diff_base,
+        unpushed_commits=commits,
+        unpushed_commits_path=unpushed_commits_path,
+        bundle_path=bundle_path,
+        bundle_error=bundle_error,
+        probe_error=probe_error,
+    )
+
+
+def describe_unpushed_preservation(artifacts: SalvageArtifacts) -> str:
+    """One-line operator wording for preserved unpushed commits, or ''."""
+    if not artifacts.unpushed_commits:
+        return ""
+    bundle = f"; bundle: {artifacts.bundle_path}" if artifacts.bundle_path is not None else ""
+    return (
+        f"{len(artifacts.unpushed_commits)} unpushed commit(s) ahead of "
+        f"{artifacts.base_branch or 'the base'} on {artifacts.branch or 'the issue branch'} "
+        f"were preserved; patch: {artifacts.patch_path}{bundle}."
     )
 
 
@@ -345,6 +580,15 @@ def format_salvage_artifacts_for_error(artifacts: SalvageArtifacts) -> str:
         f"- directory: {artifacts.directory}\n"
         f"- summary: {artifacts.summary_path}\n"
         f"- patch: {artifacts.patch_path}"
+        + (f"\n- bundle: {artifacts.bundle_path}" if artifacts.bundle_path is not None else "")
+        + (
+            f"\n- {describe_unpushed_preservation(artifacts)}"
+            if artifacts.unpushed_commits else ""
+        )
+        + (
+            f"\n- unpushed-commit probe failed: {artifacts.probe_error}; committed work may be missing"
+            if artifacts.probe_error else ""
+        )
     )
 
 
@@ -368,6 +612,7 @@ def capture_terminal_salvage(
             runner, checkout=active_workdir(config), log_dir=config.log_dir,
             context=context, failure_category=VALID_TERMINAL_CATEGORY,
             failure_reason=reason, required_marker="", result=None,
+            base_branch=getattr(config, "base", None),
         )
         if artifacts is None:
             diagnostic = (
@@ -594,7 +839,38 @@ def _build_salvage_payload(
     }
     if included_patch_text is not None:
         payload["patch_text"] = included_patch_text
+    if artifacts.base_branch:
+        payload.update(_unpushed_payload_fields(artifacts))
     return payload
+
+
+_MAX_PAYLOAD_COMMITS = 50
+
+
+def _unpushed_payload_fields(artifacts: SalvageArtifacts) -> dict[str, object]:
+    """Bounded optional breadcrumb fields; the bundle itself is never uploaded."""
+    fields: dict[str, object] = {
+        "base_branch": artifacts.base_branch,
+        "branch": artifacts.branch,
+        "diff_base": artifacts.diff_base,
+        "unpushed_commit_count": len(artifacts.unpushed_commits),
+        "bundle_location": None if artifacts.bundle_path is None else str(artifacts.bundle_path),
+    }
+    entries = [
+        {"sha": sha, "subject": _truncate_field(subject, max_lines=1, max_chars=200)}
+        for sha, subject in artifacts.unpushed_commits[:_MAX_PAYLOAD_COMMITS]
+    ]
+    if any(_patch_secret_scan_flagged(entry["subject"]) for entry in entries):
+        fields["unpushed_commits"] = []
+        fields["unpushed_commits_note"] = (
+            "Commit subjects were omitted because a secret scan flagged them; "
+            "see the host-local commit list."
+        )
+    else:
+        fields["unpushed_commits"] = entries
+    if artifacts.probe_error:
+        fields["unpushed_probe_error"] = _truncate_field(artifacts.probe_error, max_chars=500)
+    return fields
 
 
 def _render_salvage_comment_body(payload: dict[str, object]) -> str:
@@ -629,14 +905,34 @@ or machine) can recover partial context; do not auto-apply anything from it.
 - Failure category: `{payload['failure_category']}`
 - Failure reason: {payload['failure_reason']}
 - Local artifact directory (on the original run's machine): `{payload['local_directory']}`
-- {patch_note}
+- {patch_note}{_unpushed_comment_line(payload)}
 
 <!-- AGENT_SALVAGE: {_encode_json_payload(payload)} -->
 """
 
 
+def _unpushed_comment_line(payload: dict[str, object]) -> str:
+    count = payload.get("unpushed_commit_count")
+    if not isinstance(count, int) or count <= 0:
+        return ""
+    bundle = payload.get("bundle_location")
+    bundle_note = f" Host-local bundle: `{bundle}`." if bundle else ""
+    return (
+        f"\n- Unpushed commits: {count} commit(s) ahead of `{payload.get('base_branch')}` on "
+        f"`{payload.get('branch')}` were committed locally but never pushed.{bundle_note}"
+    )
+
+
 def _render_clamped_salvage_comment(payload: dict[str, object]) -> str:
     body = _render_salvage_comment_body(payload)
+    # Trim the commit list before the patch.
+    commits = payload.get("unpushed_commits")
+    if len(body) > _MAX_COMMENT_CHARS and isinstance(commits, list) and commits:
+        payload = dict(payload)
+        while len(body) > _MAX_COMMENT_CHARS and commits:
+            commits = commits[: len(commits) // 2]
+            payload["unpushed_commits"] = commits
+            body = _render_salvage_comment_body(payload)
     if len(body) > _MAX_COMMENT_CHARS and payload.get("patch_included"):
         payload = dict(payload)
         payload.pop("patch_text", None)
@@ -717,6 +1013,29 @@ class RemoteSalvageRecord:
     patch_exists: bool
     patch_included: bool
     patch_text: str | None
+    # Optional unpushed-commit metadata (#2255); absent on legacy breadcrumbs.
+    base_branch: str | None = None
+    branch: str | None = None
+    diff_base: str | None = None
+    unpushed_commits: tuple[tuple[str, str], ...] = ()
+    unpushed_commit_count: int = 0
+    bundle_location: str | None = None
+    unpushed_note: str | None = None
+
+
+def _optional_str(value: object) -> str | None:
+    return value if isinstance(value, str) and value else None
+
+
+def _parse_unpushed_commits(value: object) -> tuple[tuple[str, str], ...]:
+    if not isinstance(value, list):
+        return ()
+    commits: list[tuple[str, str]] = []
+    for entry in value[:_MAX_PAYLOAD_COMMITS]:
+        if isinstance(entry, dict) and isinstance(entry.get("sha"), str):
+            subject = entry.get("subject")
+            commits.append((entry["sha"], subject if isinstance(subject, str) else ""))
+    return tuple(commits)
 
 
 def _remote_payload_matches(
@@ -778,6 +1097,16 @@ def _record_from_payload(payload: dict[str, Any]) -> RemoteSalvageRecord | None:
         patch_exists=bool(payload.get("patch_exists", False)),
         patch_included=patch_included,
         patch_text=patch_text,
+        base_branch=_optional_str(payload.get("base_branch")),
+        branch=_optional_str(payload.get("branch")),
+        diff_base=_optional_str(payload.get("diff_base")),
+        unpushed_commits=_parse_unpushed_commits(payload.get("unpushed_commits")),
+        unpushed_commit_count=(
+            count if isinstance(count := payload.get("unpushed_commit_count"), int)
+            and not isinstance(count, bool) and count > 0 else 0
+        ),
+        bundle_location=_optional_str(payload.get("bundle_location")),
+        unpushed_note=_optional_str(payload.get("unpushed_commits_note")),
     )
 
 
@@ -862,7 +1191,16 @@ applicable.
 - Diff stat:
 
 {record.diff_stat}
-{patch_section}"""
+{patch_section}{_unpushed_section(
+        base_branch=record.base_branch,
+        branch=record.branch,
+        diff_base=record.diff_base,
+        commits=record.unpushed_commits,
+        commit_count=record.unpushed_commit_count,
+        bundle_location=record.bundle_location,
+        note=record.unpushed_note,
+        heading="## Unpushed Commits (from the original run; the bundle is host-local)",
+    ) if record.unpushed_commit_count else ""}"""
 
 
 def latest_salvage_context(
