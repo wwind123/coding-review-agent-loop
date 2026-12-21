@@ -72,11 +72,14 @@ DEFAULT_ANTIGRAVITY_QUOTA_SIGNATURES: tuple[str, ...] = (
 # legacy antigravity_model nor an explicit antigravity_models chain is given. Named
 # for discoverability/symmetry with DEFAULT_ANTIGRAVITY_QUOTA_SIGNATURES.
 DEFAULT_ANTIGRAVITY_MODELS: tuple[str, ...] = (
+    # Stable agy model ids, resolved to agy's current display labels through
+    # `agy models` before each dispatch (#2251): agy renames labels without
+    # notice ("Gemini 4 Hydrogen (High)" became "Gemini Hydrogen (High)").
     # agy retired Gemini 3.8 Flash (High) (#2233).
-    "Gemini 4 Hydrogen (High)",
+    "gemini-4-hydrogen-high",
     # Served on a quota separate from Gemini's, so it only runs when the Gemini
     # group cannot serve (#1236). Two reviewers may then share one model.
-    "Claude Opus 5.5 (Medium)",
+    "claude-opus-5-5-medium",
 )
 # How long an Antigravity quota group with no parsed reset is skipped (#1236).
 DEFAULT_ANTIGRAVITY_QUOTA_COOLDOWN_SECONDS = 600
@@ -393,6 +396,10 @@ class AgentLoopConfig:
     # request through agy's schema flags, set only by the validated-agent
     # entry point for an eligible turn (#2029). None disables schema mode.
     antigravity_structured_kind: str | None = None
+    # Invocation-scoped, internal (not a CLI flag): the value a validated
+    # Antigravity turn resolved for agy's --model from ``agy models`` (#2251).
+    # None makes the backend resolve the configured entry itself.
+    antigravity_model_argument: str | None = None
     # Opt-in bound (seconds) for waiting out a parsed quota reset (#1601);
     # None keeps the immediate QuotaResetExceededError stop.
     wait_for_quota_reset_seconds: int | None = None

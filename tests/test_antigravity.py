@@ -582,8 +582,8 @@ def test_config_from_args_antigravity_defaults(tmp_path):
     assert config.antigravity_cmd == "agy"
     assert config.antigravity_model is None
     assert config.antigravity_models == (
-        "Gemini 4 Hydrogen (High)",
-        "Claude Opus 5.5 (Medium)",
+        "gemini-4-hydrogen-high",
+        "claude-opus-5-5-medium",
     )
     assert config.antigravity_print_timeout_seconds == 600
     assert config.antigravity_quota_signatures == (
@@ -3637,3 +3637,92 @@ def test_role_policies_stay_distinct(tmp_path, monkeypatch):
     assert "--dangerously-skip-permissions" not in dedupe_args
     assert "--dangerously-skip-permissions" in coder_args
     assert _json.loads(settings_file.read_text(encoding="utf-8")) == {"existingKey": "existingValue"}
+
+
+# --- direct backend callers resolve ids and report unknown entries (#2251) -------
+
+_RENAMED_CATALOG = (
+    "gemini-4-hydrogen-high\tGemini Hydrogen (High)\n"
+    "gemini-4-neon-high\tGemini Neon (High)\n"
+    "claude-opus-5-5-medium\tClaude Opus 5.5 (Medium)\n"
+)
+_STALE = "Gemini 4 Hydrogen (High)"
+_CANDIDATE = "gemini-4-hydrogen-high = Gemini Hydrogen (High)"
+
+
+def _agy_models_used(runner):
+    return [c[c.index("--model") + 1] for c, _cwd in runner.commands
+            if c[:1] == ["agy"] and "--model" in c]
+
+
+def test_direct_backend_run_resolves_an_id_and_keeps_it_as_identity(tmp_path, agy_catalog_from_runner):
+    from coding_review_agent_loop.agents.antigravity import AntigravityBackend
+
+    (tmp_path / "antigravity").mkdir(parents=True, exist_ok=True)
+    runner = FakeRunner(
+        antigravity_catalog_outputs=[(_RENAMED_CATALOG, 0)], antigravity_outputs=[("answer", 0)],
+    )
+    config = make_config(tmp_path, antigravity_models=("gemini-4-hydrogen-high",))
+    result = AntigravityBackend().run(runner, config, "Review this PR.", run_id="run-1")
+    assert _agy_models_used(runner) == ["Gemini Hydrogen (High)"]
+    assert result.model_used == "gemini-4-hydrogen-high"
+    assert result.antigravity_model_diagnostic is None
+
+
+def test_direct_backend_run_passes_a_stale_label_raw_with_a_once_per_run_diagnostic(
+    tmp_path, agy_catalog_from_runner
+):
+    from unittest.mock import patch
+    from coding_review_agent_loop import workdir_claims
+    from coding_review_agent_loop.agents import antigravity_models
+    from coding_review_agent_loop.agents.antigravity import (
+        AntigravityBackend,
+        antigravity_invalid_model_selection,
+    )
+
+    (tmp_path / "antigravity").mkdir(parents=True, exist_ok=True)
+    invalid = f'Error: invalid model selection: "{_STALE}"'
+    runner = FakeRunner(
+        antigravity_catalog_outputs=[(_RENAMED_CATALOG, 0)],
+        antigravity_outputs=[(invalid, 1), (invalid, 1)],
+    )
+    config = make_config(tmp_path, antigravity_models=(_STALE,))
+    logs: list[str] = []
+    with patch.object(antigravity_models, "log", lambda _c, m: logs.append(m)), \
+            workdir_claims.workdir_claim_scope():
+        results = [
+            AntigravityBackend().run(runner, config, "Review this PR.", run_id=f"run-{n}")
+            for n in (1, 2)
+        ]
+    assert _agy_models_used(runner) == [_STALE, _STALE]  # no chain policy, raw string
+    rejection = [line for line in logs if "is not offered by agy models" in line]
+    assert len(rejection) == 1 and _CANDIDATE in rejection[0]
+    for result in results:
+        assert result.antigravity_model_diagnostic == rejection[0]
+        assert result.model_used == _STALE
+        # Classification ignores the diagnostic: the #2233 line is still found.
+        assert antigravity_invalid_model_selection(result) is not None
+
+
+def test_semantic_dedupe_failure_log_names_the_current_candidates(tmp_path, agy_catalog_from_runner):
+    from unittest.mock import patch
+    from coding_review_agent_loop import semantic_dedupe
+
+    runner = FakeRunner(
+        antigravity_catalog_outputs=[(_RENAMED_CATALOG, 0)],
+        antigravity_outputs=[(f'Error: invalid model selection: "{_STALE}"', 1)],
+    )
+    config = make_config(
+        tmp_path, semantic_followup_backend="antigravity", semantic_followup_model=_STALE,
+    )
+    logs: list[str] = []
+    with patch.object(semantic_dedupe, "log", lambda _c, m: logs.append(m)):
+        response = semantic_dedupe.default_semantic_transport("PROMPT", runner, config, 30.0)
+    assert response.result.returncode == 1
+    assert response.result.antigravity_model_diagnostic is not None
+    failure = [line for line in logs if "Semantic dedupe provider antigravity failed" in line]
+    assert len(failure) == 1 and _CANDIDATE in failure[0] and _STALE in failure[0]
+    assert _agy_models_used(runner) == [_STALE]
+    # The deterministic fallback still sees an unparseable provider answer.
+    with pytest.raises(Exception):
+        semantic_dedupe.parse_semantic_match(response.text, allowed_ids={1})

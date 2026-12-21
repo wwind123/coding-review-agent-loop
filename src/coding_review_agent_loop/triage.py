@@ -358,7 +358,11 @@ def triage_invocation(config: AgentLoopConfig, backend: TriageBackend) -> tuple[
         "codex": {"reviewer_codex_model": model},
         "claude": {"reviewer_claude_model": model},
         "gemini": {"gemini_model": model},
-        "antigravity": {"antigravity_models": (model,), "antigravity_model": None},
+        "antigravity": {
+            "antigravity_models": (model,),
+            "antigravity_model": None,
+            "antigravity_model_argument": None,
+        },
     }.get(str(agent), {})
     return agent, dataclasses_replace(config, **overrides)
 

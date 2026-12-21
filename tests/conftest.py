@@ -123,6 +123,35 @@ def _no_real_agy_capability_probe(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_real_agy_model_catalog(monkeypatch):
+    """``agy models`` is unavailable unless a test stubs the catalog (#2251).
+
+    Configured model strings then pass to agy unchanged, so no test runs a
+    real agy binary and existing Antigravity tests keep their argv.
+    """
+    from coding_review_agent_loop.agents import antigravity_models
+
+    real_query = antigravity_models.query_antigravity_model_catalog
+    monkeypatch.setattr(
+        antigravity_models,
+        "query_antigravity_model_catalog",
+        lambda runner, config: (None, "agy models is disabled under test"),
+    )
+    monkeypatch.setattr(antigravity_models, "_run_caches", {})
+    return real_query
+
+
+@pytest.fixture
+def agy_catalog_from_runner(monkeypatch, _no_real_agy_model_catalog):
+    """Opt in: ``agy models`` runs through the test's FakeRunner catalog outputs."""
+    from coding_review_agent_loop.agents import antigravity_models
+
+    monkeypatch.setattr(
+        antigravity_models, "query_antigravity_model_catalog", _no_real_agy_model_catalog
+    )
+
+
+@pytest.fixture(autouse=True)
 def _isolated_agy_log_dir(monkeypatch, tmp_path_factory):
     """Never list or read the host's real agy CLI log directory (#1604)."""
     from coding_review_agent_loop.agents import antigravity

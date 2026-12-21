@@ -149,11 +149,16 @@ def run_agent_result(
             "active_reviewer_seat_id": str(agent),
         }
         if backend_agent == "antigravity":
-            chain = (
-                config.antigravity_models
-                if config.active_reviewer_seat_id == agent else agent.model_chain
-            )
-            overrides.update(antigravity_models=chain, antigravity_model=None)
+            if config.active_reviewer_seat_id == agent:
+                # A validated seat turn already narrowed the chain and
+                # forwarded its resolved --model argument (#2251): keep both.
+                overrides.update(antigravity_models=config.antigravity_models, antigravity_model=None)
+            else:
+                overrides.update(
+                    antigravity_models=agent.model_chain,
+                    antigravity_model=None,
+                    antigravity_model_argument=None,
+                )
         elif backend_agent == "codex":
             from ..config import DEFAULT_REASONING_EFFORT
             overrides.update(

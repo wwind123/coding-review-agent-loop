@@ -80,6 +80,15 @@ from .antigravity_policy import (
 )
 from .antigravity_turn_registry import TurnRegistration, register_turn, registry_dir_for
 from .antigravity_private_home import PrivateAgyHome, prepare_private_agy_home
+from .antigravity_models import (
+    AntigravityCatalogCache,
+    AntigravityModelCatalog,
+    CatalogRow,
+    antigravity_model_catalog_for_current_run,
+    catalog_rejection_message,
+    parse_model_catalog_rows,
+    resolve_configured_model,
+)
 from ..review_git_readonly import install_review_git_launcher
 from ..worktree_hints import dependency_hint_environment
 from ..errors import (
@@ -315,19 +324,45 @@ class AntigravityQuotaGroupMemory:
         self._entries: dict[str, _QuotaGroupEntry] = {}
         self._seq = 0
         self._invalid_models: dict[str, str] = {}
+        # Entries rejected before dispatch because ``agy models`` does not
+        # offer them (#2251), mapped to their candidate-bearing diagnostic.
+        self._catalog_rejections: dict[str, str] = {}
 
-    def mark_invalid(self, model: str, detail: str, config: "AgentLoopConfig | None" = None) -> None:
-        """Record ``model`` as rejected by agy; logs once per model per run."""
+    def mark_invalid(
+        self,
+        model: str,
+        detail: str,
+        config: "AgentLoopConfig | None" = None,
+        *,
+        reason: str = "agy",
+    ) -> None:
+        """Record ``model`` as invalid for the run; logs once per model per run.
+
+        ``reason="agy"``: agy rejected a dispatch (#2233).  ``reason="catalog"``:
+        the catalog does not offer the entry and ``detail`` is the shared
+        candidate-bearing diagnostic (#2251).
+        """
         with self._lock:
             if model in self._invalid_models:
                 return
             self._invalid_models[model] = detail
-        if config is not None:
+            if reason == "catalog":
+                self._catalog_rejections[model] = detail
+        if config is None:
+            return
+        if reason == "catalog":
+            log(config, f"{detail}; skipping it for the rest of this run")
+        else:
             log(
                 config,
                 f'Antigravity model "{model}" rejected by agy (invalid model selection); '
                 "skipping it for the rest of this run; check `agy models`",
             )
+
+    def catalog_rejection(self, model: str) -> str | None:
+        """The diagnostic of an entry the catalog rejected before dispatch, or None."""
+        with self._lock:
+            return self._catalog_rejections.get(model)
 
     def is_invalid(self, model: str) -> bool:
         with self._lock:
@@ -471,6 +506,8 @@ class AntigravityAttemptState:
     last_frame: str = ""
     # Per-model count of turns with no recoverable structured payload (#2029).
     format_failures: dict[str, int] = field(default_factory=dict)
+    # Catalog holder for a turn with no run owner, so it queries at most once.
+    catalog_cache: AntigravityCatalogCache = field(default_factory=AntigravityCatalogCache)
 
     def __post_init__(self) -> None:
         if not self.groups:
@@ -516,12 +553,33 @@ class AntigravityAttemptState:
         """Chain models agy rejected as an invalid model selection, in chain order."""
         return tuple(m for m in dict.fromkeys(self.models) if self.memory.is_invalid(m))
 
+    def _catalog_suffix(self, models) -> str:
+        """Candidate lists of catalog-rejected ``models`` (#2251); empty otherwise."""
+        details = [d for m in dict.fromkeys(models) if (d := self.memory.catalog_rejection(m))]
+        return "".join(f"; {detail}" for detail in details)
+
+    def candidate_suffix(self, model: str) -> str:
+        """``; closest current models: ...`` for a catalog-rejected entry, else empty."""
+        detail = self.memory.catalog_rejection(model)
+        marker = "; closest current models: "
+        if not detail or marker not in detail:
+            return ""
+        return marker + detail.split(marker, 1)[1]
+
     def all_invalid_message(self) -> str:
-        names = ", ".join(f'"{m}"' for m in self.rejected_models())
+        rejected = self.rejected_models()
+        names = ", ".join(f'"{m}"' for m in rejected)
         return (
             "Antigravity: agy rejected every model in the chain as an invalid model "
             f"selection ({names}); check `agy models` for the models agy currently "
             "offers and update --antigravity-models"
+        ) + self._catalog_suffix(rejected)
+
+    def resolve_current(self, runner: "Runner", config: "AgentLoopConfig"):
+        """Resolve the current entry against the run catalog; None if unavailable."""
+        cache = antigravity_model_catalog_for_current_run(config, local=self.catalog_cache)
+        return resolve_configured_model(
+            runner, config, self.models[self.model_index], cache=cache
         )
 
     def _first_eligible(self, start: int, *, other_than: str | None = None) -> int | None:
@@ -532,10 +590,22 @@ class AntigravityAttemptState:
                 return index
         return None
 
-    def singleton_config(self, config: "AgentLoopConfig") -> "AgentLoopConfig":
+    def singleton_config(
+        self, config: "AgentLoopConfig", *, model_argument: str | None = None
+    ) -> "AgentLoopConfig":
+        """Narrow to the current entry; ``model_argument`` is agy's ``--model`` value.
+
+        The argument is always set explicitly, so a stale value never reaches
+        a different entry; None lets the backend use the entry unchanged.
+        """
         model = self.models[self.model_index]
         self.models_tried.append(model)
-        return replace(config, antigravity_model=None, antigravity_models=(model,))
+        return replace(
+            config,
+            antigravity_model=None,
+            antigravity_models=(model,),
+            antigravity_model_argument=model_argument,
+        )
 
     def ensure_eligible_before_attempt(self) -> str:
         """``ok``, ``all-invalid`` or ``all-exhausted``; moves off an ineligible entry."""
@@ -581,7 +651,7 @@ class AntigravityAttemptState:
                 return "fallback"
         return "stop"
 
-    def next_after_invalid_model(self, detail: str) -> str:
+    def next_after_invalid_model(self, detail: str, *, reason: str = "agy") -> str:
         """agy rejected the current model; ``fallback``, ``all-invalid``,
         ``all-exhausted`` or ``chain-exhausted`` (#2233).
 
@@ -590,7 +660,9 @@ class AntigravityAttemptState:
         redispatched in the same turn.
         """
         self.attempts += 1
-        self.memory.mark_invalid(self.models[self.model_index], detail, self.config)
+        self.memory.mark_invalid(
+            self.models[self.model_index], detail, self.config, reason=reason
+        )
         later = self._first_eligible(self.model_index + 1)
         if later is not None:
             self.model_index = later
@@ -658,7 +730,7 @@ class AntigravityAttemptState:
             message += (
                 "; rejected by agy as an invalid model selection: "
                 + ", ".join(f'"{m}"' for m in rejected)
-            )
+            ) + self._catalog_suffix(rejected)
         return message
 
 
@@ -1744,39 +1816,36 @@ def _select_structured_turn_text(
 
 
 def _parse_model_catalog(raw: str) -> set[str]:
-    """Extract model labels from the human-readable ``agy models`` output."""
-    models: set[str] = set()
-    for line in strip_ansi(raw).splitlines():
-        value = line.strip().lstrip("-*• ").strip()
-        if not value or set(value) <= {"-", "=", "_"}:
-            continue
-        lowered = value.lower().rstrip(":")
-        status = "fetching available models..."
-        if status in lowered:
-            # PTY capture normalizes carriage-return spinner updates away, so
-            # the final status frame can be joined directly to the first row.
-            value = value[lowered.rfind(status) + len(status) :].strip()
-            if not value:
-                continue
-            lowered = value.lower().rstrip(":")
-        if lowered in {"models", "available models", "available model", "name", "model"}:
-            continue
-        if lowered.startswith(("error:", "warning:", "usage:", "command:")):
-            continue
-        # agy 1.1.22 renders a two-column catalog (machine slug followed by
-        # display label), while older releases emitted one label per line.
-        # Accept either spelling because --model supports both forms.
-        row = re.fullmatch(
-            r"(?P<slug>[a-z0-9][a-z0-9._-]*)[ \t]{2,}(?P<label>\S.*)",
-            value,
-            re.IGNORECASE,
-        )
-        if row is not None:
-            models.add(row.group("slug"))
-            models.add(row.group("label").strip())
-            continue
-        models.add(value)
-    return models
+    """Extract model ids and labels from the human-readable ``agy models`` output.
+
+    agy 1.1.22 renders a two-column catalog (model id, then display label),
+    while older releases emitted one label per line; both spellings are kept.
+    """
+    return AntigravityModelCatalog(parse_model_catalog_rows(raw)).names()
+
+
+def _antigravity_model_argument(
+    runner: Runner, config: AgentLoopConfig, model: str
+) -> tuple[str, str | None]:
+    """agy's ``--model`` value for ``model`` and any catalog diagnostic (#2251).
+
+    A validated turn forwards its single pre-dispatch resolution in
+    ``antigravity_model_argument``, which is never re-resolved.  A direct
+    caller resolves here through the run cache; an unknown or ambiguous entry
+    still passes through raw (no chain policy here), but its candidate-bearing
+    diagnostic is logged once per run and returned.
+    """
+    if config.antigravity_model_argument is not None:
+        return config.antigravity_model_argument, None
+    cache = antigravity_model_catalog_for_current_run(config)
+    resolution = resolve_configured_model(runner, config, model, cache=cache)
+    if resolution is None:
+        return model, None
+    if resolution.resolved:
+        return resolution.argument, None
+    diagnostic = catalog_rejection_message(model, resolution)
+    cache.log_once(config, f"rejected:{model}", diagnostic)
+    return model, diagnostic
 
 
 class AntigravityBackend:
@@ -1794,36 +1863,58 @@ class AntigravityBackend:
         self, runner: Runner, config: AgentLoopConfig, *, timeout_seconds: float
     ) -> tuple[set[str] | None, str]:
         """Query agy's model catalog once, preserving the PTY requirement."""
+        rows, detail = self.discover_model_catalog(runner, config, timeout_seconds=timeout_seconds)
+        if rows is None:
+            return None, detail
+        return AntigravityModelCatalog(rows).names(), detail
+
+    def discover_model_catalog(
+        self, runner: Runner, config: AgentLoopConfig, *, timeout_seconds: float
+    ) -> tuple[tuple[CatalogRow, ...] | None, str]:
+        """``agy models`` rows, or None and a reason (#2251).
+
+        The query runs agy with a private HOME, like a per-run turn (#2220),
+        so agy's start-up rewrite of settings.json never touches the
+        operator's file; the private home is removed afterwards.
+        """
         probe_root = make_private_dirs(scratch_root() / AGY_PROBE_DIR_NAME)
         log_path = agent_log_path(config, "antigravity-models")
-        with tempfile.TemporaryDirectory(prefix="agy-catalog-", dir=probe_root) as temp_dir:
-            try:
-                result = runner.run_with_log(
-                    [config.antigravity_cmd, *config.antigravity_args, "models"],
-                    cwd=Path(temp_dir),
-                    log_path=log_path,
-                    label="Antigravity model catalog",
-                    progress_interval_seconds=config.progress_interval_seconds,
-                    check=False,
-                    env={
-                        "AGENT_LOOP_WORKDIR": str(Path(temp_dir).resolve()),
-                        **dependency_hint_environment(config, Path(temp_dir)),
-                        "AGENT_LOOP_CODER_TEST_TIMEOUT_CEILING_SECONDS": str(
-                            config.coder_test_command_timeout_seconds
-                        ),
-                        **agent_shell_environment(config, "antigravity", None),
-                    },
-                    use_pty=True,
-                    timeout_seconds=timeout_seconds,
-                )
-            except Exception as exc:
-                return None, str(exc)
+        try:
+            private_home = prepare_private_agy_home(_antigravity_settings_path().parent)
+        except OSError as exc:
+            return None, f"private agy state directory could not be prepared: {exc}"
+        try:
+            with tempfile.TemporaryDirectory(prefix="agy-catalog-", dir=probe_root) as temp_dir:
+                try:
+                    result = runner.run_with_log(
+                        [config.antigravity_cmd, *config.antigravity_args, "models"],
+                        cwd=Path(temp_dir),
+                        log_path=log_path,
+                        label="Antigravity model catalog",
+                        progress_interval_seconds=config.progress_interval_seconds,
+                        check=False,
+                        env={
+                            "AGENT_LOOP_WORKDIR": str(Path(temp_dir).resolve()),
+                            **dependency_hint_environment(config, Path(temp_dir)),
+                            "AGENT_LOOP_CODER_TEST_TIMEOUT_CEILING_SECONDS": str(
+                                config.coder_test_command_timeout_seconds
+                            ),
+                            **agent_shell_environment(config, "antigravity", None),
+                            **private_home.environment(),
+                        },
+                        use_pty=True,
+                        timeout_seconds=timeout_seconds,
+                    )
+                except Exception as exc:
+                    return None, str(exc)
+        finally:
+            private_home.remove()
         if result.returncode != 0:
             return None, result.stdout or result.stderr or f"agy models exited with {result.returncode}"
-        models = _parse_model_catalog(result.stdout)
-        if not models:
+        rows = parse_model_catalog_rows(result.stdout)
+        if not rows:
             return None, "agy models returned no parseable model choices"
-        return models, result.stdout
+        return rows, result.stdout
 
     def run(
         self,
@@ -1841,7 +1932,10 @@ class AntigravityBackend:
         import json, fcntl  # Unix-only (fcntl); imported here so the module loads on Windows
         # Model traversal belongs to AntigravityAttemptState, owned by the
         # caller.  This backend deliberately executes exactly one model.
+        # ``model`` (the configured entry) stays the identity everywhere; only
+        # agy's --model argument uses the catalog-resolved label (#2251).
         model = config.antigravity_models[0]
+        model_arg, model_diagnostic = _antigravity_model_argument(runner, config, model)
         response_path = public_response_path(config, "antigravity")
         response_path.unlink(missing_ok=True)
         isolated_role = role in _ISOLATED_NO_TOOL_ROLES
@@ -1872,7 +1966,7 @@ class AntigravityBackend:
         args = [
             config.antigravity_cmd,
             "--model",
-            model,
+            model_arg,
             "--print-timeout",
             f"{config.antigravity_print_timeout_seconds}s",
         ]
@@ -2323,6 +2417,7 @@ class AntigravityBackend:
             antigravity_structured_ambiguity=structured_ambiguity,
             antigravity_denied_actions=denied_actions,
             has_antigravity_answer=has_answer,
+            antigravity_model_diagnostic=model_diagnostic,
         )
 
     @staticmethod

@@ -264,6 +264,7 @@ def _approved_implementation_config(config: AgentLoopConfig) -> tuple[AgentLoopC
         elif implementation_coder == "antigravity":
             updates["antigravity_model"] = None
             updates["antigravity_models"] = (model,)
+            updates["antigravity_model_argument"] = None
 
     effort = config.implementation_codex_reasoning_effort.strip()
     if effort:

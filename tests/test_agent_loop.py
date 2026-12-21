@@ -4662,10 +4662,11 @@ def test_runner_unpreflighted_dangling_symlink_fails_fast(monkeypatch, tmp_path)
 
 
 def test_default_antigravity_chain_is_refreshed_and_explicit_chains_are_kept(tmp_path):
-    """agy retired Gemini 3.8 Flash (High); the default is Hydrogen then Opus (#2233)."""
+    """agy retired Gemini 3.8 Flash (High); the default is Hydrogen then Opus (#2233),
+    named by stable agy model ids since agy renames display labels (#2251)."""
     from coding_review_agent_loop.config import DEFAULT_ANTIGRAVITY_MODELS
 
-    expected = ("Gemini 4 Hydrogen (High)", "Claude Opus 5.5 (Medium)")
+    expected = ("gemini-4-hydrogen-high", "claude-opus-5-5-medium")
     assert DEFAULT_ANTIGRAVITY_MODELS == expected
     assert not any("3.8 Flash" in model for model in DEFAULT_ANTIGRAVITY_MODELS)
     assert make_config(tmp_path).antigravity_models == expected
@@ -4702,7 +4703,7 @@ def test_agent_signature_uses_configured_model(tmp_path):
         == "OpenAI Codex: unknown model (high)"
     )
     # antigravity model is always declared (effort already embedded).
-    assert agent_signature("antigravity", config) == "Google Antigravity: Gemini 4 Hydrogen (High)"
+    assert agent_signature("antigravity", config) == "Google Antigravity: gemini-4-hydrogen-high"
     # gemini with no declared model falls back to the generic signature.
     assert agent_signature("gemini", make_config(tmp_path)) == "Google Gemini"
 

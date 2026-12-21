@@ -477,7 +477,11 @@ def build_parser() -> argparse.ArgumentParser:
         agy_model_group.add_argument(
             "--antigravity-model",
             default=None,
-            help="Legacy Antigravity (agy) model. Mutually exclusive with --antigravity-models.",
+            help=(
+                "Legacy Antigravity (agy) model: an agy model id (e.g. gemini-4-hydrogen-high) "
+                "or display label, resolved via `agy models`. Mutually exclusive with "
+                "--antigravity-models."
+            ),
         )
         agy_model_group.add_argument(
             "--antigravity-models",
@@ -486,7 +490,10 @@ def build_parser() -> argparse.ArgumentParser:
             help=(
                 "Ordered Antigravity fallback chain. A turn moves to the next model after "
                 "provider capacity retries, or after repeated responses with no recoverable "
-                "structured payload. Mutually exclusive with --antigravity-model."
+                "structured payload. Entries may be agy model ids (default: "
+                "gemini-4-hydrogen-high claude-opus-5-5-medium) or display labels; each is "
+                "resolved to agy's current label via one cached `agy models` query per run. "
+                "Mutually exclusive with --antigravity-model."
             ),
         )
         subparser.add_argument(
