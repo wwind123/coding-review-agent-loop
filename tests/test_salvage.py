@@ -709,3 +709,43 @@ def test_payload_commit_list_is_bounded(tmp_path):
     record = _record_from_payload(payload)
     assert "5 more not listed" in render_remote_salvage_summary(record)
 
+
+
+_LONG_SECRET = "password=" + "Zq9" * 120  # the prefix falls outside a 200/500-char tail
+
+
+@pytest.mark.parametrize(
+    "field, overrides",
+    [
+        ("commit subjects", {"unpushed_commits": (("a" * 40, _LONG_SECRET),)}),
+        ("commit subjects", {"unpushed_commits": (("a" * 40, "short"), ("b" * 40, _LONG_SECRET))}),
+        ("branch", {"branch": "issue-" + _LONG_SECRET}),
+        ("base branch", {"base_branch": "main-" + _LONG_SECRET}),
+        ("probe error", {"probe_error": "fatal: " + _LONG_SECRET + " " + "x" * 600}),
+    ],
+)
+def test_breadcrumb_scans_original_text_before_truncating(tmp_path, field, overrides):
+    values = {
+        "base_branch": "main", "branch": "issue-x", "diff_base": "c" * 40,
+        "unpushed_commits": (("a" * 40, "ordinary subject"),),
+    }
+    values.update(overrides)
+    missing = tmp_path / "missing"
+    artifacts = salvage_module.SalvageArtifacts(
+        directory=missing, patch_path=missing / "p", changed_files_path=missing / "c",
+        diff_stat_path=missing / "d", diff_check_path=missing / "k",
+        summary_path=missing / "s", metadata_path=missing / "m", summary="", **values,
+    )
+
+    payload = salvage_module._build_salvage_payload(
+        artifacts=artifacts, context=_ctx_2255(), failure_category="invalid-response",
+        failure_reason="r", patch_max_bytes=100_000,
+    )
+    body = salvage_module._render_clamped_salvage_comment(payload)
+    rendered = render_remote_salvage_summary(_record_from_payload(payload))
+
+    secret_tail = "Zq9" * 20
+    for text in (_json.dumps(payload), body, rendered):
+        assert secret_tail not in text
+    assert field in payload["unpushed_commits_note"]
+    assert payload["unpushed_commit_count"] == len(values["unpushed_commits"])

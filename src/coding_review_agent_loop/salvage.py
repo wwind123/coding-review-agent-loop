@@ -847,29 +847,58 @@ def _build_salvage_payload(
 _MAX_PAYLOAD_COMMITS = 50
 
 
+def _scanned_then_bounded(text: str | None, **bounds: int) -> str | None:
+    """Secret-scan the *original* text, then bound it; None when flagged.
+
+    Truncation keeps a tail, so scanning only the bounded text could drop a
+    contextual prefix such as ``password=`` and publish the bare credential.
+    """
+    if not text:
+        return text
+    if _patch_secret_scan_flagged(text):
+        return None
+    return _truncate_field(text, **bounds)
+
+
 def _unpushed_payload_fields(artifacts: SalvageArtifacts) -> dict[str, object]:
-    """Bounded optional breadcrumb fields; the bundle itself is never uploaded."""
+    """Bounded optional breadcrumb fields; the bundle itself is never uploaded.
+
+    Every git-derived text field (subjects, branch names, probe errors) is
+    secret-scanned in full before it is truncated for publication.
+    """
+    omitted: list[str] = []
+
+    def publishable(label: str, text: str | None, **bounds: int) -> str | None:
+        value = _scanned_then_bounded(text, **bounds)
+        if text and value is None:
+            omitted.append(label)
+        return value
+
     fields: dict[str, object] = {
-        "base_branch": artifacts.base_branch,
-        "branch": artifacts.branch,
+        "base_branch": publishable("base branch", artifacts.base_branch, max_lines=1, max_chars=200),
+        "branch": publishable("branch", artifacts.branch, max_lines=1, max_chars=200),
         "diff_base": artifacts.diff_base,
         "unpushed_commit_count": len(artifacts.unpushed_commits),
         "bundle_location": None if artifacts.bundle_path is None else str(artifacts.bundle_path),
     }
-    entries = [
-        {"sha": sha, "subject": _truncate_field(subject, max_lines=1, max_chars=200)}
-        for sha, subject in artifacts.unpushed_commits[:_MAX_PAYLOAD_COMMITS]
-    ]
-    if any(_patch_secret_scan_flagged(entry["subject"]) for entry in entries):
+    commits = artifacts.unpushed_commits[:_MAX_PAYLOAD_COMMITS]
+    if any(_patch_secret_scan_flagged(subject) for _sha, subject in commits):
         fields["unpushed_commits"] = []
-        fields["unpushed_commits_note"] = (
-            "Commit subjects were omitted because a secret scan flagged them; "
-            "see the host-local commit list."
-        )
+        omitted.append("commit subjects")
     else:
-        fields["unpushed_commits"] = entries
+        fields["unpushed_commits"] = [
+            {"sha": sha, "subject": _truncate_field(subject, max_lines=1, max_chars=200)}
+            for sha, subject in commits
+        ]
     if artifacts.probe_error:
-        fields["unpushed_probe_error"] = _truncate_field(artifacts.probe_error, max_chars=500)
+        probe_error = publishable("probe error", artifacts.probe_error, max_chars=500)
+        if probe_error is not None:
+            fields["unpushed_probe_error"] = probe_error
+    if omitted:
+        fields["unpushed_commits_note"] = (
+            f"Omitted because a secret scan flagged them: {', '.join(omitted)}; "
+            "see the host-local salvage artifacts."
+        )
     return fields
 
 
