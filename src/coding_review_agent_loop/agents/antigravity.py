@@ -506,7 +506,8 @@ class AntigravityAttemptState:
     last_frame: str = ""
     # Per-model count of turns with no recoverable structured payload (#2029).
     format_failures: dict[str, int] = field(default_factory=dict)
-    # Catalog holder for a turn with no run owner, so it queries at most once.
+    # Catalog holder for a turn with no run owner: one query, plus one retry
+    # if it fails (#2254).
     catalog_cache: AntigravityCatalogCache = field(default_factory=AntigravityCatalogCache)
 
     def __post_init__(self) -> None:

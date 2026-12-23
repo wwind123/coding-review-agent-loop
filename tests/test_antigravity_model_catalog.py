@@ -171,34 +171,131 @@ def test_no_owner_local_holder_queries_once(tmp_path, monkeypatch):
     assert antigravity_model_catalog_for_current_run(config) is not holder
 
 
+def _run_turn(runner, config):
+    return validated_agent._run_validated_agent(
+        runner, agent="antigravity", config=config, prompt="P",
+        marker_description="none", validate=lambda text: text,
+    )
+
+
+UNAVAILABLE = "passing configured model names to agy unchanged"
+
+
 @pytest.mark.parametrize(
     "catalog_output",
-    [("agy: not logged in", 1), ("", 0), ("Fetching available models...", 0)],
-    ids=["nonzero", "empty", "unparseable"],
+    [("agy: not logged in", 1), ("", 0), ("Fetching available models...", 0), None],
+    ids=["nonzero", "empty", "unparseable", "timeout"],
 )
-def test_catalog_failure_is_cached_logged_once_and_passes_through(
-    tmp_path, agy_catalog_from_runner, catalog_output
+def test_catalog_failure_is_retried_once_then_final_and_passes_through(
+    tmp_path, agy_catalog_from_runner, monkeypatch, catalog_output
 ):
+    """Two failed queries over three turns (#2254): no third query, raw ids throughout."""
     runner = FakeRunner(
-        antigravity_catalog_outputs=[catalog_output],
-        antigravity_outputs=[("one", 0), ("two", 0)],
+        antigravity_catalog_outputs=[catalog_output] * 2 if catalog_output else [],
+        antigravity_outputs=[("one", 0), ("two", 0), ("three", 0)],
     )
+    real_query = catalog_mod.query_antigravity_model_catalog
+    queries = []
+
+    def query(run, config):
+        queries.append(len(_agy_turn_models(runner)))
+        if catalog_output is None:
+            raise TimeoutError("timed out")
+        return real_query(run, config)
+
+    monkeypatch.setattr(catalog_mod, "query_antigravity_model_catalog", query)
     config = make_config(tmp_path, antigravity_models=(HYDROGEN_ID, "claude-opus-5-5-medium"))
     logs: list[str] = []
     with patch.object(catalog_mod, "log", lambda _c, m: logs.append(m)), \
             workdir_claims.workdir_claim_scope():
-        for _ in range(2):
-            validated_agent._run_validated_agent(
-                runner, agent="antigravity", config=config, prompt="P",
-                marker_description="none", validate=lambda text: text,
-            )
-        memory = agy.quota_memory_for_current_run()
-        assert memory.invalid_models() == {}
-    assert len(_agy_models_calls(runner)) == 1
-    assert _agy_turn_models(runner) == [HYDROGEN_ID, HYDROGEN_ID]
+        texts = [_run_turn(runner, config).text for _ in range(3)]
+        assert agy.quota_memory_for_current_run().invalid_models() == {}
+    assert texts == ["one", "two", "three"]
+    assert queries == [0, 1]  # one before each of the first two turns, none in the third
+    assert _agy_turn_models(runner) == [HYDROGEN_ID] * 3
     unavailable = [line for line in logs if "model catalog unavailable" in line]
-    assert len(unavailable) == 1
-    assert "passing configured model names to agy unchanged" in unavailable[0]
+    assert len(unavailable) == 2
+    assert unavailable[0].endswith(f"{UNAVAILABLE}; will retry the query once")
+    assert unavailable[1].endswith(f"{UNAVAILABLE} for the rest of this run")
+
+
+@pytest.mark.parametrize("failure", ["nonzero", "timeout"])
+def test_catalog_recovers_on_a_later_turn_of_the_run(tmp_path, monkeypatch, failure):
+    queries = []
+
+    def query(_runner, _config):
+        queries.append(1)
+        if len(queries) > 1:
+            return _catalog(), ""
+        if failure == "timeout":
+            raise TimeoutError("timed out")
+        return None, "agy: not logged in"
+
+    monkeypatch.setattr(catalog_mod, "query_antigravity_model_catalog", query)
+    runner = FakeRunner(antigravity_outputs=[("one", 0), ("two", 0), ("three", 0)])
+    config = make_config(tmp_path, antigravity_models=(HYDROGEN_ID,))
+    counts = []
+    with workdir_claims.workdir_claim_scope():
+        for _ in range(3):
+            assert _run_turn(runner, config).model_used == HYDROGEN_ID
+            counts.append(len(queries))
+        assert agy.quota_memory_for_current_run().invalid_models() == {}
+    assert _agy_turn_models(runner) == [HYDROGEN_ID, HYDROGEN, HYDROGEN]
+    assert counts == [1, 2, 2]
+
+
+def test_threads_waiting_on_a_failing_query_share_it_and_leave_the_retry(tmp_path, monkeypatch):
+    started, release = threading.Event(), threading.Event()
+    queries = []
+
+    def query(_runner, _config):
+        queries.append(1)
+        if len(queries) > 1:
+            return _catalog(), ""
+        started.set()
+        assert release.wait(10)
+        return None, "timed out"
+
+    monkeypatch.setattr(catalog_mod, "query_antigravity_model_catalog", query)
+    config = make_config(tmp_path)
+
+    class ObservedLock:
+        """Counts callers that reached the lock, i.e. already read the counter."""
+
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.arrivals = threading.Semaphore(0)
+
+        def __enter__(self):
+            self.arrivals.release()
+            self.lock.acquire()
+
+        def __exit__(self, *_exc):
+            self.lock.release()
+
+    lock = ObservedLock()
+    cache = AntigravityCatalogCache(_lock=lock)
+    results = []
+    threads = [
+        threading.Thread(target=lambda: results.append(cache.get(FakeRunner(), config)), daemon=True)
+        for _ in range(4)
+    ]
+    threads[0].start()
+    assert started.wait(10)
+    # The other callers arrive only while the first query is running.
+    for thread in threads[1:]:
+        thread.start()
+    try:
+        for _ in threads:
+            assert lock.arrivals.acquire(timeout=10)
+    finally:
+        release.set()
+    for thread in threads:
+        thread.join(10)
+    assert results == [None] * 4
+    assert len(queries) == 1  # no waiter spent the retry
+    assert cache.get(FakeRunner(), config) == _catalog()
+    assert len(queries) == 2
 
 
 @pytest.mark.parametrize("failure", ["raises", "home"])

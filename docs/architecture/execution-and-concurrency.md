@@ -523,9 +523,9 @@ stops before invoking. Only a parsed long reset on every group raises
 `invalid model selection` (#2233): turns move past them, invalid-only groups
 are left out of reset and wait calculations, and an all-invalid chain is a
 non-retryable `unsupported_model` stop. Memory is not persisted across processes.
-Before dispatch, `agents/antigravity_models.py` resolves ids or labels via one
-cached `agy models` query per run; only `--model` gets the label. Unoffered
-entries take the #2233 transitions undispatched, with candidates (#2251).
+Before dispatch, `agents/antigravity_models.py` resolves ids or labels via a
+run-cached `agy models` query, retried once on failure, also before a rejected
+raw id is marked invalid (#2254). Unoffered entries take the #2233 path (#2251).
 
 **Antigravity structured output (#2029, #2039, #2049).**
 `agents/antigravity_structured.py` requests agy's schema-free

@@ -6,8 +6,9 @@ fixed.  Each configured chain entry may therefore be an id, an exact label,
 or a label differing only in case or whitespace from exactly one catalog row.
 The entry is resolved against ``agy models`` before agy is invoked and the
 label agy currently prints is passed.  An entry that matches nothing is
-reported with the closest current ids and labels.  If the catalog query
-fails, configured strings pass through unchanged (the pre-#2251 behaviour).
+reported with the closest current ids and labels.  While no catalog has
+loaded, configured strings pass through unchanged (the pre-#2251 behaviour);
+a failed query is retried once per run (#2254).
 
 The configured entry stays the model identity everywhere (quota groups,
 invalid-model memory, ``model_used``, usage, signatures); the resolved label
@@ -32,6 +33,8 @@ if TYPE_CHECKING:
 
 # Whole-command bound for one ``agy models`` query.
 CATALOG_QUERY_TIMEOUT_SECONDS = 60
+# One query plus one retry after a failure, per cache (#2254).
+MAX_CATALOG_QUERIES = 2
 MAX_CLOSE_CANDIDATES = 5
 CLOSE_MATCH_CUTOFF = 0.5
 MAX_LISTED_ROWS = 10
@@ -194,29 +197,46 @@ def catalog_rejection_message(entry: str, resolution: ModelResolution) -> str:
 
 @dataclass
 class AntigravityCatalogCache:
-    """One lazily queried catalog; success and failure are both cached."""
+    """One lazily queried catalog, kept once loaded.
+
+    A failed query is retried by a later ``get``, up to ``MAX_CATALOG_QUERIES``
+    queries in all; after that the failure is final for this cache (#2254).
+    """
 
     _lock: threading.Lock = field(default_factory=threading.Lock)
-    _loaded: bool = False
+    _queries: int = 0  # finished queries
     catalog: AntigravityModelCatalog | None = None
     reason: str = ""
     _logged: set[str] = field(default_factory=set)
     _log_lock: threading.Lock = field(default_factory=threading.Lock)
 
     def get(self, runner: "Runner", config: "AgentLoopConfig") -> AntigravityModelCatalog | None:
-        # Held while the query runs, so concurrent turns make exactly one call.
+        # The lock is held while a query runs, so concurrent turns share one
+        # call.  The counter moves only when a query finishes: a caller that
+        # waited on a failing query sees it changed and shares that failure
+        # instead of spending the retry at once.
+        queries_seen = self._queries
         with self._lock:
-            if not self._loaded:
+            if (
+                self.catalog is None
+                and self._queries == queries_seen
+                and self._queries < MAX_CATALOG_QUERIES
+            ):
                 try:
                     self.catalog, self.reason = query_antigravity_model_catalog(runner, config)
                 except Exception as exc:  # never fail a turn on the catalog
                     self.catalog, self.reason = None, str(exc) or type(exc).__name__
-                self._loaded = True
+                self._queries += 1
                 if self.catalog is None:
+                    outlook = (
+                        "; will retry the query once"
+                        if self._queries < MAX_CATALOG_QUERIES
+                        else " for the rest of this run"
+                    )
                     log(
                         config,
                         f"Antigravity model catalog unavailable ({_one_line(self.reason)}); "
-                        "passing configured model names to agy unchanged",
+                        f"passing configured model names to agy unchanged{outlook}",
                     )
             return self.catalog
 

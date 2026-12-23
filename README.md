@@ -1540,8 +1540,8 @@ The default Antigravity model chain is `gemini-4-hydrogen-high`, then
 `claude-opus-5-5-medium` (`Claude Opus 5.5 (Medium)`, served on a separate
 quota) for eligible capacity
 failures. Chain entries may be agy model ids or display labels: each is
-resolved through one cached `agy models` query per run to the label agy
-currently prints, and an entry agy no longer offers is skipped with a message
+resolved through an `agy models` query, cached for the run once it succeeds and
+retried once if it fails, to the label agy currently prints, and an entry agy no longer offers is skipped with a message
 listing the closest current ids and labels. A quota-exhausted provider is skipped as a whole quota group, so a
 Gemini exhaustion goes straight to Opus. A model agy rejects as an `invalid model
 selection` is skipped for the rest of the run; see
