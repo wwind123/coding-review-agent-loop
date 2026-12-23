@@ -838,3 +838,67 @@ def test_invalid_response_probe_failure_reports_capture_failure_not_no_diff(tmp_
     assert "could not determine whether unpushed commits exist" in diagnostic.line
     assert "preserving the original agent failure" in diagnostic.line
     assert "no tracked/staged" not in diagnostic.line
+
+
+# --- #2257: re-asks exhausted only on human-requirement bookkeeping ---
+
+
+def test_disposition_only_reask_exhaustion_salvages_the_local_commit(tmp_path, monkeypatch):
+    """`bookkeeping-exhaustion-salvage`: committed work survives and the stop names every defect."""
+    from agent_loop_helpers import patch_object_in, structured_issue_implementation
+    from coding_review_agent_loop.agents.base import AgentResult
+    from coding_review_agent_loop.errors import AgentInvocationError
+    from coding_review_agent_loop.github import HumanReviewRequirement
+    from coding_review_agent_loop.workdir_guard import GitProbeResult
+    import coding_review_agent_loop.response_validation as response_validation
+
+    checkout = make_issue_repo(tmp_path / "repo", branch="issue-2598-dispositions")
+    sha = commit_change(checkout, "new\n", "Implemented the approved plan")
+    runner = GitRunner()
+    config = make_config(tmp_path / "cfg", base="main", coder="codex", agent_max_retries=0)
+    monkeypatch.setattr(agent_failure, "active_workdir", lambda _config: checkout)
+    head = GitProbeResult(command=("git", "rev-parse", "HEAD"), kind="available", value=sha)
+    monkeypatch.setattr(validated_agent_module, "_read_reask_head", lambda _runner, _config: head)
+    requirements = tuple(
+        HumanReviewRequirement(
+            source_type="Issue comment", author="maintainer", created_at=f"2026-12-20T07:0{n}:00Z",
+            url=f"https://github.com/OWNER/REPO/issues/2598#issuecomment-{n}", body=body,
+        )
+        for n, body in enumerate(("Keep the API.", "Document the flag."))
+    )
+    ids = sorted(requirement.requirement_id for requirement in requirements)
+    entry = {"requirement_id": ids[0], "disposition": "addressed"}
+    invalid = structured_issue_implementation(pr_number=None, human_requirement_dispositions=[entry])
+    results = [AgentResult(text=invalid, returncode=0, session_id="coder") for _ in range(3)]
+    context = SalvageContext(
+        repo=config.repo, issue_number=2598, scope="approved-plan-implementation", agent="codex",
+        run_id="run-2598", approved_plan_hash=approved_plan_hash("Plan: implement safely."),
+    )
+
+    def validate(text):
+        return response_validation._validate_issue_implementation_response(
+            text, human_requirements=requirements, architecture_status_mode="legacy"
+        )
+
+    with patch_object_in(
+        (validated_agent_module, response_validation), "run_agent_result", side_effect=results
+    ) as invoke:
+        with pytest.raises(AgentInvocationError) as info:
+            validated_agent_module._run_validated_agent(
+                runner, agent="codex", config=config, prompt="Implement the approved plan.",
+                marker_description="structured issue_implementation", validate=validate,
+                role="coder", salvage_context=context, operation_description="issue implementation",
+            )
+    assert invoke.call_count == 3
+    message = str(info.value)
+    assert "response rejected after 2 same-agent re-asks" in message
+    # The terminal diagnostic names the missing ID and the missing field.
+    assert f"is missing requirement ID(s): {ids[1]}" in message
+    assert "[0] is missing required field(s): evidence" in message
+    # The unpushed commit was preserved, not reported as no-diff.
+    assert "no tracked/staged" not in message
+    assert "1 unpushed commit(s) ahead of main on issue-2598-dispositions were preserved" in message
+    salvage_dir = _salvage_dirs(config)[0]
+    assert "+new" in (salvage_dir / "partial.patch").read_text(encoding="utf-8")
+    # Nothing was pushed and no disposition was synthesized into an accepted result.
+    assert not any(call[1] == "push" for call in runner.git_calls)

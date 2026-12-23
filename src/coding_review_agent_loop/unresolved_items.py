@@ -13,11 +13,13 @@ from dataclasses import dataclass, replace
 from .errors import (
     AgentLoopError,
     HumanDecisionRequiredError,
+    IncompleteHumanRequirementDispositionsError,
     MissingPriorItemDispositionError,
     UnknownPriorItemDispositionError,
     prior_item_disposition_guidance,
 )
 from .github import PullRequestMergeability, _parse_github_timestamp
+from .human_requirement_dispositions import complete_human_requirement_disposition_error
 from .prompt_context import released_dispute_pointer_lines
 from .prompt_support import (
     render_coder_human_requirements_prompt_context,
@@ -1545,45 +1547,53 @@ def _validate_coder_followup_response(
     degraded_unacknowledged: bool = False,
 ) -> StructuredCoderFollowup | str:
     prompt_context = render_coder_human_requirements_prompt_context(human_requirements)
-    structured_followup = validate_structured_coder_followup(
-        text,
-        required_architecture_impact_contract=required_architecture_impact_contract,
-        delivered_risk_test_matrix=delivered_risk_test_matrix,
-        delivered_risk_test_matrix_identity=delivered_risk_test_matrix_identity,
-        required_risk_test_matrix_contract=required_risk_test_matrix_contract,
-        authoritative_test_observations=authoritative_test_observations,
-        delivered_risk_test_matrix_row_ids=delivered_risk_test_matrix_row_ids,
-        execution_catalog=execution_catalog,
-        architecture_status_mode=architecture_status_mode,
-        test_observations_mode=test_observations_mode,
-        # Unsurfaced requirement dispositions are dropped before the
-        # approved-plus-blocked decision (#2114).
-        surfaced_requirement_ids=prompt_context.surfaced_requirement_ids,
-        reviewer_owned_requirement_ids=reviewer_owned_requirement_ids,
-        # Advisory sub-item claims may name only sub-items still open on the
-        # carried items (#958); invalid claims are dropped, never rejected.
-        expected_sub_item_ids={
-            item.item_id: tuple(
-                sub.sub_item_id for sub in item.sub_items if sub.status == "open"
-            )
-            for item in unresolved_items
-            if item.sub_items
-        },
-    )
-    if structured_followup is not None:
-        structured_followup = _validate_structured_coder_followup_items(
-            structured_followup,
-            unresolved_items=unresolved_items,
-            optional_item_ids=optional_item_ids,
-            resolved_item_ids=resolved_item_ids,
-            excluded_item_ids=excluded_item_ids,
-        )
-        validate_human_requirement_dispositions(
-            structured_followup.human_requirement_dispositions,
+    try:
+        structured_followup = validate_structured_coder_followup(
+            text,
+            required_architecture_impact_contract=required_architecture_impact_contract,
+            delivered_risk_test_matrix=delivered_risk_test_matrix,
+            delivered_risk_test_matrix_identity=delivered_risk_test_matrix_identity,
+            required_risk_test_matrix_contract=required_risk_test_matrix_contract,
+            authoritative_test_observations=authoritative_test_observations,
+            delivered_risk_test_matrix_row_ids=delivered_risk_test_matrix_row_ids,
+            execution_catalog=execution_catalog,
+            architecture_status_mode=architecture_status_mode,
+            test_observations_mode=test_observations_mode,
+            # Unsurfaced requirement dispositions are dropped before the
+            # approved-plus-blocked decision (#2114).
             surfaced_requirement_ids=prompt_context.surfaced_requirement_ids,
-            context="coder_followup.human_requirement_dispositions",
             reviewer_owned_requirement_ids=reviewer_owned_requirement_ids,
+            # Advisory sub-item claims may name only sub-items still open on the
+            # carried items (#958); invalid claims are dropped, never rejected.
+            expected_sub_item_ids={
+                item.item_id: tuple(
+                    sub.sub_item_id for sub in item.sub_items if sub.status == "open"
+                )
+                for item in unresolved_items
+                if item.sub_items
+            },
         )
+        if structured_followup is not None:
+            structured_followup = _validate_structured_coder_followup_items(
+                structured_followup,
+                unresolved_items=unresolved_items,
+                optional_item_ids=optional_item_ids,
+                resolved_item_ids=resolved_item_ids,
+                excluded_item_ids=excluded_item_ids,
+            )
+            validate_human_requirement_dispositions(
+                structured_followup.human_requirement_dispositions,
+                surfaced_requirement_ids=prompt_context.surfaced_requirement_ids,
+                context="coder_followup.human_requirement_dispositions",
+                reviewer_owned_requirement_ids=reviewer_owned_requirement_ids,
+            )
+    except IncompleteHumanRequirementDispositionsError as exc:
+        # The PR follow-up re-ask names each missing ID with its text (#2257).
+        raise complete_human_requirement_disposition_error(
+            exc, surfaced_requirement_ids=prompt_context.surfaced_requirement_ids,
+            human_requirements=human_requirements,
+        ) from exc
+    if structured_followup is not None:
         validate_structured_human_requirements_acknowledgement(
             structured_followup.human_requirements.addressed_ids,
             dispositions=structured_followup.human_requirement_dispositions,

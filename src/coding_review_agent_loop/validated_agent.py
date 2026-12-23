@@ -27,6 +27,7 @@ from .errors import (
     AgentSettingsLockWaitTimeout,
     AntigravityTurnRegistryUnavailable,
     DeterministicPlanValidationExhaustion,
+    IncompleteHumanRequirementDispositionsError,
     PreservedUnsatisfiedResponse,
     NonRepairableEvidenceRejection,
     QuotaResetExceededError,
@@ -44,6 +45,7 @@ from .github import (
     reset_host_footer_log_latch,
 )
 from . import tool_provenance
+from .human_requirement_dispositions import human_requirement_dispositions_reask_prompt
 from .logging import log, new_run_id, run_usage_summary_path
 from .managed_ci_protection import (
     waivable_protection_states,
@@ -386,6 +388,8 @@ def _reask_hint_prompt(
         )
     if isinstance(exc, MissingPriorItemDispositionError):
         return _prior_disposition_omission_reask_prompt(prompt, tuple(exc.missing_ids))
+    if isinstance(exc, IncompleteHumanRequirementDispositionsError):
+        return human_requirement_dispositions_reask_prompt(prompt, exc)
     if (
         isinstance(exc, NonRepairableEvidenceRejection)
         and exc.reason in CITATION_REASKABLE_REASONS

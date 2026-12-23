@@ -369,6 +369,104 @@ class MissingJudgementFieldError(AgentLoopError):
         super().__init__(message)
 
 
+HUMAN_REQUIREMENT_DISPOSITIONS_FIELD_NAME = "human_requirement_dispositions"
+
+
+@dataclass(frozen=True)
+class DispositionEntryDefect:
+    """One defective ``human_requirement_dispositions`` entry (#2257).
+
+    ``requirement_id`` is the entry's normalized ID when it was readable.
+    ``missing_fields`` lists required keys the entry lacks; ``invalid_fields``
+    lists present keys whose value was rejected, with ``details`` holding the
+    rejection messages in the same order.
+    """
+
+    index: int
+    requirement_id: str | None
+    missing_fields: tuple[str, ...] = ()
+    invalid_fields: tuple[str, ...] = ()
+    details: tuple[str, ...] = ()
+
+
+class IncompleteHumanRequirementDispositionsError(AgentLoopError):
+    """Every human-requirement disposition defect found in one pass (#2257).
+
+    ``context`` is the dispositions field path, for example
+    ``issue_implementation.human_requirement_dispositions``.  ``str(exc)`` is
+    one combined message, joined with ``; ``, that keeps the substrings the
+    single-defect errors used (``is missing requirement ID(s): ...`` and
+    ``[i] is missing required field(s): ...``).  The instance is immutable:
+    :meth:`completed` returns an enriched copy.
+    """
+
+    def __init__(
+        self,
+        *,
+        context: str,
+        missing_ids: tuple[str, ...] = (),
+        present_ids: tuple[str, ...] = (),
+        entry_defects: tuple[DispositionEntryDefect, ...] = (),
+        field_absent: bool = False,
+        other_missing_fields: tuple[str, ...] = (),
+        requirement_texts: "dict[str, str] | None" = None,
+    ) -> None:
+        self.context = context
+        self.missing_ids = tuple(missing_ids)
+        self.present_ids = tuple(present_ids)
+        self.entry_defects = tuple(entry_defects)
+        self.field_absent = bool(field_absent)
+        self.other_missing_fields = tuple(other_missing_fields)
+        self.requirement_texts = dict(requirement_texts or {})
+        super().__init__(self._render())
+
+    @property
+    def response_kind(self) -> str:
+        """The response kind that owns the field, e.g. ``coder_followup``."""
+        return self.context.split(".", 1)[0].split("[", 1)[0]
+
+    def _render(self) -> str:
+        parts: list[str] = []
+        if self.field_absent:
+            names = sorted({*self.other_missing_fields, HUMAN_REQUIREMENT_DISPOSITIONS_FIELD_NAME})
+            parent = self.context.rsplit(".", 1)[0] if "." in self.context else self.context
+            parts.append(f"{parent} is missing required field(s): {', '.join(names)}")
+        for defect in self.entry_defects:
+            if defect.missing_fields:
+                parts.append(
+                    f"{self.context}[{defect.index}] is missing required field(s): "
+                    + ", ".join(defect.missing_fields)
+                )
+            parts.extend(defect.details)
+        if self.missing_ids:
+            parts.append(f"{self.context} is missing requirement ID(s): {', '.join(self.missing_ids)}")
+        return "; ".join(parts) or f"{self.context} is incomplete"
+
+    def completed(
+        self,
+        *,
+        surfaced_requirement_ids: "tuple[str, ...] | list[str]",
+        requirement_texts: "dict[str, str] | None" = None,
+    ) -> "IncompleteHumanRequirementDispositionsError":
+        """Return a copy whose missing IDs are the surfaced IDs not present.
+
+        A present unsurfaced ID never covers a surfaced one.  Texts are kept
+        only for missing IDs.  The receiver is never mutated.
+        """
+        present = set(self.present_ids)
+        missing = sorted({item for item in surfaced_requirement_ids if item not in present})
+        texts = {**self.requirement_texts, **dict(requirement_texts or {})}
+        return IncompleteHumanRequirementDispositionsError(
+            context=self.context,
+            missing_ids=tuple(missing),
+            present_ids=self.present_ids,
+            entry_defects=self.entry_defects,
+            field_absent=self.field_absent,
+            other_missing_fields=self.other_missing_fields,
+            requirement_texts={key: value for key, value in texts.items() if key in missing},
+        )
+
+
 class SemanticPatchPayloadRejection(AgentLoopError):
     """A semantic-patch rejection that names content inside the patch payload.
 
