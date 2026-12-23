@@ -53,6 +53,7 @@ from .transient import (
     NON_RETRYABLE_AGENT_OUTPUT_RE,
     TRANSIENT_AGENT_OUTPUT_RE,
     ProviderFailureVerdict,
+    classify_usage_policy_text,
     classify_codex_failure,
     is_transient_agent_output,
 )
@@ -562,6 +563,12 @@ def _failure_category(
         if _is_transient_public_response(text, repair_expected_kind=repair_expected_kind):
             return "transient"  # extracted provider diagnostic — rerun may help
         return "deterministic"  # public response protocol/content issue
+    policy = classify_usage_policy_text(text)
+    if policy is not None:
+        # Provider usage-policy rejection (#2256). After the public-response
+        # block, so agent-authored text quoting the phrase stays deterministic;
+        # auth evidence such as a bare 403 stays non-retryable.
+        return policy
     if TRANSIENT_AGENT_OUTPUT_RE.search(text):
         return "transient"  # rate-limit/infra — rerun may help
     return "deterministic"  # no transient signal — may need code fix
@@ -1132,6 +1139,12 @@ def _failure_suggestion(
             "Suggestion: re-run the same command — "
             "this is a transient failure and a retry may succeed."
         )
+    if category == "policy-flag":
+        return (
+            "Suggestion: the provider rejected the prompt under its usage policy. This is "
+            "not a quota or session limit and is often transient. The turn was retried "
+            "once; rerun the command, and if it repeats, review the issue or prompt text."
+        )
     if category == "non-retryable":
         if re.search(
             r"\b(?:credit|billing)\b|insufficient_quota|check your plan|payment required|\b402\b",
@@ -1228,6 +1241,10 @@ def _format_invalid_agent_response_error(
         category_hint = " Failure category: transient (rerun may succeed)."
     elif category == "non-retryable":
         category_hint = " Failure category: non-retryable (check credentials or billing)."
+    elif category == "policy-flag":
+        category_hint = (
+            " Failure category: policy-flag (provider usage-policy rejection; rerun may succeed)."
+        )
     elif (
         category == "deterministic"
         and classification_text == _SEMANTIC_EVIDENCE_REJECTION_CLASSIFICATION
@@ -1520,14 +1537,26 @@ def _failed_response_recording_reason(
     result: AgentResult | None,
     failure_reason: str,
     classification_text: str,
+    failure_category: str | None = None,
+    quota_evidence_text: str | None = None,
 ) -> str:
+    """Say why no result was recorded, in plain words.
+
+    Quota/session-limit wording comes only from ``quota_evidence_text``: the
+    current attempt's authoritative provider evidence (#2256). Model prose,
+    response text, raw output and supporting provider errors never decide it.
+    """
     if result is None:
         return "the agent run failed before a response path was available"
     if result.returncode is None:
         return "the agent command timed out"
+    if failure_category == "policy-flag":
+        return (
+            "the provider flagged the prompt under its usage policy "
+            "(not a quota or session limit)"
+        )
     if result.returncode != 0:
-        combined = f"{failure_reason}\n{classification_text}\n{result.raw_output}\n{result.text}"
-        if _QUOTA_RATE_LIMIT_RE.search(combined):
+        if quota_evidence_text is not None and _QUOTA_RATE_LIMIT_RE.search(quota_evidence_text):
             return "the agent command exited with quota/session-limit status"
         return f"the agent command exited with failing status {result.returncode}"
     if not result.text.strip():
@@ -1540,11 +1569,15 @@ def _public_response_file_diagnostic(
     result: AgentResult | None,
     failure_reason: str,
     classification_text: str,
+    failure_category: str | None = None,
+    quota_evidence_text: str | None = None,
 ) -> str:
     reason = _failed_response_recording_reason(
         result=result,
         failure_reason=failure_reason,
         classification_text=classification_text,
+        failure_category=failure_category,
+        quota_evidence_text=quota_evidence_text,
     )
     if result is None:
         return (
@@ -1593,6 +1626,7 @@ def _failed_run_diagnostics(
     classification_text: str,
     marker_description: str,
     result: AgentResult | None,
+    quota_evidence_text: str | None = None,
 ) -> _FailedRunDiagnostics:
     patch_salvage = _capture_failed_run_salvage_diagnostic(
         runner=runner,
@@ -1610,6 +1644,8 @@ def _failed_run_diagnostics(
         result=result,
         failure_reason=failure_reason,
         classification_text=classification_text,
+        failure_category=failure_category,
+        quota_evidence_text=quota_evidence_text,
     )
     if (result is not None and salvage_context is not None
             and salvage_context.scope in {

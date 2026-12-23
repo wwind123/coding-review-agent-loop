@@ -476,3 +476,48 @@ def test_public_response_envelope_with_capacity_phrase_is_not_transient():
     envelope = json.dumps({"schema_version": 1, "kind": "plan_state", "summary": _CAPACITY})
     assert not agent_failure.PUBLIC_RESPONSE_TRANSIENT_DIAGNOSTIC_RE.search(envelope)
     assert not agent_failure._is_transient_public_response(envelope)
+
+
+# --- OpenAI usage-policy flag (#2256) ----------------------------------------
+
+_POLICY_TEXT = (
+    "Invalid prompt: your prompt was flagged as potentially violating our usage policy. "
+    "Please try again with a different prompt."
+)
+
+
+def test_policy_flag_plain_text_is_policy_flag_category():
+    assert _failure_category(f"ERROR: {_POLICY_TEXT}") == "policy-flag"
+
+
+def test_public_response_quoting_policy_phrase_stays_deterministic():
+    # Agent-authored text summarizing the issue is never a provider verdict.
+    response = (
+        "Summary of the incident: Codex reported 'your prompt was flagged as "
+        "potentially violating our usage policy' and the loop said quota."
+    )
+    assert _failure_category(response, public_response=True) == "deterministic"
+
+
+def test_policy_flag_suggestion_and_category_hint_use_plain_words():
+    suggestion = _failure_suggestion("policy-flag", "agent command exited with 1", "Codex")
+    assert suggestion.startswith("Suggestion: ")
+    assert "usage policy" in suggestion
+    assert "not a quota or session limit" in suggestion
+    message = _format_invalid_agent_response_error(
+        agent_name="Codex",
+        marker_description="structured issue_implementation result",
+        reason="agent command exited with 1",
+        result=AgentResult(text="", raw_output=_POLICY_TEXT, returncode=1, provider="codex"),
+        log_paths=[],
+        category="policy-flag",
+        classification_text=_POLICY_TEXT,
+    )
+    assert "Failure category: policy-flag (provider usage-policy rejection" in message
+    assert "deterministic" not in message
+    assert "quota" not in message.replace("not a quota or session limit", "")
+
+
+@pytest.mark.parametrize("prefix", ["HTTP 403: ", "HTTP 401: ", "Forbidden: "])
+def test_policy_flag_text_with_auth_evidence_stays_non_retryable(prefix):
+    assert _failure_category(f"{prefix}{_POLICY_TEXT}") == "non-retryable"

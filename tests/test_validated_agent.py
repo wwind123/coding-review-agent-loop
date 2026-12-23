@@ -496,3 +496,346 @@ def test_workdir_guard_rejected_candidate_logs_no_ack_strip_line(tmp_path, caplo
             require_architecture_impact_contract=True,
         )
     assert _ack_lines(caplog) == []
+
+
+# --- OpenAI usage-policy flag (#2256) ----------------------------------------
+
+from coding_review_agent_loop.agents.base import AgentResult as _PolAgentResult  # noqa: E402
+from coding_review_agent_loop.runner import (  # noqa: E402
+    CommandResult as _PolCommandResult,
+    ExecutableIdentity as _PolExecutableIdentity,
+    ExecutionObservation as _PolExecutionObservation,
+)
+from coding_review_agent_loop.workdir_guard import GitProbeResult as _PolProbe  # noqa: E402
+import coding_review_agent_loop.response_validation as _pol_response_validation  # noqa: E402
+from agent_loop_helpers import patch_object_in as _pol_patch  # noqa: E402
+
+_POLICY_MESSAGE = (
+    "Invalid prompt: your prompt was flagged as potentially violating our usage policy. "
+    "Please try again with a different prompt: https://platform.openai.com/docs/guides/reasoning"
+)
+# The #2560 capture: work items, then the error event and turn.failed.
+_POLICY_STREAM = "\n".join(
+    json.dumps(event)
+    for event in (
+        {"type": "thread.started", "thread_id": "thread-2560"},
+        {"type": "item.completed", "item": {"type": "agent_message", "text": "Opened PR #2581."}},
+        {"type": "error", "message": _POLICY_MESSAGE},
+        {"type": "turn.failed", "error": {"message": _POLICY_MESSAGE}},
+    )
+)
+
+
+def _pol_stream(*errors):
+    return "\n".join(json.dumps(event) for event in errors)
+
+
+def _policy_result(*, artifact=None):
+    return _PolAgentResult(
+        text="", raw_output=_POLICY_STREAM, returncode=1, provider="codex",
+        response_file_text=artifact,
+    )
+
+
+def _pol_ok(text):
+    return _PolAgentResult(text=text, raw_output="", returncode=0, provider="codex")
+
+
+def _pol_run(tmp_path, results, *, retries, monkeypatch=None, **extra):
+    config = make_config(tmp_path, coder="codex", agent_max_retries=retries,
+                         agent_retry_backoff_seconds=(0, 0))
+    runner = _FakeRunner()
+    with _pol_patch(
+        (validated_agent_module, _pol_response_validation), "run_agent_result",
+        side_effect=list(results),
+    ) as invoke:
+        try:
+            response = validated_agent_module._run_validated_agent(
+                runner, agent="codex", config=config, prompt="Implement the issue.",
+                marker_description="structured issue_implementation result",
+                **_deg_issue_validators(), require_architecture_impact_contract=True,
+                **extra,
+            )
+        except _DegInvocationError as exc:
+            return exc, invoke, runner
+    return response, invoke, runner
+
+
+def _pol_sleeps(runner):
+    return [cmd for cmd, _cwd in runner.commands if cmd[:1] == ["sleep"]]
+
+
+def test_policy_flag_is_retried_once_then_succeeds(tmp_path, caplog):
+    """`policy-retry-success`."""
+    valid = structured_issue_implementation(pr_number=2581)
+    response, invoke, runner = _pol_run(
+        tmp_path, [_policy_result(), _pol_ok(valid)], retries=0,
+    )
+    assert response.text == valid
+    assert response.acquisition_outcome == "success"
+    assert invoke.call_count == 2
+    # One ordinary backoff sleep, never a quota-reset wait.
+    assert len(_pol_sleeps(runner)) == 1
+
+
+@pytest.mark.parametrize("retries", [0, 3])
+def test_second_policy_flag_fails_the_turn_in_plain_words(tmp_path, retries):
+    """`policy-retry-exhausted`."""
+    error, invoke, _runner = _pol_run(
+        tmp_path, [_policy_result(), _policy_result(), _policy_result()], retries=retries,
+    )
+    assert isinstance(error, _DegInvocationError)
+    assert invoke.call_count == 2
+    assert error.failure_category == "policy-flag"
+    message = str(error)
+    assert "Failure category: policy-flag" in message
+    assert "Suggestion: the provider rejected the prompt under its usage policy" in message
+    assert "the provider flagged the prompt under its usage policy" in message
+    assert "quota/session-limit" not in message
+    assert "Failure category: deterministic" not in message
+
+
+def test_policy_retry_does_not_consume_the_ordinary_retry_budget(tmp_path):
+    """`policy-then-transient`."""
+    unavailable = _PolAgentResult(
+        text="", returncode=1, provider="codex",
+        raw_output=_pol_stream({"type": "turn.failed",
+                                "error": {"message": "503 Service Unavailable", "status": 503}}),
+    )
+    valid = structured_issue_implementation(pr_number=2581)
+    response, invoke, _runner = _pol_run(
+        tmp_path, [_policy_result(), unavailable, _pol_ok(valid)], retries=1,
+    )
+    assert response.text == valid
+    assert invoke.call_count == 3
+
+
+def test_valid_response_file_written_before_the_policy_flag_is_accepted(tmp_path):
+    """`artifact-before-flag` at the validated-turn level."""
+    valid = structured_issue_implementation(pr_number=2581)
+    response, invoke, runner = _pol_run(
+        tmp_path, [_policy_result(artifact=valid)], retries=3,
+    )
+    assert response.text == valid
+    assert response.marker_value.pr_number == 2581
+    assert response.acquisition_outcome == "accepted_nonzero_exit"
+    assert response.acquisition_returncode == 1
+    assert invoke.call_count == 1
+    assert _pol_sleeps(runner) == []
+
+
+def test_invalid_response_file_with_policy_flag_takes_the_policy_retry(tmp_path):
+    """`invalid-artifact-flag`."""
+    error, invoke, _runner = _pol_run(
+        tmp_path,
+        [_policy_result(artifact="partial notes, no structured result"),
+         _policy_result(artifact="partial notes, no structured result")],
+        retries=0,
+    )
+    assert isinstance(error, _DegInvocationError)
+    assert invoke.call_count == 2
+    assert error.failure_category == "policy-flag"
+    assert "A public response file exists" in str(error) or "public response" in str(error)
+
+
+def test_policy_flag_during_a_coder_reask_keeps_the_reask_and_head_guard(tmp_path, monkeypatch):
+    """`policy-retry-reask-carry`."""
+    reads = []
+
+    def read(_runner, _config):
+        reads.append(True)
+        return _PolProbe(command=("git", "rev-parse", "HEAD"), kind="available", value="head-1")
+
+    monkeypatch.setattr(validated_agent_module, "_read_reask_head", read)
+    unsatisfied = _deg_with(structured_issue_implementation(), None)
+    valid = structured_issue_implementation(pr_number=2581)
+    first = _PolAgentResult(text=unsatisfied, returncode=0, provider="codex",
+                            session_id="coder-session")
+    flagged = _PolAgentResult(text="", raw_output=_POLICY_STREAM, returncode=1,
+                              provider="codex", session_id="coder-session")
+    response, invoke, _runner = _pol_run(
+        tmp_path, [first, flagged, _pol_ok(valid)], retries=0, role="coder",
+    )
+    assert response.text == valid
+    assert invoke.call_count == 3
+    _primary, reask, retried = (call.kwargs for call in invoke.call_args_list)
+    assert "Previous response not accepted: architecture_impact" in reask["prompt"]
+    assert retried["prompt"] == reask["prompt"]
+    assert retried["session_id"] == reask["session_id"] == "coder-session"
+    # Baseline read at scheduling, then the guard after each re-ask dispatch.
+    assert len(reads) == 3
+
+
+def _pol_replaced_result(tmp_path):
+    before = _PolExecutableIdentity(
+        "/tmp/codex", "/tmp/codex-target", (1, 1, 100_000_000_000), (1, 2, 100_000_000_000)
+    )
+    after = _PolExecutableIdentity(
+        "/tmp/codex", "/tmp/codex-new", (1, 3, 101_000_000_000), (1, 4, 101_000_000_000)
+    )
+    observation = _PolExecutionObservation(100, 100, 101, 1, before, after, False)
+    return _PolAgentResult(
+        text="", raw_output="", returncode=1, provider="codex",
+        command_result=_PolCommandResult(
+            ["codex", "exec", "--json"], tmp_path, "", "", 1, observation
+        ),
+        self_update_reason="Codex executable changed during invocation",
+    )
+
+
+def test_policy_retry_is_not_squeezed_out_by_the_attempt_cap(tmp_path, monkeypatch):
+    """`policy-retry-attempt-budget`: replay plus two re-asks, then a policy flag."""
+    monkeypatch.setattr(
+        validated_agent_module, "_read_reask_head",
+        lambda _runner, _config: _PolProbe(
+            command=("git", "rev-parse", "HEAD"), kind="available", value="head-1"
+        ),
+    )
+    unsatisfied = _deg_with(structured_issue_implementation(), None)
+    valid = structured_issue_implementation(pr_number=2581)
+    results = [
+        _pol_replaced_result(tmp_path),
+        _pol_ok(unsatisfied),
+        _pol_ok(unsatisfied),
+        _policy_result(),
+        _pol_ok(valid),
+    ]
+    config_runner = _FakeRunner()
+    config_runner.wait_for_executable_stability = lambda command, *, deadline=None: True
+    config = make_config(tmp_path, coder="codex", agent_max_retries=0,
+                         agent_retry_backoff_seconds=(0, 0))
+    with _pol_patch(
+        (validated_agent_module, _pol_response_validation), "run_agent_result",
+        side_effect=results,
+    ) as invoke:
+        response = validated_agent_module._run_validated_agent(
+            config_runner, agent="codex", config=config, prompt="Implement the issue.",
+            marker_description="structured issue_implementation result",
+            **_deg_issue_validators(), require_architecture_impact_contract=True,
+        )
+    assert response.text == valid
+    assert invoke.call_count == 5
+    assert invoke.call_args_list[1].kwargs["attempt_suffix"] == "executable-replacement-attempt2"
+
+
+def test_quota_evidence_from_an_earlier_attempt_does_not_leak(tmp_path):
+    """`quota-evidence-no-leak`: a short-reset 429, then a generic failure."""
+    quota = _PolAgentResult(
+        text="", returncode=1, provider="codex",
+        raw_output=_pol_stream({"type": "turn.failed", "error": {
+            "message": "429 Too Many Requests: rate limit reached, try again in 20s",
+            "status": 429}}),
+    )
+    generic = _PolAgentResult(text="", raw_output="segmentation fault in helper", returncode=1)
+    error, invoke, _runner = _pol_run(tmp_path, [quota, generic], retries=1)
+    assert isinstance(error, _DegInvocationError)
+    assert invoke.call_count == 2
+    message = str(error)
+    assert "quota/session-limit" not in message
+    assert "the agent command exited with failing status 1" in message
+
+
+def test_issue_loop_proceeds_with_a_response_file_written_before_the_policy_flag(tmp_path):
+    """`artifact-before-flag` through the issue-implementation coder caller."""
+    from coding_review_agent_loop.cli import run_issue_loop
+    from issue_loop_test_helpers import FakeRunner as _IssueFakeRunner
+
+    created = "Created PR.\n<!-- AGENT_PR: 77 -->\n<!-- AGENT_STATE: blocking -->"
+    runner = _IssueFakeRunner(
+        public_response_outputs=[created],
+        claude_outputs=["LGTM.\n<!-- AGENT_STATE: approved -->\n-- Anthropic Claude"],
+    )
+    # The fake advances the checkout head from the last message, standing in
+    # for the commit Codex pushed before the flag; stdout is the #2560 policy
+    # stream and the assigned response file holds the answer.
+    runner.codex_outputs.append(
+        {"public_response": created, "stdout": _POLICY_STREAM, "returncode": 1}
+    )
+    config = make_config(tmp_path, coder="codex", reviewer="claude", agent_max_retries=0)
+
+    assert run_issue_loop(runner, issue_number=56, config=config) == 0
+
+    agent_commands = [cmd[:2] for cmd, _cwd in runner.commands if cmd[:1] in (["claude"], ["codex"])]
+    # One coder turn (no retry that could duplicate the PR), then the review.
+    assert agent_commands == [["codex", "exec"], ["claude", "--print"]]
+    assert runner.comments[-1].startswith("**Review verdict:** Approved")
+    import re as _re
+    from coding_review_agent_loop.round_metadata import _decode_round_metadata
+
+    outcomes = [
+        _decode_round_metadata(match.group("payload")).acquisition_outcome
+        for comment in runner.pr_payload["comments"]
+        for match in _re.finditer(
+            r"<!--\s*AGENT_LOOP_META:\s*(?P<payload>[A-Za-z0-9+/=_-]+)\s*-->", comment["body"]
+        )
+    ]
+    assert "accepted_nonzero_exit" in outcomes
+
+
+# --- #2256 review: policy category owns its retry; auth beats policy ---------
+
+_POL_MIXED_STDERR = "\n".join([
+    json.dumps({"type": "thread.started", "thread_id": "thread-mixed"}),
+    "Reconnecting... 1/5 (429 rate limit); try again in 20m",
+    f"ERROR: {_POLICY_MESSAGE}",
+])
+
+
+def _pol_stderr_result(raw):
+    return _PolAgentResult(text="", raw_output=raw, returncode=1, provider="codex")
+
+
+def _pol_forbid_quota_wait(monkeypatch):
+    def refuse(*_args, **_kwargs):
+        raise AssertionError("a policy flag must never reserve or wait for a quota reset")
+
+    monkeypatch.setattr(validated_agent_module.quota_wait, "wait_for_reset", refuse)
+    monkeypatch.setattr(
+        validated_agent_module.quota_wait, "quota_wait_budget_for_current_run", refuse
+    )
+
+
+@pytest.mark.parametrize("retries", [0, 3])
+def test_mixed_stderr_policy_flag_takes_exactly_its_dedicated_retry(tmp_path, monkeypatch, retries):
+    _pol_forbid_quota_wait(monkeypatch)
+    config = make_config(tmp_path, coder="codex", agent_max_retries=retries,
+                         agent_retry_backoff_seconds=(0, 0), wait_for_quota_reset_seconds=7200)
+    with _pol_patch(
+        (validated_agent_module, _pol_response_validation), "run_agent_result",
+        side_effect=[_pol_stderr_result(_POL_MIXED_STDERR)] * 5,
+    ) as invoke:
+        with pytest.raises(_DegInvocationError) as error:
+            validated_agent_module._run_validated_agent(
+                _FakeRunner(), agent="codex", config=config, prompt="Implement the issue.",
+                marker_description="structured issue_implementation result",
+                **_deg_issue_validators(), require_architecture_impact_contract=True,
+            )
+    assert invoke.call_count == 2
+    assert error.value.failure_category == "policy-flag"
+    assert "quota/session-limit" not in str(error.value)
+
+
+def test_mixed_stderr_policy_flag_retry_succeeds(tmp_path, monkeypatch):
+    _pol_forbid_quota_wait(monkeypatch)
+    valid = structured_issue_implementation(pr_number=2581)
+    response, invoke, _runner = _pol_run(
+        tmp_path, [_pol_stderr_result(_POL_MIXED_STDERR), _pol_ok(valid)], retries=0,
+    )
+    assert response.text == valid
+    assert invoke.call_count == 2
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "\n".join([json.dumps({"type": "thread.started", "thread_id": "t"}),
+                   f"HTTP 403: {_POLICY_MESSAGE}"]),
+        f"HTTP 403: {_POLICY_MESSAGE}",
+    ],
+    ids=["codex-stderr", "plain-text"],
+)
+def test_policy_flag_with_auth_status_gets_no_policy_retry(tmp_path, raw):
+    error, invoke, _runner = _pol_run(tmp_path, [_pol_stderr_result(raw)] * 3, retries=0)
+    assert isinstance(error, _DegInvocationError)
+    assert invoke.call_count == 1
+    assert error.failure_category == "non-retryable"

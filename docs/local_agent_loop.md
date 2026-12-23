@@ -10789,6 +10789,17 @@ protocol failures. One exception: an Antigravity credits-balance failure
 correlated with a retryable `429 RESOURCE_EXHAUSTED` provider frame is quota
 exhaustion and falls back (see [Quota groups and fallback](#quota-groups-and-fallback)).
 
+A provider usage-policy rejection (OpenAI's `your prompt was flagged as
+potentially violating our usage policy`, from the Codex error stream or plain
+stderr) is its own failure category, `policy-flag`. It is not a quota or
+session limit and is often transient, so the turn is retried exactly once,
+whatever `--agent-max-retries` says, and that retry neither spends nor extends
+the ordinary retry allowance. It never waits for a quota reset. A second flag
+fails the turn with `Failure category: policy-flag` and a plain-words
+suggestion. As with any failed exit, a valid response file that the agent wrote
+to its assigned path before the failure is still validated and accepted
+(recorded as `accepted_nonzero_exit`), so a PR it opened goes on to review.
+
 #### Waiting for a quota reset
 
 By default a usage limit whose parsed reset is more than 300 s away stops the

@@ -141,3 +141,93 @@ def test_structured_terminal_filters_history_preserving_typed_identity(parsed, n
     assert "capture timed out" in message
     assert ("Reported PR (unverified): https://github.com/OWNER/REPO/pull/77" in message) == reported
     assert "Reported PR (unverified): https://github.com/OWNER/REPO/pull/79" not in message
+
+
+# --- Recording reason quota wording (#2256) ----------------------------------
+
+import json as _json  # noqa: E402
+
+from coding_review_agent_loop.agents.base import AgentResult as _AgentResult  # noqa: E402
+
+
+def _codex_stream(*events) -> str:
+    return "\n".join(_json.dumps(event) for event in events)
+
+
+def _codex_reason(raw: str) -> tuple[str, str]:
+    result = _AgentResult(text="", raw_output=raw, returncode=1, provider="codex")
+    text, verdict = agent_failure._agent_failure_classification(result, phase="command")
+    category = agent_failure._failure_category(text, provider_verdict=verdict)
+    reason = agent_failure._failed_response_recording_reason(
+        result=result,
+        failure_reason="agent command exited with 1",
+        classification_text=text,
+        failure_category=category,
+        quota_evidence_text=verdict.authoritative_text,
+    )
+    diagnostic = agent_failure._public_response_file_diagnostic(
+        result=result,
+        failure_reason="agent command exited with 1",
+        classification_text=text,
+        failure_category=category,
+        quota_evidence_text=verdict.authoritative_text,
+    )
+    return reason, diagnostic + "\n" + text
+
+
+def test_recording_reason_ignores_quota_in_model_prose_and_raw_output():
+    result = _AgentResult(
+        text="I checked the quota tracker and it looks fine.",
+        raw_output="model output: the quota dashboard shows 429 rate limit examples",
+        returncode=1,
+    )
+    reason = agent_failure._failed_response_recording_reason(
+        result=result,
+        failure_reason="agent command exited with 1 (quota mentioned in prose)",
+        classification_text="deterministic failure",
+        failure_category="deterministic",
+        quota_evidence_text=None,
+    )
+    assert reason == "the agent command exited with failing status 1"
+
+
+def test_recording_reason_mixed_stream_decides_quota_from_authoritative_error_only():
+    raw = _codex_stream(
+        {"type": "error", "message": "Reconnecting... 1/5 (429 rate limit)"},
+        {"type": "turn.failed", "error": {"message": "request failed"}},
+    )
+    reason, rendered = _codex_reason(raw)
+    assert reason == "the agent command exited with failing status 1"
+    # The supporting 429 is still shown in the full diagnostic text.
+    assert "429 rate limit" in rendered
+
+
+def test_recording_reason_authoritative_usage_limit_still_reports_quota():
+    usage = "You've hit your usage limit. Try again at 3:05 PM."
+    raw = _codex_stream(
+        {"type": "error", "message": usage},
+        {"type": "turn.failed", "error": {"message": usage}},
+    )
+    reason, _rendered = _codex_reason(raw)
+    assert reason == "the agent command exited with quota/session-limit status"
+
+
+def test_recording_reason_policy_flag_uses_plain_words():
+    policy = (
+        "Invalid prompt: your prompt was flagged as potentially violating our usage policy."
+    )
+    raw = _codex_stream(
+        {"type": "error", "message": policy},
+        {"type": "turn.failed", "error": {"message": policy}},
+    )
+    reason, rendered = _codex_reason(raw)
+    assert reason == (
+        "the provider flagged the prompt under its usage policy "
+        "(not a quota or session limit)"
+    )
+    assert "quota/session-limit" not in rendered
+    empty = _AgentResult(text="", raw_output=raw, returncode=0, provider="codex")
+    assert "usage policy" in agent_failure._failed_response_recording_reason(
+        result=empty, failure_reason="agent response was empty", classification_text=policy,
+        failure_category="policy-flag",
+    )
