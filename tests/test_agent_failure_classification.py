@@ -516,3 +516,8 @@ def test_policy_flag_suggestion_and_category_hint_use_plain_words():
     assert "Failure category: policy-flag (provider usage-policy rejection" in message
     assert "deterministic" not in message
     assert "quota" not in message.replace("not a quota or session limit", "")
+
+
+@pytest.mark.parametrize("prefix", ["HTTP 403: ", "HTTP 401: ", "Forbidden: "])
+def test_policy_flag_text_with_auth_evidence_stays_non_retryable(prefix):
+    assert _failure_category(f"{prefix}{_POLICY_TEXT}") == "non-retryable"

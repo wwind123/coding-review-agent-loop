@@ -2159,6 +2159,16 @@ def _run_validated_agent_in_scope(
                 classification_text, provider_verdict=structured_verdict
             )
             policy_flag_eligible = True
+            if last_failure_category == "policy-flag":
+                # The policy category owns its retry (#2256): transient wording
+                # elsewhere in the capture (for example a stderr 429 warning)
+                # must not route it to the ordinary or quota-wait path. Only
+                # typed tooling evidence keeps the ordinary retry.
+                should_retry = (
+                    target_exec_retryable
+                    or replacement_stability_failed
+                    or bool(result.command_result and result.command_result.capture_diagnostics)
+                )
             if target_exec_retryable:
                 # The typed runner decision outranks textual classification:
                 # a preflighted CLI mid self-update is transient (#1226).
@@ -2295,6 +2305,10 @@ def _run_validated_agent_in_scope(
                 classification_text, provider_verdict=structured_verdict
             )
             policy_flag_eligible = True
+            if last_failure_category == "policy-flag":
+                # As in the nonzero branch (#2256): only typed tooling evidence
+                # keeps the ordinary retry for a policy-flagged empty response.
+                should_retry = replacement_stability_failed or capture_failed
             if capture_failed:
                 last_failure_category = "transient"
             capacity = classify_antigravity_capacity(

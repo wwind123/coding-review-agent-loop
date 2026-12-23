@@ -770,3 +770,72 @@ def test_issue_loop_proceeds_with_a_response_file_written_before_the_policy_flag
         )
     ]
     assert "accepted_nonzero_exit" in outcomes
+
+
+# --- #2256 review: policy category owns its retry; auth beats policy ---------
+
+_POL_MIXED_STDERR = "\n".join([
+    json.dumps({"type": "thread.started", "thread_id": "thread-mixed"}),
+    "Reconnecting... 1/5 (429 rate limit); try again in 20m",
+    f"ERROR: {_POLICY_MESSAGE}",
+])
+
+
+def _pol_stderr_result(raw):
+    return _PolAgentResult(text="", raw_output=raw, returncode=1, provider="codex")
+
+
+def _pol_forbid_quota_wait(monkeypatch):
+    def refuse(*_args, **_kwargs):
+        raise AssertionError("a policy flag must never reserve or wait for a quota reset")
+
+    monkeypatch.setattr(validated_agent_module.quota_wait, "wait_for_reset", refuse)
+    monkeypatch.setattr(
+        validated_agent_module.quota_wait, "quota_wait_budget_for_current_run", refuse
+    )
+
+
+@pytest.mark.parametrize("retries", [0, 3])
+def test_mixed_stderr_policy_flag_takes_exactly_its_dedicated_retry(tmp_path, monkeypatch, retries):
+    _pol_forbid_quota_wait(monkeypatch)
+    config = make_config(tmp_path, coder="codex", agent_max_retries=retries,
+                         agent_retry_backoff_seconds=(0, 0), wait_for_quota_reset_seconds=7200)
+    with _pol_patch(
+        (validated_agent_module, _pol_response_validation), "run_agent_result",
+        side_effect=[_pol_stderr_result(_POL_MIXED_STDERR)] * 5,
+    ) as invoke:
+        with pytest.raises(_DegInvocationError) as error:
+            validated_agent_module._run_validated_agent(
+                _FakeRunner(), agent="codex", config=config, prompt="Implement the issue.",
+                marker_description="structured issue_implementation result",
+                **_deg_issue_validators(), require_architecture_impact_contract=True,
+            )
+    assert invoke.call_count == 2
+    assert error.value.failure_category == "policy-flag"
+    assert "quota/session-limit" not in str(error.value)
+
+
+def test_mixed_stderr_policy_flag_retry_succeeds(tmp_path, monkeypatch):
+    _pol_forbid_quota_wait(monkeypatch)
+    valid = structured_issue_implementation(pr_number=2581)
+    response, invoke, _runner = _pol_run(
+        tmp_path, [_pol_stderr_result(_POL_MIXED_STDERR), _pol_ok(valid)], retries=0,
+    )
+    assert response.text == valid
+    assert invoke.call_count == 2
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "\n".join([json.dumps({"type": "thread.started", "thread_id": "t"}),
+                   f"HTTP 403: {_POLICY_MESSAGE}"]),
+        f"HTTP 403: {_POLICY_MESSAGE}",
+    ],
+    ids=["codex-stderr", "plain-text"],
+)
+def test_policy_flag_with_auth_status_gets_no_policy_retry(tmp_path, raw):
+    error, invoke, _runner = _pol_run(tmp_path, [_pol_stderr_result(raw)] * 3, retries=0)
+    assert isinstance(error, _DegInvocationError)
+    assert invoke.call_count == 1
+    assert error.failure_category == "non-retryable"

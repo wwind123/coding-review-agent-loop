@@ -91,6 +91,20 @@ _STRUCTURED_AUTH_RE = re.compile(
 )
 
 
+def classify_usage_policy_text(text: str, statuses: tuple[int, ...] = ()) -> str | None:
+    """Verdict for provider text carrying a usage-policy flag (#2256), else None.
+
+    The single auth-guarded rule for every channel (structured, stderr and
+    plain text): auth evidence, including a bare 401/403, keeps the failure
+    non-retryable so it never receives the dedicated policy retry.
+    """
+    if not USAGE_POLICY_FLAG_RE.search(text or ""):
+        return None
+    if any(s in (401, 403) for s in statuses) or _STRUCTURED_AUTH_RE.search(text):
+        return "non-retryable"
+    return "policy-flag"
+
+
 @dataclass(frozen=True)
 class CodexStructuredError:
     rendered: str
@@ -223,13 +237,12 @@ def _classify_structured_provider_error(err: CodexStructuredError) -> tuple[str,
         if any(s in (401, 403) for s in err.statuses) or _STRUCTURED_AUTH_RE.search(text):
             return "non-retryable", False
         return "transient", False
-    if USAGE_POLICY_FLAG_RE.search(text):
+    policy = classify_usage_policy_text(text, err.statuses)
+    if policy is not None:
         # Before the soft billing guard (#2256): a policy rejection that echoes
         # prompt text naming credit or billing is still a policy flag. Auth
         # evidence keeps its non-retryable verdict.
-        if any(s in (401, 403) for s in err.statuses) or _STRUCTURED_AUTH_RE.search(text):
-            return "non-retryable", False
-        return "policy-flag", False
+        return policy, False
     if _BILLING_GUARD_RE.search(text):
         return "non-retryable", True
     if any(s >= 500 or s == 429 for s in err.statuses) or _AVAILABILITY_RE.search(text):
@@ -279,8 +292,8 @@ def classify_codex_failure(raw_output: str) -> ProviderFailureVerdict | None:
             category = "transient"
         elif NON_RETRYABLE_AGENT_OUTPUT_RE.search(full):
             category = "non-retryable"
-        elif USAGE_POLICY_FLAG_RE.search(full):
-            category = "policy-flag"
+        elif (policy := classify_usage_policy_text(full)) is not None:
+            category = policy
         elif TRANSIENT_AGENT_OUTPUT_RE.search(full):
             category = "transient"
         else:

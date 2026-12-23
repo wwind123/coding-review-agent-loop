@@ -52,8 +52,8 @@ from .salvage import (
 from .transient import (
     NON_RETRYABLE_AGENT_OUTPUT_RE,
     TRANSIENT_AGENT_OUTPUT_RE,
-    USAGE_POLICY_FLAG_RE,
     ProviderFailureVerdict,
+    classify_usage_policy_text,
     classify_codex_failure,
     is_transient_agent_output,
 )
@@ -563,10 +563,12 @@ def _failure_category(
         if _is_transient_public_response(text, repair_expected_kind=repair_expected_kind):
             return "transient"  # extracted provider diagnostic — rerun may help
         return "deterministic"  # public response protocol/content issue
-    if USAGE_POLICY_FLAG_RE.search(text):
+    policy = classify_usage_policy_text(text)
+    if policy is not None:
         # Provider usage-policy rejection (#2256). After the public-response
-        # block, so agent-authored text quoting the phrase stays deterministic.
-        return "policy-flag"
+        # block, so agent-authored text quoting the phrase stays deterministic;
+        # auth evidence such as a bare 403 stays non-retryable.
+        return policy
     if TRANSIENT_AGENT_OUTPUT_RE.search(text):
         return "transient"  # rate-limit/infra — rerun may help
     return "deterministic"  # no transient signal — may need code fix

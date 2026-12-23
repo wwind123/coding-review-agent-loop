@@ -1139,3 +1139,39 @@ def test_policy_flag_tier_preserves_quota_auth_and_billing(error, expected) -> N
 def test_policy_flag_never_matches_quota_or_transient_patterns() -> None:
     assert not transient.TRANSIENT_AGENT_OUTPUT_RE.search(_POLICY)
     assert not transient.NON_RETRYABLE_AGENT_OUTPUT_RE.search(_POLICY)
+
+
+# One auth-guarded rule for every policy channel (#2256 review item-2).
+@pytest.mark.parametrize(
+    "raw, expected",
+    [
+        (_ev(type="turn.failed", error={"message": _POLICY, "status": 403}), "non-retryable"),
+        (_ev(type="turn.failed", error={"message": f"HTTP 403: {_POLICY}"}), "non-retryable"),
+        (_stream(_ev(type="thread.started", thread_id="t"), f"HTTP 403: {_POLICY}"), "non-retryable"),
+        (_stream(_ev(type="thread.started", thread_id="t"), f"HTTP 401: {_POLICY}"), "non-retryable"),
+        (
+            _stream(
+                _ev(type="thread.started", thread_id="t"),
+                "Reconnecting... 1/5 (429 rate limit); try again in 20m",
+                f"ERROR: {_POLICY}",
+            ),
+            "policy-flag",
+        ),
+    ],
+    ids=["structured-status", "structured-text", "stderr-403", "stderr-401", "stderr-mixed-429"],
+)
+def test_policy_flag_auth_guard_applies_to_every_codex_channel(raw, expected) -> None:
+    assert transient.classify_codex_failure(raw).category == expected
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        (_POLICY, "policy-flag"),
+        (f"HTTP 403: {_POLICY}", "non-retryable"),
+        (f"401 Unauthorized: {_POLICY}", "non-retryable"),
+        ("Invalid prompt: missing field", None),
+    ],
+)
+def test_classify_usage_policy_text_shared_rule(text, expected) -> None:
+    assert transient.classify_usage_policy_text(text) == expected
