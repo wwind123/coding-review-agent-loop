@@ -14,7 +14,13 @@ from dataclasses import dataclass, field
 from .post_merge_obligations import ObligationRequest
 from .errors import (
     AgentLoopError,
+    IncompleteHumanRequirementDispositionsError,
     MissingJudgementFieldError,
+)
+from .human_requirement_dispositions import (
+    collect_disposition_entry,
+    incomplete_dispositions_error,
+    raise_if_dispositions_field_absent,
 )
 from .protocol_discuss_types import (
     ParsedDiscussAnswer,
@@ -3210,11 +3216,14 @@ def _expect_human_requirement_dispositions(
     *,
     context: str,
     alias_surfaced_requirement_ids: Sequence[str] | None = None,
+    surfaced_requirement_ids: Sequence[str] | None = None,
 ) -> tuple[HumanRequirementDisposition, ...]:
     if not isinstance(value, list):
         raise AgentLoopError(f"{context} must be a JSON array.")
     alias_ids = frozenset(alias_surfaced_requirement_ids or ())
     result: list[HumanRequirementDisposition] = []
+    present_ids: list[str] = []
+    entry_defects: list = []
     for index, item in enumerate(value):
         item_context = f"{context}[{index}]"
         payload = _expect_object(item, context=item_context)
@@ -3238,34 +3247,29 @@ def _expect_human_requirement_dispositions(
                         alias,
                         canonical,
                     )
-        payload = _expect_known_keys_lenient(
-            payload,
-            context=item_context,
-            required={"requirement_id", "disposition", "evidence"},
+        values, readable_id, defect = collect_disposition_entry(
+            payload, index=index, item_context=item_context,
+            allowed_dispositions=HUMAN_REQUIREMENT_DISPOSITION_VALUES,
         )
-        requirement_id = _normalize_requirement_label(
-            _expect_strict_string(payload["requirement_id"], context=f"{item_context}.requirement_id")
-        )
-        disposition = fold_enum_value(
-            _expect_non_empty_string(
-                payload["disposition"], context=f"{item_context}.disposition"
-            ),
-            HUMAN_REQUIREMENT_DISPOSITION_VALUES, context=f"{item_context}.disposition",
-        )
-        if disposition not in HUMAN_REQUIREMENT_DISPOSITION_VALUES:
-            raise AgentLoopError(
-                f"{item_context}.disposition must be one of: addressed, blocked, not-applicable"
-            )
-        evidence = _expect_non_empty_string(
-            payload["evidence"], context=f"{item_context}.evidence"
-        )
-        entry = HumanRequirementDisposition(requirement_id, disposition, evidence)
+        if readable_id is not None:
+            present_ids.append(readable_id)
+        if defect is not None or values is None:
+            # Collect every defect before raising once (#2257).
+            entry_defects.append(defect)
+            continue
+        requirement_id = values[0]
+        entry = HumanRequirementDisposition(*values)
         if entry in result and not response_keys_strict():
             # A byte-identical repeat asserts nothing new (#2114); a
             # conflicting repeat is still rejected by the validators.
             _logger.warning("%s: collapsed a duplicate of requirement %s", item_context, requirement_id)
             continue
         result.append(entry)
+    if entry_defects:
+        raise incomplete_dispositions_error(
+            context=context, present_ids=present_ids, entry_defects=entry_defects,
+            surfaced_requirement_ids=surfaced_requirement_ids,
+        )
     return tuple(result)
 
 
@@ -3377,7 +3381,10 @@ def validate_human_requirement_dispositions(
     expected = tuple(_normalize_requirement_label(item) for item in surfaced_requirement_ids)
     missing = sorted(set(expected) - {item.requirement_id for item in kept})
     if missing:
-        raise AgentLoopError(f"{context} is missing requirement ID(s): {', '.join(missing)}")
+        raise IncompleteHumanRequirementDispositionsError(
+            context=context, missing_ids=tuple(missing),
+            present_ids=tuple(item.requirement_id for item in kept),
+        )
     return kept
 
 
@@ -4128,6 +4135,7 @@ def parse_structured_plan_review(
         payload.get("human_requirement_dispositions", []),
         context="plan_review.human_requirement_dispositions",
         alias_surfaced_requirement_ids=surfaced_requirement_ids,
+        surfaced_requirement_ids=surfaced_requirement_ids,
     )
     architecture_impact, architecture_impact_degradations = _degradable_response_impact(
         payload, mode=architecture_status_mode, context="plan_review.architecture_impact"
@@ -4284,20 +4292,16 @@ def validate_structured_coder_followup(
     }
     if allow_historical_canonical_evidence:
         optional_fields.add("risk_test_matrix_evidence")
+    required_fields = {
+        "schema_version", "kind", "state", "summary", "addressed_items", "remaining_items",
+        "human_requirements", "human_requirement_dispositions",
+    }
+    raise_if_dispositions_field_absent(
+        payload, context="coder_followup", required=required_fields,
+        surfaced_requirement_ids=surfaced_requirement_ids,
+    )
     payload = _expect_known_keys_lenient(
-        payload,
-        context="coder_followup",
-        required={
-            "schema_version",
-            "kind",
-            "state",
-            "summary",
-            "addressed_items",
-            "remaining_items",
-            "human_requirements",
-            "human_requirement_dispositions",
-        },
-        optional=optional_fields,
+        payload, context="coder_followup", required=required_fields, optional=optional_fields,
     )
     human_requirements_payload = _expect_object(
         payload["human_requirements"],
@@ -4306,6 +4310,7 @@ def validate_structured_coder_followup(
     human_requirement_dispositions = _expect_human_requirement_dispositions(
         payload["human_requirement_dispositions"],
         context="coder_followup.human_requirement_dispositions",
+        surfaced_requirement_ids=surfaced_requirement_ids,
     )
     human_requirements_payload = _expect_known_keys_lenient(
         human_requirements_payload,
@@ -4603,19 +4608,16 @@ def validate_structured_issue_implementation(
     }
     if allow_historical_canonical_evidence:
         optional_fields.add("risk_test_matrix_evidence")
+    required_fields = {
+        "schema_version", "kind", "state", "summary", "pr_number",
+        "human_requirements", "human_requirement_dispositions",
+    }
+    raise_if_dispositions_field_absent(
+        payload, context="issue_implementation", required=required_fields,
+        surfaced_requirement_ids=surfaced_requirement_ids,
+    )
     payload = _expect_known_keys_lenient(
-        payload,
-        context="issue_implementation",
-        required={
-            "schema_version",
-            "kind",
-            "state",
-            "summary",
-            "pr_number",
-            "human_requirements",
-            "human_requirement_dispositions",
-        },
-        optional=optional_fields,
+        payload, context="issue_implementation", required=required_fields, optional=optional_fields,
     )
     state = fold_enum_value(
         _expect_strict_string(payload["state"], context="issue_implementation.state"),
@@ -4646,6 +4648,7 @@ def validate_structured_issue_implementation(
     dispositions = _expect_human_requirement_dispositions(
         payload["human_requirement_dispositions"],
         context="issue_implementation.human_requirement_dispositions",
+        surfaced_requirement_ids=surfaced_requirement_ids,
     )
     dispositions, human_requirements = _live_human_requirements(
         human_payload,

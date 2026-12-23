@@ -19,6 +19,7 @@ from .config import AgentLoopConfig
 from .errors import (
     CheckoutVerificationError,
     AgentLoopError,
+    IncompleteHumanRequirementDispositionsError,
     ReportWorkdirRefusal,
     NonRepairableEvidenceRejection,
     TESTS_RUN_WORKDIR_REASON,
@@ -27,6 +28,7 @@ from .errors import (
     UnknownPriorItemDispositionError,
     prior_item_disposition_guidance,
 )
+from .human_requirement_dispositions import complete_human_requirement_disposition_error
 from .github import (
     IssueContext,
     PullRequestReviewContext,
@@ -137,11 +139,17 @@ def _validate_issue_implementation_contract(
         requirement_scope="implementation requirements",
         full_omission_fallback="Fetch the issue discussion directly before implementing.",
     )
-    validate_human_requirement_dispositions(
-        parsed.human_requirement_dispositions,
-        surfaced_requirement_ids=prompt_context.surfaced_requirement_ids,
-        context="issue_implementation.human_requirement_dispositions",
-    )
+    try:
+        validate_human_requirement_dispositions(
+            parsed.human_requirement_dispositions,
+            surfaced_requirement_ids=prompt_context.surfaced_requirement_ids,
+            context="issue_implementation.human_requirement_dispositions",
+        )
+    except IncompleteHumanRequirementDispositionsError as exc:
+        raise complete_human_requirement_disposition_error(
+            exc, surfaced_requirement_ids=prompt_context.surfaced_requirement_ids,
+            human_requirements=human_requirements,
+        ) from exc
     validate_structured_human_requirements_acknowledgement(
         parsed.human_requirements.addressed_ids,
         dispositions=parsed.human_requirement_dispositions,
@@ -179,20 +187,27 @@ def _validate_issue_implementation_response(
         requirement_scope="implementation requirements",
         full_omission_fallback="Fetch the issue discussion directly before implementing.",
     ).surfaced_requirement_ids
-    parsed = validate_structured_issue_implementation(
-        text,
-        # Unsurfaced dispositions are dropped before any decision (#2114).
-        surfaced_requirement_ids=surfaced_requirement_ids,
-        required_architecture_impact_contract=(1 if require_architecture_impact else 0),
-        delivered_risk_test_matrix=delivered_risk_test_matrix,
-        delivered_risk_test_matrix_identity=delivered_risk_test_matrix_identity,
-        required_risk_test_matrix_contract=(1 if require_risk_test_matrix_contract else 0),
-        authoritative_test_observations=authoritative_test_observations,
-        delivered_risk_test_matrix_row_ids=delivered_risk_test_matrix_row_ids,
-        execution_catalog=execution_catalog,
-        architecture_status_mode=architecture_status_mode,
-        test_observations_mode=test_observations_mode,
-    )
+    try:
+        parsed = validate_structured_issue_implementation(
+            text,
+            # Unsurfaced dispositions are dropped before any decision (#2114).
+            surfaced_requirement_ids=surfaced_requirement_ids,
+            required_architecture_impact_contract=(1 if require_architecture_impact else 0),
+            delivered_risk_test_matrix=delivered_risk_test_matrix,
+            delivered_risk_test_matrix_identity=delivered_risk_test_matrix_identity,
+            required_risk_test_matrix_contract=(1 if require_risk_test_matrix_contract else 0),
+            authoritative_test_observations=authoritative_test_observations,
+            delivered_risk_test_matrix_row_ids=delivered_risk_test_matrix_row_ids,
+            execution_catalog=execution_catalog,
+            architecture_status_mode=architecture_status_mode,
+            test_observations_mode=test_observations_mode,
+        )
+    except IncompleteHumanRequirementDispositionsError as exc:
+        # One re-ask names every missing ID with its text (#2257).
+        raise complete_human_requirement_disposition_error(
+            exc, surfaced_requirement_ids=surfaced_requirement_ids,
+            human_requirements=human_requirements,
+        ) from exc
     if parsed is None:
         raise AgentLoopError(
             "Issue implementation response must use the required structured `issue_implementation` format."
@@ -1025,26 +1040,36 @@ def _validate_response_with_human_requirements(
     requirement_scope: str,
     full_omission_fallback: str,
 ) -> object:
-    marker_value = marker_validator(text)
+    # Computed first (pure) so a parse-time disposition defect can be
+    # completed with every missing surfaced ID and its text (#2257).
     prompt_context = render_coder_human_requirements_prompt_context(
         human_requirements,
         requirement_scope=requirement_scope,
         full_omission_fallback=full_omission_fallback,
     )
+    try:
+        marker_value = marker_validator(text)
+        # Disposition coverage runs before the acknowledgement check so the
+        # combined typed error takes precedence.
+        if hasattr(marker_value, "human_requirement_dispositions"):
+            kept = validate_human_requirement_dispositions(
+                marker_value.human_requirement_dispositions,
+                surfaced_requirement_ids=prompt_context.surfaced_requirement_ids,
+                context=f"{getattr(marker_value, 'kind', 'structured')}.human_requirement_dispositions",
+            )
+            if is_dataclass(marker_value) and kept != tuple(marker_value.human_requirement_dispositions):
+                # Unsurfaced dispositions were dropped with a warning (#2114).
+                marker_value = dataclasses_replace(marker_value, human_requirement_dispositions=kept)
+    except IncompleteHumanRequirementDispositionsError as exc:
+        raise complete_human_requirement_disposition_error(
+            exc, surfaced_requirement_ids=prompt_context.surfaced_requirement_ids,
+            human_requirements=human_requirements,
+        ) from exc
     validate_human_requirements_acknowledgement(
         text,
         surfaced_requirement_ids=prompt_context.surfaced_requirement_ids,
         requires_direct_discussion_ack=prompt_context.requires_direct_discussion_ack,
     )
-    if hasattr(marker_value, "human_requirement_dispositions"):
-        kept = validate_human_requirement_dispositions(
-            marker_value.human_requirement_dispositions,
-            surfaced_requirement_ids=prompt_context.surfaced_requirement_ids,
-            context=f"{getattr(marker_value, 'kind', 'structured')}.human_requirement_dispositions",
-        )
-        if is_dataclass(marker_value) and kept != tuple(marker_value.human_requirement_dispositions):
-            # Unsurfaced dispositions were dropped with a warning (#2114).
-            marker_value = dataclasses_replace(marker_value, human_requirement_dispositions=kept)
     return marker_value
 
 

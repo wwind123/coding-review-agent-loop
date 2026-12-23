@@ -2,7 +2,7 @@
 
 How the test suite exercises the orchestrator, when the architecture set must change, how architecture context is injected, and how semantic-claim validation degrades the narrowest offending element: architecture-impact parser modes and canonicalization, the reviewer status re-ask, and `test_observations` citation degradation.
 
-Source paths: `src/coding_review_agent_loop/prompts.py`, `src/coding_review_agent_loop/prompt_support.py`, `src/coding_review_agent_loop/review_diff.py`, `src/coding_review_agent_loop/architecture_context.py`, `src/coding_review_agent_loop/architecture_contract.py`, `src/coding_review_agent_loop/protocol.py`, `src/coding_review_agent_loop/protocol_common.py`, `src/coding_review_agent_loop/protocol_discuss.py`, `src/coding_review_agent_loop/protocol_risk.py`, `src/coding_review_agent_loop/validated_agent.py`, `src/coding_review_agent_loop/response_reask.py`, `src/coding_review_agent_loop/response_normalization.py`, `tests/`, `tests/test_architecture_context.py`, `tests/test_architecture_set_validation.py`, `tests/test_response_normalization.py`, `tests/test_docs_guidance.py`, `tests/test_source_file_size.py`.
+Source paths: `src/coding_review_agent_loop/prompts.py`, `src/coding_review_agent_loop/prompt_support.py`, `src/coding_review_agent_loop/review_diff.py`, `src/coding_review_agent_loop/architecture_context.py`, `src/coding_review_agent_loop/architecture_contract.py`, `src/coding_review_agent_loop/protocol.py`, `src/coding_review_agent_loop/protocol_common.py`, `src/coding_review_agent_loop/protocol_discuss.py`, `src/coding_review_agent_loop/protocol_risk.py`, `src/coding_review_agent_loop/validated_agent.py`, `src/coding_review_agent_loop/response_reask.py`, `src/coding_review_agent_loop/human_requirement_dispositions.py`, `src/coding_review_agent_loop/response_normalization.py`, `tests/`, `tests/test_architecture_context.py`, `tests/test_architecture_set_validation.py`, `tests/test_response_normalization.py`, `tests/test_docs_guidance.py`, `tests/test_source_file_size.py`.
 
 ## Reader admission integration
 
@@ -284,7 +284,19 @@ Typed defects keep a targeted hint section ahead of the generic re-ask
 appendix: the missing carried item IDs (`MissingPriorItemDispositionError`),
 the judgement field and its allowed values (`MissingJudgementFieldError`),
 the architecture contract field or the out-of-set canonical document path,
-and the evidence rejection reason.
+the evidence rejection reason, and incomplete human-requirement dispositions
+(`IncompleteHumanRequirementDispositionsError`, #2257).
+
+Human-requirement dispositions are checked in one pass
+(`human_requirement_dispositions.py`): the parser collects every entry's
+missing and invalid fields, and missing surfaced requirement IDs are joined
+into the same typed error. A live `issue_implementation` or `coder_followup`
+that omits the whole field while requirements are surfaced gets the same
+error, which also names any other missing top-level key. The issue,
+planning and PR follow-up validators attach each missing ID's requirement
+text. The hint lists the IDs with sanitized, bounded text, the defective
+entries, the required entry shape and one example. Its kind-specific lines
+cover `addressed_ids` and the blocked-state rule.
 
 A coder re-ask (role `coder`, or a `coder_followup`/`issue_implementation`
 turn) also carries an instruction not to modify, commit or push the checkout.
