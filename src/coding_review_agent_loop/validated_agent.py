@@ -2108,6 +2108,25 @@ def _run_validated_agent_in_scope(
             # agy refused the model name before any model call (#2233): skip
             # it for the run and move forward, with no retry or quota jump.
             rejected_model = antigravity_attempts.models[antigravity_attempts.model_index]
+            # An entry sent unresolved because ``agy models`` had failed gets
+            # the catalog's one retry before it is marked invalid (#2254).
+            # Bounded: the next attempt dispatches this label, so a second
+            # rejection finds the same argument and is marked below.
+            resolution = antigravity_attempts.resolve_current(runner, config)
+            if (
+                resolution is not None
+                and resolution.resolved
+                and resolution.argument != model_argument
+            ):
+                log(
+                    config,
+                    f"{agent_name}: {rejected_model} was sent to agy unresolved; "
+                    f'retrying it as "{resolution.argument}"',
+                )
+                _carry_reask_for_retry()
+                # A dedicated slot: no retry, fallback or quota jump is spent.
+                max_attempts += 1
+                continue
             last_error = f'agy rejected "{rejected_model}" as an invalid model selection'
             last_classification_text = invalid_line
             invalid_transition = antigravity_attempts.next_after_invalid_model(invalid_line)

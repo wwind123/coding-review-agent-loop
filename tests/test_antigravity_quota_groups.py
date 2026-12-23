@@ -2163,3 +2163,96 @@ def test_agy_rejecting_a_resolved_label_uses_the_unchanged_2233_path(
     assert len(_rejected_logs(logs)) == 1
     assert any(f"{GEM1} rejected by agy as an invalid model selection; trying {OPUS}" in line
                for line in logs)
+
+
+# --- a failed `agy models` query is retried before an entry is marked (#2254) ---
+
+CATALOG_DOWN = ("agy: network unavailable", 1)
+
+
+def _retry_runner(outputs, *catalogs):
+    return FakeRunner(antigravity_outputs=list(outputs), antigravity_catalog_outputs=list(catalogs))
+
+
+@pytest.mark.parametrize("chain", [(GEM1,), (GEM1, OPUS)], ids=["one-entry", "two-entry"])
+def test_rejected_raw_id_is_resent_as_its_label_after_the_catalog_retry(
+    tmp_path, agy_catalog_from_runner, chain
+):
+    runner = _retry_runner([_invalid(), ("ok review", 0)], CATALOG_DOWN, (RENAMED_CATALOG, 0))
+    states = []
+    real_from_config = agy.AntigravityAttemptState.from_config.__func__
+
+    def capture(cls, *args, **kwargs):
+        states.append(real_from_config(cls, *args, **kwargs))
+        return states[-1]
+
+    with patch.object(agy.AntigravityAttemptState, "from_config", classmethod(capture)), \
+            workdir_claims.workdir_claim_scope():
+        response, error, models, sleeps, logs, catalog_calls = _catalog_turn(
+            tmp_path, [], runner=runner, agent_max_retries=0, antigravity_models=chain,
+        )
+        memory = agy.quota_memory_for_current_run()
+        assert memory.invalid_models() == {}
+        assert all(memory.entry(g) is None for g in ("gemini", "claude"))
+    assert error is None and response.text == "ok review" and response.model_used == GEM1
+    assert models == [GEM1, HYDROGEN_LABEL] and sleeps == []
+    assert len(catalog_calls) == 2
+    assert [(s.model_index, s.exhaustion_jumps) for s in states] == [(0, 0)]
+    assert _rejected_logs(logs) == []
+    resent = [line for line in logs if "was sent to agy unresolved" in line]
+    assert len(resent) == 1
+    assert f'{GEM1} was sent to agy unresolved; retrying it as "{HYDROGEN_LABEL}"' in resent[0]
+
+
+def test_resent_label_keeps_the_ordinary_retry_budget(tmp_path, agy_catalog_from_runner):
+    runner = _retry_runner(
+        [_invalid(), _fail(HIGH_TRAFFIC), ("ok review", 0)], CATALOG_DOWN, (RENAMED_CATALOG, 0)
+    )
+    with workdir_claims.workdir_claim_scope():
+        response, error, models, sleeps, _l, _c = _catalog_turn(
+            tmp_path, [], runner=runner, agent_max_retries=1, antigravity_models=(GEM1,),
+        )
+    assert error is None and response.text == "ok review"
+    assert models == [GEM1, HYDROGEN_LABEL, HYDROGEN_LABEL] and len(sleeps) == 1
+
+
+def test_rejected_raw_ids_with_a_failed_retry_end_in_the_unsupported_model_stop(
+    tmp_path, agy_catalog_from_runner
+):
+    # A third catalog output would recover the turn, so a third query is visible.
+    runner = _retry_runner(
+        [_invalid(), _invalid(), ("never", 0)], CATALOG_DOWN, CATALOG_DOWN, (RENAMED_CATALOG, 0)
+    )
+    with workdir_claims.workdir_claim_scope():
+        _r, error, models, sleeps, logs, catalog_calls = _catalog_turn(
+            tmp_path, [], runner=runner, agent_max_retries=2, antigravity_models=(GEM1, OPUS),
+        )
+        assert set(agy.quota_memory_for_current_run().invalid_models()) == {GEM1, OPUS}
+    assert type(error) is AgentInvocationError and error.failure_category == "unsupported_model"
+    assert models == [GEM1, OPUS] and sleeps == []
+    assert len(catalog_calls) == 2
+    assert not any("was sent to agy unresolved" in line for line in logs)
+
+
+@pytest.mark.parametrize("after_redispatch", [False, True], ids=["resolved-first", "after-redispatch"])
+def test_rejected_label_is_marked_invalid_without_a_second_dispatch(
+    tmp_path, agy_catalog_from_runner, after_redispatch
+):
+    loaded = (RENAMED_CATALOG, 0)
+    if after_redispatch:
+        runner = _retry_runner(
+            [_invalid(), _invalid(), ("ok review", 0)], CATALOG_DOWN, loaded, loaded
+        )
+        expected = [GEM1, HYDROGEN_LABEL, OPUS_LABEL]
+    else:
+        runner = _retry_runner([_invalid(), ("ok review", 0)], loaded, loaded)
+        expected = [HYDROGEN_LABEL, OPUS_LABEL]
+    with workdir_claims.workdir_claim_scope():
+        response, error, models, sleeps, logs, catalog_calls = _catalog_turn(
+            tmp_path, [], runner=runner, agent_max_retries=0, antigravity_models=(GEM1, OPUS),
+        )
+        assert set(agy.quota_memory_for_current_run().invalid_models()) == {GEM1}
+    assert error is None and response.model_used == OPUS
+    assert models == expected and sleeps == []
+    assert len(catalog_calls) == (2 if after_redispatch else 1)
+    assert len(_rejected_logs(logs)) == 1

@@ -492,7 +492,8 @@ def build_parser() -> argparse.ArgumentParser:
                 "provider capacity retries, or after repeated responses with no recoverable "
                 "structured payload. Entries may be agy model ids (default: "
                 "gemini-4-hydrogen-high claude-opus-5-5-medium) or display labels; each is "
-                "resolved to agy's current label via one cached `agy models` query per run. "
+                "resolved to agy's current label via an `agy models` query cached for the run "
+                "(a failed query is retried once). "
                 "Mutually exclusive with --antigravity-model."
             ),
         )
