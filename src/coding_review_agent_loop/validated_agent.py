@@ -1213,6 +1213,13 @@ def _run_validated_agent_in_scope(
     executable_replacement_provider: AgentName | None = None
     executable_replacement_reason: str | None = None
     ordinary_retries_used = 0
+    # One dedicated retry per turn after a provider usage-policy flag (#2256);
+    # it never consumes or extends agent_max_retries.
+    policy_flag_retries_used = 0
+    # The current attempt's authoritative provider evidence for quota wording
+    # in failure diagnostics (#2256); reset on every attempt so an earlier
+    # attempt's quota error never leaks into a later attempt's report.
+    last_quota_evidence_text: str | None = None
     self_update_deadline: float | None = None
     self_update_stability_error: str | None = None
     # Refusals are diagnostic-only context. Keep only the latest one, without
@@ -1298,6 +1305,7 @@ def _run_validated_agent_in_scope(
             classification_text=diagnostic_classification_text,
             marker_description=marker_description,
             result=last_result,
+            quota_evidence_text=last_quota_evidence_text,
         )
         message += _agy_log_suffix()
         message += diagnostics.format_for_error()
@@ -1502,6 +1510,10 @@ def _run_validated_agent_in_scope(
     while attempt < max_attempts:
         attempt += 1
         replacement_stability_failed = False
+        last_quota_evidence_text = None
+        # Set only by the nonzero-exit and empty-response branches: only their
+        # provider-classified failures may take the usage-policy retry (#2256).
+        policy_flag_eligible = False
         eligibility = (
             antigravity_attempts.ensure_eligible_before_attempt()
             if antigravity_attempts is not None
@@ -2128,6 +2140,11 @@ def _run_validated_agent_in_scope(
             )
             if structured_verdict is not None:
                 reset_evidence_text = structured_verdict.authoritative_text
+            last_quota_evidence_text = (
+                structured_verdict.authoritative_text
+                if structured_verdict is not None
+                else classification_text
+            )
             should_retry = (
                 target_exec_retryable
                 or replacement_stability_failed
@@ -2141,6 +2158,7 @@ def _run_validated_agent_in_scope(
             last_failure_category = _failure_category(
                 classification_text, provider_verdict=structured_verdict
             )
+            policy_flag_eligible = True
             if target_exec_retryable:
                 # The typed runner decision outranks textual classification:
                 # a preflighted CLI mid self-update is transient (#1226).
@@ -2263,6 +2281,11 @@ def _run_validated_agent_in_scope(
             )
             if structured_verdict is not None:
                 reset_evidence_text = structured_verdict.authoritative_text
+            last_quota_evidence_text = (
+                structured_verdict.authoritative_text
+                if structured_verdict is not None
+                else classification_text
+            )
             should_retry = replacement_stability_failed or capture_failed or (
                 structured_verdict.category == "transient"
                 if structured_verdict is not None
@@ -2271,6 +2294,7 @@ def _run_validated_agent_in_scope(
             last_failure_category = _failure_category(
                 classification_text, provider_verdict=structured_verdict
             )
+            policy_flag_eligible = True
             if capture_failed:
                 last_failure_category = "transient"
             capacity = classify_antigravity_capacity(
@@ -3011,6 +3035,36 @@ def _run_validated_agent_in_scope(
                     **_response_identity_fields(result, acquisition_result=validation_acquisition),
                 )
 
+        if (
+            policy_flag_eligible
+            and not should_retry
+            and last_failure_category == "policy-flag"
+        ):
+            # The provider rejected the prompt under its usage policy (#2256).
+            # Often transient, so the turn gets exactly one dedicated retry:
+            # never a quota-reset wait, never the ordinary retry allowance.
+            # Decided before the ordinary transition, which would stop when
+            # agent_max_retries is 0.
+            if policy_flag_retries_used == 0:
+                policy_flag_retries_used += 1
+                # Reserve the slot so replacement replays and same-agent
+                # re-asks cannot squeeze the promised retry out (as #2039).
+                max_attempts += 1
+                _carry_reask_for_retry()
+                delay = _retry_delay(config, attempt)
+                log(
+                    config,
+                    f"{agent_name}: provider usage-policy flag ({last_error}); "
+                    f"retrying once in {delay}s (attempt 2/2)",
+                )
+                runner.run(("sleep", str(delay)), cwd=active_workdir(config))
+                continue
+            log(
+                config,
+                f"{agent_name}: provider usage-policy flag again after its one retry; "
+                "not retrying",
+            )
+            break
         if should_retry:
             quota = None
             if antigravity_attempts is not None:
@@ -3190,6 +3244,7 @@ def _run_validated_agent_in_scope(
         classification_text=last_classification_text,
         marker_description=marker_description,
         result=last_result,
+        quota_evidence_text=last_quota_evidence_text,
     )
     message = _format_invalid_agent_response_error(
         agent_name=agent_name,

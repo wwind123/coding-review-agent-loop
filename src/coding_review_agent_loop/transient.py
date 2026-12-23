@@ -51,7 +51,8 @@ def is_transient_agent_output(text: str) -> bool:
 # Its tiers (#1281): hard billing (402, insufficient_quota, payment required),
 # then a Codex plan usage limit (auth first, else transient quota exhaustion even
 # when it offers to sell credits), then the unchanged soft-billing, availability,
-# auth, transient and deterministic chain.
+# auth, transient and deterministic chain. A usage-policy flag (#2256) sits
+# after the usage-limit tier and before soft billing, with its own auth guard.
 
 _CODEX_EVENT_SHAPED_RE = re.compile(r'^\s*\{\s*"(?:type|id|item|thread_id)"\s*:')
 _CODEX_STDIN_BANNER = "Reading prompt from stdin..."
@@ -65,6 +66,15 @@ _HARD_BILLING_RE = re.compile(r"insufficient_quota|payment required|\b402\b", re
 # again at 3:05 PM". Deliberately narrow: generic "usage" or "limit" never match.
 _USAGE_LIMIT_RE = re.compile(
     r"you'?ve hit your usage limit|usage[_ ]limit[_ ]reached|usage limit (?:reached|exceeded)",
+    re.I,
+)
+# OpenAI usage-policy rejection (#2256), e.g. "Invalid prompt: your prompt was
+# flagged as potentially violating our usage policy". Its own failure kind: not
+# a quota, session limit or billing problem, and often transient, so a turn gets
+# one dedicated retry. Deliberately narrow: a bare "invalid prompt" never matches.
+USAGE_POLICY_FLAG_RE = re.compile(
+    r"flagged as potentially violating (?:our )?usage polic(?:y|ies)|"
+    r"violat(?:es|ing) (?:our )?usage polic(?:y|ies)",
     re.I,
 )
 _DIRTY_CHECKOUT_RE = re.compile(r"dirty (?:checkout|workdir|working tree)", re.I)
@@ -98,7 +108,7 @@ class CodexErrorChannel:
 
 @dataclass(frozen=True)
 class ProviderFailureVerdict:
-    category: Literal["transient", "non-retryable", "deterministic"]
+    category: Literal["transient", "non-retryable", "deterministic", "policy-flag"]
     billing: bool
     text: str
     source: Literal["structured", "stderr", "none"]
@@ -213,6 +223,13 @@ def _classify_structured_provider_error(err: CodexStructuredError) -> tuple[str,
         if any(s in (401, 403) for s in err.statuses) or _STRUCTURED_AUTH_RE.search(text):
             return "non-retryable", False
         return "transient", False
+    if USAGE_POLICY_FLAG_RE.search(text):
+        # Before the soft billing guard (#2256): a policy rejection that echoes
+        # prompt text naming credit or billing is still a policy flag. Auth
+        # evidence keeps its non-retryable verdict.
+        if any(s in (401, 403) for s in err.statuses) or _STRUCTURED_AUTH_RE.search(text):
+            return "non-retryable", False
+        return "policy-flag", False
     if _BILLING_GUARD_RE.search(text):
         return "non-retryable", True
     if any(s >= 500 or s == 429 for s in err.statuses) or _AVAILABILITY_RE.search(text):
@@ -262,6 +279,8 @@ def classify_codex_failure(raw_output: str) -> ProviderFailureVerdict | None:
             category = "transient"
         elif NON_RETRYABLE_AGENT_OUTPUT_RE.search(full):
             category = "non-retryable"
+        elif USAGE_POLICY_FLAG_RE.search(full):
+            category = "policy-flag"
         elif TRANSIENT_AGENT_OUTPUT_RE.search(full):
             category = "transient"
         else:

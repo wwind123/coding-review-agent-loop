@@ -1080,3 +1080,62 @@ def test_ordinary_final_summaries_do_not_match_subagent_wait_phrases() -> None:
         "Please wait while I review the diff.",
     ):
         assert not transient.looks_like_backgrounded_completion(text), text
+
+
+# --- OpenAI usage-policy flag (#2256) ----------------------------------------
+
+_POLICY = (
+    "Invalid prompt: your prompt was flagged as potentially violating our usage policy. "
+    "Please try again with a different prompt: https://platform.openai.com/docs/guides/reasoning"
+)
+# The #2560 shape: item events, then the error event and turn.failed.
+_POLICY_STREAM = _stream(
+    _ev(type="thread.started", thread_id="t-1"),
+    _ev(type="item.completed", item={"type": "agent_message", "text": "Opened PR #2581."}),
+    _ev(type="error", message=_POLICY),
+    _ev(type="turn.failed", error={"message": _POLICY}),
+)
+
+
+def test_codex_policy_flag_stream_is_its_own_category() -> None:
+    verdict = transient.classify_codex_failure(_POLICY_STREAM)
+    assert verdict.source == "structured"
+    assert verdict.category == "policy-flag"
+    assert verdict.billing is False
+    assert "usage policy" in verdict.authoritative_text
+
+
+def test_codex_policy_flag_stderr_only_is_policy_flag() -> None:
+    raw = _stream(_ev(type="thread.started", thread_id="t-1"), f"ERROR: {_POLICY}")
+    verdict = transient.classify_codex_failure(raw)
+    assert verdict.source == "stderr"
+    assert verdict.category == "policy-flag"
+
+
+def test_bare_invalid_prompt_is_not_a_policy_flag() -> None:
+    assert not transient.USAGE_POLICY_FLAG_RE.search("Invalid prompt: missing field")
+    raw = _ev(type="turn.failed", error={"code": "invalid_prompt", "message": "Invalid prompt"})
+    assert transient.classify_codex_failure(raw).category == "deterministic"
+
+
+@pytest.mark.parametrize(
+    "error, expected",
+    [
+        ({"message": _USAGE}, "transient"),
+        ({"message": "429 Too Many Requests; rate limit"}, "transient"),
+        ({"message": f"401 Unauthorized. {_POLICY}"}, "non-retryable"),
+        ({"message": _POLICY, "status": 403}, "non-retryable"),
+        ({"message": f"{_POLICY} Prompt: check my credit card billing"}, "policy-flag"),
+        ({"message": "Selected model is at capacity; auth proxy busy"}, "transient"),
+    ],
+    ids=["usage-limit", "429", "401-policy", "403-policy", "echoed-billing", "capacity-auth-proxy"],
+)
+def test_policy_flag_tier_preserves_quota_auth_and_billing(error, expected) -> None:
+    verdict = transient.classify_codex_failure(_ev(type="turn.failed", error=error))
+    assert verdict.category == expected
+    assert verdict.billing is False
+
+
+def test_policy_flag_never_matches_quota_or_transient_patterns() -> None:
+    assert not transient.TRANSIENT_AGENT_OUTPUT_RE.search(_POLICY)
+    assert not transient.NON_RETRYABLE_AGENT_OUTPUT_RE.search(_POLICY)
