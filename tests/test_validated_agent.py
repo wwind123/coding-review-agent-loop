@@ -541,8 +541,8 @@ def _pol_ok(text):
     return _PolAgentResult(text=text, raw_output="", returncode=0, provider="codex")
 
 
-def _pol_run(tmp_path, results, *, retries, monkeypatch=None, **extra):
-    config = make_config(tmp_path, coder="codex", agent_max_retries=retries,
+def _pol_run(tmp_path, results, *, retries, agent="codex", monkeypatch=None, **extra):
+    config = make_config(tmp_path, coder=agent, agent_max_retries=retries,
                          agent_retry_backoff_seconds=(0, 0))
     runner = _FakeRunner()
     with _pol_patch(
@@ -551,7 +551,7 @@ def _pol_run(tmp_path, results, *, retries, monkeypatch=None, **extra):
     ) as invoke:
         try:
             response = validated_agent_module._run_validated_agent(
-                runner, agent="codex", config=config, prompt="Implement the issue.",
+                runner, agent=agent, config=config, prompt="Implement the issue.",
                 marker_description="structured issue_implementation result",
                 **_deg_issue_validators(), require_architecture_impact_contract=True,
                 **extra,
@@ -826,16 +826,102 @@ def test_mixed_stderr_policy_flag_retry_succeeds(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "raw",
+    "raw,category",
     [
-        "\n".join([json.dumps({"type": "thread.started", "thread_id": "t"}),
-                   f"HTTP 403: {_POLICY_MESSAGE}"]),
-        f"HTTP 403: {_POLICY_MESSAGE}",
+        ("\n".join([json.dumps({"type": "thread.started", "thread_id": "t"}),
+                    f"HTTP 403: {_POLICY_MESSAGE}"]), "non-retryable"),
+        # Plain text is not provider-owned (#2261), so the policy tier and its
+        # bare-status auth guard do not apply.
+        (f"HTTP 403: {_POLICY_MESSAGE}", "deterministic"),
     ],
     ids=["codex-stderr", "plain-text"],
 )
-def test_policy_flag_with_auth_status_gets_no_policy_retry(tmp_path, raw):
+def test_policy_flag_with_auth_status_gets_no_policy_retry(tmp_path, raw, category):
     error, invoke, _runner = _pol_run(tmp_path, [_pol_stderr_result(raw)] * 3, retries=0)
     assert isinstance(error, _DegInvocationError)
     assert invoke.call_count == 1
-    assert error.failure_category == "non-retryable"
+    assert error.failure_category == category
+
+
+# --- #2261: model prose quoting the policy phrase is not a provider flag -----
+
+_POL_PROSE = (
+    "I stopped before finishing. The issue says a prompt was 'flagged as "
+    "potentially violating our usage policy' and asks for a retry."
+)
+_POL_CLAUDE_JSON = json.dumps(
+    {"type": "result", "subtype": "error_max_turns", "is_error": True, "result": _POL_PROSE}
+)
+
+
+def _assert_prose_is_not_a_policy_flag(error, invoke, runner):
+    assert isinstance(error, _DegInvocationError)
+    assert invoke.call_count == 1
+    assert _pol_sleeps(runner) == []
+    assert error.failure_category == "deterministic"
+    # The diagnostic may excerpt the agent's own prose, so check the wording
+    # the loop adds rather than the phrase itself.
+    message = str(error)
+    assert "Failure category: policy-flag" not in message
+    assert "the provider rejected the prompt under its usage policy" not in message
+    assert "the provider flagged the prompt under its usage policy" not in message
+
+
+@pytest.mark.parametrize(
+    "agent,raw",
+    [
+        ("claude", _POL_CLAUDE_JSON),
+        ("gemini", _POL_PROSE),
+        ("codex", _POL_PROSE),
+        ("antigravity", _POL_PROSE),
+    ],
+    ids=["claude", "gemini", "codex-legacy", "antigravity"],
+)
+def test_prose_quoting_policy_phrase_on_nonzero_exit_is_not_retried(tmp_path, agent, raw):
+    failed = _PolAgentResult(text=_POL_PROSE, raw_output=raw, returncode=1, provider=agent)
+    _assert_prose_is_not_a_policy_flag(
+        *_pol_run(tmp_path, [failed] * 3, retries=0, agent=agent)
+    )
+
+
+@pytest.mark.parametrize(
+    "agent,raw",
+    [("claude", _POL_CLAUDE_JSON), ("gemini", _POL_PROSE), ("codex", _POL_PROSE)],
+    ids=["claude", "gemini", "codex-legacy"],
+)
+def test_prose_quoting_policy_phrase_with_empty_response_is_not_retried(tmp_path, agent, raw):
+    empty = _PolAgentResult(text="", raw_output=raw, returncode=0, provider=agent)
+    _assert_prose_is_not_a_policy_flag(
+        *_pol_run(tmp_path, [empty] * 3, retries=0, agent=agent)
+    )
+
+
+def test_codex_stderr_policy_flag_with_empty_response_keeps_its_dedicated_retry(tmp_path):
+    empty = _PolAgentResult(
+        text="", raw_output=_POL_MIXED_STDERR, returncode=0, provider="codex"
+    )
+    error, invoke, _runner = _pol_run(tmp_path, [empty] * 3, retries=0)
+    assert isinstance(error, _DegInvocationError)
+    assert invoke.call_count == 2
+    assert error.failure_category == "policy-flag"
+
+
+@pytest.mark.parametrize(
+    "prose,provider_error,category",
+    [
+        ("Working on it.", _POLICY_MESSAGE, "policy-flag"),
+        (_POL_PROSE, "UNKNOWN (code 2)", "deterministic"),
+    ],
+    ids=["typed-flag", "prose-only"],
+)
+def test_failed_antigravity_envelope_classifies_the_typed_error_without_a_policy_retry(
+    tmp_path, prose, provider_error, category
+):
+    failed = _PolAgentResult(
+        text=prose, raw_output=prose, returncode=0, provider="antigravity",
+        provider_error_text=provider_error,
+    )
+    error, invoke, _runner = _pol_run(tmp_path, [failed] * 3, retries=0, agent="antigravity")
+    assert isinstance(error, _DegInvocationError)
+    assert invoke.call_count == 1
+    assert error.failure_category == category
