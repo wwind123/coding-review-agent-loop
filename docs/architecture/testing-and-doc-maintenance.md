@@ -293,8 +293,8 @@ missing and invalid fields, and missing surfaced requirement IDs are joined
 into the same typed error. A live `issue_implementation` or `coder_followup`
 that omits the whole field while requirements are surfaced gets the same
 error, which also names any other missing top-level key. The issue,
-planning and PR follow-up validators attach each missing ID's requirement
-text. The hint lists the IDs with sanitized, bounded text, the defective
+planning, plan-review and PR follow-up validators attach each missing ID's
+requirement text. The hint lists the IDs with sanitized, bounded text, the defective
 entries, the required entry shape and one example. Its kind-specific lines
 cover `addressed_ids` and the blocked-state rule.
 
