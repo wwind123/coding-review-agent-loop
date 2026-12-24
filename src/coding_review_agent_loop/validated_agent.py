@@ -123,6 +123,7 @@ from .agent_failure import (
     _operation_description_from_context,
     _failed_run_diagnostics,
     _agent_failure_classification,
+    _provider_owned_failure_text,
     _agent_failure_classification_text,
 )
 from .architecture_contract import (
@@ -2179,7 +2180,9 @@ def _run_validated_agent_in_scope(
                 )
             )
             last_failure_category = _failure_category(
-                classification_text, provider_verdict=structured_verdict
+                classification_text,
+                provider_verdict=structured_verdict,
+                provider_text=_provider_owned_failure_text(result, provider_verdict),
             )
             policy_flag_eligible = True
             if last_failure_category == "policy-flag":
@@ -2325,7 +2328,9 @@ def _run_validated_agent_in_scope(
                 else _is_transient_agent_output(classification_text)
             )
             last_failure_category = _failure_category(
-                classification_text, provider_verdict=structured_verdict
+                classification_text,
+                provider_verdict=structured_verdict,
+                provider_text=_provider_owned_failure_text(result, provider_verdict),
             )
             policy_flag_eligible = True
             if last_failure_category == "policy-flag":
@@ -2389,12 +2394,15 @@ def _run_validated_agent_in_scope(
                     f"Antigravity reported a failed turn ({result.provider_error_text}); "
                     f"fallback response rejected: {exc.validation_error}"
                 )[:2000]
-                classification_text, _provider_verdict = _agent_failure_classification(
+                classification_text, provider_verdict = _agent_failure_classification(
                     result, phase="command"
                 )
                 last_classification_text = classification_text
                 should_retry = _is_transient_agent_output(classification_text)
-                last_failure_category = _failure_category(classification_text)
+                last_failure_category = _failure_category(
+                    classification_text,
+                    provider_text=_provider_owned_failure_text(result, provider_verdict),
+                )
                 # A non-SUCCESS envelope is a failed invocation even at exit 0.
                 capacity = classify_antigravity_capacity(
                     classification_text,

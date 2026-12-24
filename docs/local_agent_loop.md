@@ -10790,13 +10790,18 @@ correlated with a retryable `429 RESOURCE_EXHAUSTED` provider frame is quota
 exhaustion and falls back (see [Quota groups and fallback](#quota-groups-and-fallback)).
 
 A provider usage-policy rejection (OpenAI's `your prompt was flagged as
-potentially violating our usage policy`, from the Codex error stream or plain
-stderr) is its own failure category, `policy-flag`. It is not a quota or
-session limit and is often transient, so the turn is retried exactly once,
-whatever `--agent-max-retries` says, and that retry neither spends nor extends
-the ordinary retry allowance. It never waits for a quota reset. A second flag
+potentially violating our usage policy`) is its own failure category,
+`policy-flag`. It is read only from text the provider owns: the Codex error
+stream, Codex stderr lines beside that stream, or a typed Antigravity provider
+error. Agent-written text that quotes the phrase does not count. The flag is
+not a quota or session limit and is often transient, so a turn that exits
+nonzero or returns an empty response is retried exactly once, whatever
+`--agent-max-retries` says, and that retry neither spends nor extends the
+ordinary retry allowance. It never waits for a quota reset. A second flag
 fails the turn with `Failure category: policy-flag` and a plain-words
-suggestion. As with any failed exit, a valid response file that the agent wrote
+suggestion. One exception: an Antigravity turn that exits zero but reports a
+failed turn, and whose fallback response is invalid, keeps the `policy-flag`
+category but gets no dedicated retry. As with any failed exit, a valid response file that the agent wrote
 to its assigned path before the failure is still validated and accepted
 (recorded as `accepted_nonzero_exit`), so a PR it opened goes on to review.
 

@@ -821,6 +821,7 @@ from .agent_failure import (
     _failed_response_recording_reason,
     _public_response_file_diagnostic,
     _failed_run_diagnostics,
+    _provider_owned_failure_text,
     _agent_failure_classification_text,
 )
 from .architecture_contract import (

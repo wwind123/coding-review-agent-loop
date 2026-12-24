@@ -522,8 +522,13 @@ def _failure_category(
     public_response: bool = False,
     repair_expected_kind: str | None = None,
     provider_verdict: ProviderFailureVerdict | None = None,
+    provider_text: str | None = None,
 ) -> str:
-    """Classify a failure for logging: helps users decide whether to rerun or fix config/code."""
+    """Classify a failure for logging: helps users decide whether to rerun or fix config/code.
+
+    ``provider_text`` is the part of the failure the provider is known to own
+    (see ``_provider_owned_failure_text``). Only it can yield ``policy-flag``.
+    """
     if not text.strip():
         return "empty-response"
     if provider_verdict is not None and provider_verdict.source == "structured":
@@ -563,11 +568,12 @@ def _failure_category(
         if _is_transient_public_response(text, repair_expected_kind=repair_expected_kind):
             return "transient"  # extracted provider diagnostic — rerun may help
         return "deterministic"  # public response protocol/content issue
-    policy = classify_usage_policy_text(text)
+    policy = classify_usage_policy_text(provider_text or "")
     if policy is not None:
-        # Provider usage-policy rejection (#2256). After the public-response
-        # block, so agent-authored text quoting the phrase stays deterministic;
-        # auth evidence such as a bare 403 stays non-retryable.
+        # Provider usage-policy rejection (#2256). Matched only against
+        # provider-owned text (#2261): ``text`` may be a whole capture, where
+        # model prose can quote the phrase. Auth evidence in the provider text,
+        # such as a bare 403, stays non-retryable.
         return policy
     if TRANSIENT_AGENT_OUTPUT_RE.search(text):
         return "transient"  # rate-limit/infra — rerun may help
@@ -1682,6 +1688,20 @@ def _agent_failure_classification(
     if provider_error:
         return f"{base}\n{provider_error}" if base else provider_error, None
     return base, None
+
+
+def _provider_owned_failure_text(
+    result: AgentResult, verdict: ProviderFailureVerdict | None
+) -> str | None:
+    """Return the failure text the provider is known to own, or None (#2261).
+
+    That is the Codex provider channel (structured errors or stderr lines) or
+    a typed Antigravity error. Claude, Gemini and plain-text Codex captures mix
+    provider output with model prose, so they own none.
+    """
+    if verdict is not None:
+        return verdict.text
+    return getattr(result, "provider_error_text", None)
 
 
 def _agent_failure_classification_text(

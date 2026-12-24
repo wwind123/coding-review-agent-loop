@@ -486,8 +486,16 @@ _POLICY_TEXT = (
 )
 
 
-def test_policy_flag_plain_text_is_policy_flag_category():
-    assert _failure_category(f"ERROR: {_POLICY_TEXT}") == "policy-flag"
+def test_policy_flag_provider_text_is_policy_flag_category():
+    text = f"ERROR: {_POLICY_TEXT}"
+    assert _failure_category(text, provider_text=text) == "policy-flag"
+
+
+def test_policy_phrase_without_provider_text_is_not_a_policy_flag():
+    # Text of unknown ownership may be model prose quoting the phrase (#2261).
+    text = f"ERROR: {_POLICY_TEXT}"
+    assert _failure_category(text) == "deterministic"
+    assert _failure_category(text, provider_text="tool crashed") == "deterministic"
 
 
 def test_public_response_quoting_policy_phrase_stays_deterministic():
@@ -520,4 +528,67 @@ def test_policy_flag_suggestion_and_category_hint_use_plain_words():
 
 @pytest.mark.parametrize("prefix", ["HTTP 403: ", "HTTP 401: ", "Forbidden: "])
 def test_policy_flag_text_with_auth_evidence_stays_non_retryable(prefix):
-    assert _failure_category(f"{prefix}{_POLICY_TEXT}") == "non-retryable"
+    text = f"{prefix}{_POLICY_TEXT}"
+    assert _failure_category(text, provider_text=text) == "non-retryable"
+    assert _failure_category(text) != "policy-flag"
+
+
+_CODEX_STARTED = json.dumps({"type": "thread.started", "thread_id": "t"})
+_CODEX_PROSE = json.dumps(
+    {"type": "item.completed", "item": {"type": "agent_message", "text": _POLICY_TEXT}}
+)
+
+
+@pytest.mark.parametrize(
+    "provider,raw,provider_error,expected",
+    [
+        (
+            "codex",
+            "\n".join([
+                _CODEX_PROSE,
+                json.dumps({"type": "turn.failed", "error": {"message": "provider said no"}}),
+            ]),
+            None,
+            "message: provider said no",
+        ),
+        ("codex", f"{_CODEX_STARTED}\nERROR: stderr line", None, "ERROR: stderr line"),
+        ("codex", _POLICY_TEXT, None, None),
+        ("claude", json.dumps({"result": _POLICY_TEXT}), None, None),
+        ("gemini", _POLICY_TEXT, None, None),
+        ("antigravity", _POLICY_TEXT, None, None),
+        ("antigravity", _POLICY_TEXT, "INTERNAL (code 500)", "INTERNAL (code 500)"),
+    ],
+    ids=[
+        "codex-structured", "codex-stderr", "codex-legacy", "claude", "gemini",
+        "antigravity-prose", "antigravity-typed",
+    ],
+)
+def test_provider_owned_failure_text_excludes_model_prose(provider, raw, provider_error, expected):
+    result = AgentResult(
+        text="", raw_output=raw, returncode=1, provider=provider,
+        provider_error_text=provider_error,
+    )
+    _text, verdict = agent_failure._agent_failure_classification(result, phase="command")
+    assert agent_failure._provider_owned_failure_text(result, verdict) == expected
+
+
+@pytest.mark.parametrize(
+    "prose,provider_error,expected",
+    [
+        ("Working on it.", _POLICY_TEXT, "policy-flag"),
+        ("Working on it.", f"HTTP 403: {_POLICY_TEXT}", "non-retryable"),
+        (_POLICY_TEXT, "UNKNOWN (code 2)", "deterministic"),
+    ],
+    ids=["typed-flag", "typed-flag-with-auth", "prose-only"],
+)
+def test_antigravity_policy_category_comes_from_the_typed_error(prose, provider_error, expected):
+    result = AgentResult(
+        text=prose, raw_output=prose, returncode=0, provider="antigravity",
+        provider_error_text=provider_error,
+    )
+    text, verdict = agent_failure._agent_failure_classification(result, phase="command")
+    assert prose in text and provider_error in text
+    category = _failure_category(
+        text, provider_text=agent_failure._provider_owned_failure_text(result, verdict)
+    )
+    assert category == expected
