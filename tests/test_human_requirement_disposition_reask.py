@@ -10,6 +10,7 @@ from agent_loop_helpers import (
     patch_object_in,
     structured_coder_followup,
     structured_issue_implementation,
+    structured_plan_review,
 )
 from coding_review_agent_loop.agents.base import AgentResult
 from coding_review_agent_loop.errors import (
@@ -29,7 +30,10 @@ from coding_review_agent_loop.protocol import (
     validate_structured_plan_state,
 )
 from coding_review_agent_loop.protocol_markers import scan_reserved_markers
-from coding_review_agent_loop.unresolved_items import _validate_coder_followup_response
+from coding_review_agent_loop.unresolved_items import (
+    _validate_coder_followup_response,
+    _validate_plan_review_response,
+)
 from coding_review_agent_loop.validated_agent import _reask_hint_prompt, _run_validated_agent
 import coding_review_agent_loop.response_validation as response_validation
 import coding_review_agent_loop.validated_agent as validated_agent
@@ -297,6 +301,51 @@ def test_pr_followup_gets_requirement_text():
     assert exc.missing_ids == (IDS[0],)
     assert exc.requirement_texts[IDS[0]] == "Keep the public API unchanged."
     assert "Keep the public API unchanged." in human_requirement_dispositions_reask_prompt("PROMPT", exc)
+
+
+# --- validator-missing-text / validator-combined-defect (#2262) ---
+
+
+def _validate_plan_review(text, requirements):
+    return _validate_plan_review_response(
+        text, reviewer="Codex", unresolved_items=(),
+        surfaced_requirement_ids=tuple(req.requirement_id for req in requirements),
+        human_requirements=requirements, architecture_status_mode="legacy",
+    )
+
+
+@pytest.mark.parametrize("field_absent", [False, True])
+def test_plan_review_missing_ids_carry_requirement_text(field_absent):
+    """`validator-missing-text`."""
+    text = structured_plan_review(human_requirement_dispositions=[])
+    if field_absent:
+        text = _drop_field(text, "human_requirement_dispositions")
+    with pytest.raises(IncompleteHumanRequirementDispositionsError) as info:
+        _validate_plan_review(text, REQS[:2])
+    exc = info.value
+    assert exc.missing_ids == tuple(sorted(IDS[:2]))
+    assert exc.requirement_texts == {req.requirement_id: req.body for req in REQS[:2]}
+    hint_lines = human_requirement_dispositions_reask_prompt("PROMPT", exc).splitlines()
+    for requirement in REQS[:2]:
+        assert f"- {requirement.requirement_id}: {requirement.body}" in hint_lines
+        assert f"- {requirement.requirement_id}" not in hint_lines
+
+
+def test_plan_review_blank_evidence_and_missing_id_are_one_error():
+    """`validator-combined-defect`."""
+    text = structured_plan_review(human_requirement_dispositions=[_entry(IDS[0], evidence="  ")])
+    with pytest.raises(IncompleteHumanRequirementDispositionsError) as info:
+        _validate_plan_review(text, REQS[:2])
+    exc = info.value
+    assert exc.missing_ids == (IDS[1],)
+    assert [(d.index, d.requirement_id, d.invalid_fields) for d in exc.entry_defects] == [
+        (0, IDS[0], ("evidence",))
+    ]
+    assert exc.requirement_texts == {IDS[1]: REQS[1].body}
+    hint = human_requirement_dispositions_reask_prompt("PROMPT", exc)
+    assert f"- {IDS[1]}: {REQS[1].body}" in hint.splitlines()
+    assert f"- entry [0] ({IDS[0]}): invalid evidence" in hint.splitlines()
+    assert REQS[0].body not in hint
 
 
 def test_complete_dispositions_are_accepted_and_unsurfaced_entry_cannot_cover():

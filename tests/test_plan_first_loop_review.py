@@ -1496,6 +1496,43 @@ def test_acknowledgement_gate_bypasses_unnecessary_blockers(tmp_path, monkeypatc
     assert sum(cmd[0] == "claude" for cmd, _cwd in runner.commands) == 1
 
 
+@pytest.mark.parametrize("review_parallel", [False, True])
+def test_plan_review_reask_names_missing_requirement_text(tmp_path, monkeypatch, review_parallel):
+    """`loop-sequential-reask` / `loop-parallel-reask` (#2262)."""
+    requirement, plan, _unacknowledged, acknowledged, panel = _repaired_acknowledgement_fixtures()
+    omitted = structured_plan_review(state="approved", human_requirements_resolved=True)
+    runner = _FakeRunner(
+        claude_outputs=[plan], codex_outputs=[omitted, acknowledged], gemini_outputs=[panel],
+    )
+    real_context = discuss_loop.get_issue_context
+
+    def context(runner_arg, **kwargs):
+        return replace(real_context(runner_arg, **kwargs), human_requirements=(requirement,))
+
+    patch_attr_in(monkeypatch, (
+        discuss_loop, execution_policy, child_plan_binding, pr_loop_support,
+        pr_loop, plan_first_loop_module, issue_loop, plan_execution,
+    ), "get_issue_context", context)
+    config = make_config(
+        tmp_path, reviewer=("codex", "gemini"), max_rounds=1,
+        plan_execution_mode="plan-only", review_parallel=review_parallel,
+    )
+    assert run_issue_loop(runner, issue_number=56, config=config, plan_first=True) == 0
+
+    codex_prompts = [cmd[-1] for cmd, _cwd in runner.commands if cmd[:2] == ["codex", "exec"]]
+    assert len(codex_prompts) == 2
+    # The original prompt also carries the body, so match the hint's own line.
+    heading = "## Previous response not accepted: human requirement dispositions"
+    assert heading not in codex_prompts[0]
+    hint = codex_prompts[1].split(heading, 1)[1]
+    assert f"- {requirement.requirement_id}: {requirement.body}" in hint.splitlines()
+    # The peer's valid review is not re-asked, and no planning round is consumed.
+    assert sum(cmd[:1] == ["gemini"] for cmd, _cwd in runner.commands) == 1
+    assert sum(cmd[:1] == ["claude"] for cmd, _cwd in runner.commands) == 1
+    assert {record.round_number for record in _plan_round_records(runner)} == {1}
+    assert "Approved plan:" in runner.comments[-1]
+
+
 def test_plan_first_grafana_requirement_blocks_admin_html_only_plan_then_accepts_integration(tmp_path):
     """A reviewer must reject a lookalike local UI until the named integration is planned."""
     runner = FakeRunner(

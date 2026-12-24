@@ -2125,7 +2125,8 @@ def _run_plan_first_loop_body(
                 surfaced_requirement_ids=_surfaced_reviewer_requirement_ids(
                     issue_context.human_requirements,
                     requirement_scope="planning requirements",
-                ), architecture_status_mode=mode,
+                ), human_requirements=issue_context.human_requirements,
+                architecture_status_mode=mode,
             ))
 
         def _plan_publication(reviewer_name: str):
@@ -3451,7 +3452,8 @@ def _run_plan_first_loop_body(
                     surfaced_requirement_ids=_surfaced_reviewer_requirement_ids(
                         issue_context.human_requirements,
                         requirement_scope="planning requirements",
-                    ), architecture_status_mode=mode,
+                    ), human_requirements=issue_context.human_requirements,
+                    architecture_status_mode=mode,
                 ))
                 review_response, sequential_failure = _capture_agent_invocation(lambda reviewer=reviewer, sequential_plan_validators=sequential_plan_validators: _same_round_replay_or_invoke(
                     runner,

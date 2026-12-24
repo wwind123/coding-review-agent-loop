@@ -2284,21 +2284,29 @@ def _validate_plan_review_response(
     unresolved_items: Sequence[UnresolvedReviewItem],
     current_round_items: Sequence[UnresolvedReviewItem] = (),
     surfaced_requirement_ids: Sequence[str] = (),
+    human_requirements: Sequence[object] = (),
     architecture_status_mode: str,
 ) -> ParsedPlanReview:
-    parsed = parse_plan_review(
-        text,
-        reviewer=reviewer,
-        architecture_status_mode=architecture_status_mode,
-        surfaced_requirement_ids=surfaced_requirement_ids,
-        # Non-carried dispositions are dropped and recorded (#2100).
-        carried_item_ids=(frozenset(item.item_id for item in unresolved_items), frozenset()),
-    )
-    kept_requirement_dispositions = validate_human_requirement_dispositions(
-        parsed.human_requirement_dispositions,
-        surfaced_requirement_ids=surfaced_requirement_ids,
-        context="plan_review.human_requirement_dispositions",
-    )
+    try:
+        parsed = parse_plan_review(
+            text,
+            reviewer=reviewer,
+            architecture_status_mode=architecture_status_mode,
+            surfaced_requirement_ids=surfaced_requirement_ids,
+            # Non-carried dispositions are dropped and recorded (#2100).
+            carried_item_ids=(frozenset(item.item_id for item in unresolved_items), frozenset()),
+        )
+        kept_requirement_dispositions = validate_human_requirement_dispositions(
+            parsed.human_requirement_dispositions,
+            surfaced_requirement_ids=surfaced_requirement_ids,
+            context="plan_review.human_requirement_dispositions",
+        )
+    except IncompleteHumanRequirementDispositionsError as exc:
+        # The plan-review re-ask names each missing ID with its text (#2262).
+        raise complete_human_requirement_disposition_error(
+            exc, surfaced_requirement_ids=surfaced_requirement_ids,
+            human_requirements=human_requirements,
+        ) from exc
     if kept_requirement_dispositions != parsed.human_requirement_dispositions:
         # Unsurfaced dispositions were dropped with a warning; the accepted
         # review carries only the kept tuple, so nothing renders them (#2114).
