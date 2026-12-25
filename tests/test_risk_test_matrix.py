@@ -540,7 +540,7 @@ def test_orchestrator_derivation_ignores_prior_turn_failure(monkeypatch, tmp_pat
     monkeypatch.setattr(
         response_validation,
         "reconcile_test_observations",
-        lambda observations, **_kwargs: SimpleNamespace(observations=tuple(observations)),
+        lambda observations, **_kwargs: SimpleNamespace(observations=tuple(observations), clearing_passes=()),
     )
     runner = SimpleNamespace(
         local_test_observations=lambda: (prior_failure, current_pass),
@@ -621,7 +621,7 @@ def test_orchestrator_derivation_excludes_out_of_checkout_broker_runs(
     monkeypatch.setattr(
         response_validation,
         "reconcile_test_observations",
-        lambda observations, **_kwargs: SimpleNamespace(observations=tuple(observations)),
+        lambda observations, **_kwargs: SimpleNamespace(observations=tuple(observations), clearing_passes=()),
     )
     catalog = (baseline, failing_baseline, in_checkout)
     runner = SimpleNamespace(local_test_observations=lambda: catalog)
@@ -715,7 +715,7 @@ def test_orchestrator_derivation_keeps_unvalidatable_failures_in_journal(
     monkeypatch.setattr(
         response_validation,
         "reconcile_test_observations",
-        lambda observations, **_kwargs: SimpleNamespace(observations=tuple(observations)),
+        lambda observations, **_kwargs: SimpleNamespace(observations=tuple(observations), clearing_passes=()),
     )
     catalog = (unvalidatable_failure, in_checkout_pass)
     runner = SimpleNamespace(local_test_observations=lambda: catalog)

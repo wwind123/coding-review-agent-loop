@@ -1099,3 +1099,40 @@ def test_unverified_later_pass_never_masks_the_latest_meaningful_reason(tmp_path
     assert evidence_module.REASON_PASS_NOT_PARENT_OBSERVED not in block.split("Receipt-to-handle")[0]
     sentence = unsuperseded_receipts_sentence(bounded_evidence_for_round(evidence))
     assert f"latest later pass rejected: {env_reason}" in sentence
+
+
+def test_prompt_and_stop_message_explain_the_missing_variable_route(tmp_path):
+    """Issue #2268: neither text presents the exact rerun as the only way out."""
+    from agent_loop_helpers import make_config
+    from coding_review_agent_loop.environment_addition import (
+        MISSING_VARIABLE_RULE,
+        REASON_FAILED_TESTS_NOT_PROVEN,
+        REASON_TEST_RESULTS_UNAVAILABLE,
+    )
+    from coding_review_agent_loop.no_progress import render_no_progress_message
+    from coding_review_agent_loop.prompts import build_followup_prompt
+
+    assert is_supersession_reason(REASON_FAILED_TESTS_NOT_PROVEN)
+    assert is_supersession_reason(REASON_TEST_RESULTS_UNAVAILABLE)
+    registry = EnvironmentIdentityRegistry()
+    failure = _obs("open-failure", "failed", 0, registry=registry)
+    refused = _obs(
+        "refused-pass", "passed", 1, registry=registry,
+        environment={"PATH": "/usr/bin", TEMP_NAME: TEMP_VALUE},
+    )
+    evidence = reconcile_test_observations([failure, refused], registry=registry)
+    block = unsuperseded_failure_rerun_block(evidence, RerunCatalog(), tmp_path, PREFIX)
+    prompt = build_followup_prompt(
+        7, 2, "review text", make_config(tmp_path), local_test_failure_context=block,
+    )
+    stop = render_no_progress_message(
+        lead="PR #7: ", subject_label="head", subject="a" * 40, k=3, rounds=(4, 5, 6),
+        item_lines=("- [item-1] evidence",),
+        evidence=unsuperseded_receipts_sentence(bounded_evidence_for_round(evidence)),
+    )
+    for text in (prompt, stop):
+        assert MISSING_VARIABLE_RULE in text
+        assert REASON_TEST_RESULTS_UNAVAILABLE in text
+        assert TEMP_VALUE not in text and TEMP_NAME not in text
+    assert "replays the recorded environment" in MISSING_VARIABLE_RULE
+    assert "`NAME=... agent-loop run-tests -- <same command>`" in MISSING_VARIABLE_RULE

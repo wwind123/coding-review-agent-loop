@@ -85,7 +85,9 @@ from .risk_coverage_map import (
     check_coverage_map,
     coverage_map_applies,
 )
-from .local_test_evidence import reconcile_test_observations, stable_tracked_tree_snapshot
+from .local_test_evidence import (
+    apply_clearing_verdicts, reconcile_test_observations, stable_tracked_tree_snapshot,
+)
 from .workdirs import active_workdir
 from .worktree_hints import dependency_remedy
 from .workdir_guard import (
@@ -238,6 +240,20 @@ def _current_test_turn_observations(runner: Runner) -> tuple[object, ...]:
     return tuple(
         observation for observation in observations
         if observation_turn_id(observation) == turn_id
+    )
+
+
+def _other_turn_observations(runner: Runner, invocation_id: str | None) -> tuple[object, ...]:
+    """Live rows of this process that belong to another turn (#2268)."""
+    observations = getattr(runner, "local_test_observations", None)
+    if invocation_id is None or not callable(observations):
+        return ()
+    return tuple(
+        observation for observation in observations()
+        if (
+            observation.get("turn_id") if isinstance(observation, Mapping)
+            else getattr(observation, "turn_id", None)
+        ) != invocation_id
     )
 
 
@@ -601,6 +617,7 @@ def _derive_authenticated_risk_evidence_for_coder(
     assigned_worktree_head: str | None = None,
     _closed_execution_catalog: Sequence[object] | None = None,
     _journal_observations: Sequence[object] | None = None,
+    _earlier_turn_observations: Sequence[object] | None = None,
     _correction_attempted: bool = False,
     carry_forward: Mapping[str, object] | None = None,
 ) -> tuple[StructuredIssueImplementation | StructuredCoderFollowup, DerivedRiskEvidenceResult | None]:
@@ -653,6 +670,17 @@ def _derive_authenticated_risk_evidence_for_coder(
     journal_observations = _admissible_evidence_observations(
         journal_observations, assigned_workdir=assigned_workdir, selectable=False
     )
+    # Issue #2268: rows of other turns only judge the divergence label of a
+    # clearing pass; they are never selectable and never enter the journal.
+    # Frozen before any correction, whose own runs must not add authority.
+    earlier_observations = (
+        tuple(_earlier_turn_observations)
+        if _earlier_turn_observations is not None
+        else _admissible_evidence_observations(
+            _other_turn_observations(runner, bound_invocation_id),
+            assigned_workdir=assigned_workdir, selectable=False,
+        )
+    )
     try:
         snapshot = stable_tracked_tree_snapshot(assigned_workdir)
     except Exception:
@@ -669,6 +697,15 @@ def _derive_authenticated_risk_evidence_for_coder(
         current_snapshot=snapshot,
         cwd=assigned_workdir,
     )
+    if earlier_observations:
+        cumulative = reconcile_test_observations(
+            (*earlier_observations, *journal_observations),
+            current_head=head_sha,
+            current_snapshot=snapshot,
+            cwd=assigned_workdir,
+        )
+        reconciled = apply_clearing_verdicts(reconciled, cumulative)
+        reconciled_catalog = apply_clearing_verdicts(reconciled_catalog, cumulative)
     # Authentication is conjunctive: the remote PR metadata and the assigned
     # checkout must identify the same clean, stable tree.  In particular, a
     # checkout that is merely newer than the pre-turn snapshot is not enough.
@@ -771,6 +808,7 @@ def _derive_authenticated_risk_evidence_for_coder(
                     invocation_id=bound_invocation_id,
                     _closed_execution_catalog=closed_catalog,
                     _journal_observations=journal_observations,
+                    _earlier_turn_observations=earlier_observations,
                     _correction_attempted=True,
                     carry_forward=carry_forward,
                 )
@@ -805,6 +843,7 @@ def _derive_authenticated_risk_evidence_for_coder(
                     invocation_id=bound_invocation_id,
                     _closed_execution_catalog=closed_catalog,
                     _journal_observations=journal_observations,
+                    _earlier_turn_observations=earlier_observations,
                     _correction_attempted=True,
                     carry_forward=carry_forward,
                 )
@@ -874,6 +913,7 @@ def _derive_authenticated_risk_evidence_for_coder(
                 assigned_worktree_head=assigned_worktree_head,
                 _closed_execution_catalog=closed_catalog,
                 _journal_observations=journal_observations,
+                _earlier_turn_observations=earlier_observations,
                 _correction_attempted=True,
                 carry_forward=carry_forward,
             )

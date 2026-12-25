@@ -1988,11 +1988,16 @@ and the broker; it never runs locally. See
 [Multi-process fixtures](docs/local_agent_loop.md#multi-process-fixtures-run-tests---fixture).
 
 Only an identical, passing, current-head rerun in an equivalent environment
-clears a recorded test failure; broader or different selections never do. A
+clears a recorded test failure; broader or different selections never do. One
+exception covers a missing environment variable: the same direct pytest command
+run as `NAME=... agent-loop run-tests -- <same command>` also clears the failure
+when it only adds variables and every test that failed is recorded as run and
+passed. The record names the added variables, never their values. A
 coder replays an unsuperseded failure exactly with
 `agent-loop run-tests --rerun <receipt-id>`: the test broker reuses the
 recorded command, working directory, fixture and environment from a private,
-invocation-scoped catalog, and nothing raw is shown or posted. Coder prompts
+invocation-scoped catalog, and nothing raw is shown or posted. Because it
+replays the recorded environment, it cannot fix a missing variable. Coder prompts
 list each open failure with its exact rerun handle and why the latest later
 pass did not supersede it. See
 [Exact reruns of unsuperseded failures](docs/local_agent_loop.md#exact-reruns-of-unsuperseded-failures-run-tests---rerun).

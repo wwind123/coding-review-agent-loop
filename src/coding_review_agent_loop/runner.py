@@ -16,7 +16,7 @@ import tempfile
 import threading
 import time
 from collections import deque
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence, TypeVar
@@ -48,6 +48,7 @@ from .test_runtime import (
     resolve_adopted_package_script,
     suite_start_reason_for_probe,
 )
+from .environment_addition import TestOutcomes, read_test_outcomes
 from .test_workers import (
     CAVEAT_DESCENDANTS,
     WORKER_BUDGET_BUSY_EXIT_CODE,
@@ -265,6 +266,9 @@ class ForegroundTestResult:
     # (``unrecognized-launcher`` or ``probe-unavailable``).  Diagnostic only;
     # ``None`` whenever no probe decided it or the suite start is not unknown.
     suite_start_reason: str | None = None
+    # Issue #2268: private per-test digests of a direct pytest run, ``None``
+    # whenever they are missing or in doubt.  Never shown, logged or persisted.
+    test_outcomes: TestOutcomes | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.wrapper_bootstrap not in WRAPPER_BOOTSTRAP_STATES:
@@ -1580,6 +1584,7 @@ def _run_foreground_test_body(
     descendants_unconfirmed = False
     worker_caveats: tuple[str, ...] = ()
     analysis = None
+    test_outcomes: TestOutcomes | None = None
     try:
         if host_wait_cancel is not None and host_wait_cancel.is_set():
             # Issue #1653: a cancelled run's lane is released only once no
@@ -1616,6 +1621,12 @@ def _run_foreground_test_body(
                 mode=decision.mode,
                 argv=policy_input,
             )
+            if not timed_out and not interrupted:
+                # Issue #2268: read before the lock release removes the report.
+                test_outcomes = read_test_outcomes(
+                    decision.report_path, command_class=decision.command_class,
+                    returncode=returncode,
+                )
         pre_collection_reason = None
         if (
             probe_setup is not None
@@ -1685,6 +1696,7 @@ def _run_foreground_test_body(
             else None
         ),
         suite_start_reason=inner_probe_reason if suite_start == "unknown" else None,
+        test_outcomes=test_outcomes,
     )
 
 

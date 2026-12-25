@@ -4456,7 +4456,7 @@ def test_unchanged_head_sentence_names_unsuperseded_receipts_only():
     with_failure = bounded_evidence_for_round(reconcile_test_observations([failure], registry=registry))
     sentence = unsuperseded_receipts_sentence(with_failure)
     assert "unsuperseded failure receipts" in sentence and "evidence bookkeeping" in sentence
-    assert len(sentence) < 700
+    assert len(sentence) < 900
     only_launch = bounded_evidence_for_round(
         reconcile_test_observations([_non_evidence(registry)], registry=registry)
     )

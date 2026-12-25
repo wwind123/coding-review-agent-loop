@@ -201,7 +201,7 @@ class CoverageHarness:
         )
         m.setattr(
             response_validation, "reconcile_test_observations",
-            lambda observations, **_kwargs: SimpleNamespace(observations=tuple(observations)),
+            lambda observations, **_kwargs: SimpleNamespace(observations=tuple(observations), clearing_passes=()),
         )
         m.setattr(
             response_validation, "stable_tracked_tree_snapshot",

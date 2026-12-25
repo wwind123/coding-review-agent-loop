@@ -33,6 +33,15 @@ from pathlib import Path
 from threading import Event, Lock, Thread, current_thread
 from typing import Any, Iterable, Mapping, Sequence
 
+from .environment_addition import (
+    ADDED_ENVIRONMENT_CAVEAT_PREFIX,
+    ADDITION_REASONS,
+    MISSING_VARIABLE_RULE,
+    TestOutcomes,
+    _environment_difference_names,
+    judge_different_environment,
+    refused_on_environment_or_tests,
+)
 from .errors import AgentLoopError
 from .protocol_markers import sanitize_historical_text
 from .fixture_census import CensusFact, authoritative_fixture_pass, fold_fixture_outcome, record_is_census_limited
@@ -315,40 +324,6 @@ class _EnvironmentDifference:
     def snapshot(self) -> tuple[str, ...]:
         with self._lock:
             return self._names
-
-
-def _environment_difference_names(left: bytes, right: bytes) -> tuple[str, ...]:
-    def entries(raw: bytes) -> dict[str, bytes]:
-        result: dict[str, bytes] = {}
-        offset = 0
-        while offset < len(raw):
-            parts = []
-            for _ in range(2):
-                size = struct.unpack_from(">I", raw, offset)[0]
-                offset += 4
-                if size > len(raw) - offset:
-                    raise ValueError("invalid canonical entry length")
-                parts.append(raw[offset:offset + size])
-                offset += size
-            name = parts[0].decode("utf-8")
-            parts[1].decode("utf-8")
-            if name in result:
-                raise ValueError("duplicate canonical entry")
-            result[name] = parts[1]
-        return result
-
-    before, after = entries(left), entries(right)
-    names = []
-    total = 0
-    for name in sorted(before.keys() | after.keys()):
-        if before.get(name) == after.get(name):
-            continue
-        size = len(name.encode("utf-8"))
-        if len(names) == 64 or total + size > 8192:
-            break
-        names.append(name)
-        total += size
-    return tuple(names)
 
 
 @dataclass(frozen=True)
@@ -846,6 +821,9 @@ class LocalTestObservation:
     # reads it.  Projected only when set, so every other projection is
     # byte-identical.
     rerun_of: str | None = field(default=None, compare=False)
+    # Issue #2268: per-test digests read by the parent from the private plugin
+    # report.  Live-only like ``executed_command``; restored rows carry none.
+    test_outcomes: TestOutcomes | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.rerun_of is not None and not (
@@ -1111,10 +1089,13 @@ def _prioritized_caveats(caveats: Iterable[str]) -> list[str]:
             return 3
         if item in {_TRUNCATED_CAVEAT, _ARGV_OMITTED_CAVEAT}:
             return 4
+        if item.startswith(ADDED_ENVIRONMENT_CAVEAT_PREFIX):
+            # Issue #2268: ahead of the next rank, so the cap always keeps it.
+            return 5
         if item in {ENVIRONMENT_DIFFERS_CAVEAT, CROSS_RESTART_SUPERSESSION_CAVEAT}:
             # Issue #1633: verdicts that must survive repeated transport.
-            return 5
-        return 6
+            return 6
+        return 7
 
     kept = [c for c in unique if not (has_omitted and c == _TRUNCATED_CAVEAT)]
     return sorted(kept, key=rank)
@@ -1383,7 +1364,7 @@ SUPERSESSION_REASONS = frozenset(
         "attribution is not stable current-head at the current tracked digest",
         "later pass is not stable current-head at the current tracked digest",
     }
-)
+) | ADDITION_REASONS
 _ENVIRONMENT_REASON_RE = re.compile(r"environment identity is [a-z][a-z-]{0,31}")
 
 
@@ -1523,6 +1504,26 @@ def _can_supersede_across_restart(
     return True, None
 
 
+def _environment_verdict(
+    failure: LocalTestObservation,
+    passing: LocalTestObservation,
+    registry: EnvironmentIdentityRegistry | None,
+) -> tuple[str | None, str | None]:
+    """``(rejection reason, caveat for the cleared failure)`` for two live rows.
+
+    Issue #2268: a pass that only adds variables may still clear the failure
+    when the failed tests are proven to have run and passed.
+    """
+    comparison = compare_environment_identities(
+        passing.environment_identity, failure.environment_identity, registry=registry
+    )
+    if comparison == "equivalent":
+        return None, None
+    if comparison == "different":
+        return judge_different_environment(failure, passing, safe_text=_safe_text)
+    return f"environment identity is {comparison}", None
+
+
 def _can_supersede(
     failure: LocalTestObservation,
     passing: LocalTestObservation,
@@ -1543,7 +1544,7 @@ def _can_supersede(
             failure_index=failure_index, passing_index=passing_index,
         )
     # A live failure keeps the strict in-process rule: a restored pass has no
-    # identity, so the comparison below can never be "equivalent".
+    # identity, so the comparison below is always "unknown".
     if failure.normalized_command != passing.normalized_command:
         return False, REASON_COMMAND_DIFFERS
     if _fixture_identity(failure) != _fixture_identity(passing):
@@ -1576,12 +1577,8 @@ def _can_supersede(
             or attribution.untracked_input
         ):
             return False, "later pass is not stable current-head at the current tracked digest"
-        comparison = compare_environment_identities(
-            passing.environment_identity, failure.environment_identity, registry=registry
-        )
-        return comparison == "equivalent", (
-            None if comparison == "equivalent" else f"environment identity is {comparison}"
-        )
+        reason, _caveat = _environment_verdict(failure, passing, registry)
+        return reason is None, reason
     if failure.attribution.state != passing.attribution.state:
         return False, REASON_ATTRIBUTION_DIFFERS
     if failure.attribution.state != "current-head":
@@ -1590,12 +1587,8 @@ def _can_supersede(
         return False, REASON_SNAPSHOT_NOT_STABLE
     if failure.attribution.tracked_digest != passing.attribution.tracked_digest:
         return False, REASON_TREE_CHANGED
-    comparison = compare_environment_identities(
-        passing.environment_identity, failure.environment_identity, registry=registry
-    )
-    if comparison != "equivalent":
-        return False, f"environment identity is {comparison}"
-    return True, None
+    reason, _caveat = _environment_verdict(failure, passing, registry)
+    return reason is None, reason
 
 
 def _member(value: object, allowed: frozenset[str]) -> bool:
@@ -1714,6 +1707,8 @@ class LocalTestEvidence:
     supersession_diagnostics: tuple[tuple[str, str, str], ...] = field(
         default=(), repr=False, compare=False
     )
+    # Issue #2268: live-only ``(receipt, still refused by an open failure)``.
+    clearing_passes: tuple[tuple[str, bool], ...] = field(default=(), repr=False, compare=False)
 
     def latest_rejection_for(self, receipt_id: object) -> tuple[str, str, int] | None:
         """``(latest pass receipt, reason, count)`` from live state, else ``None``."""
@@ -1770,8 +1765,11 @@ def _clear_tree_change_label(observation: LocalTestObservation) -> LocalTestObse
     coercion and the default bounded decode drop ``superseded_by`` but keep
     caveats, and a stale caveat must never decorate a blocking failure.
     """
+    # Issue #2268: a clearance by added variables is re-derived with its names,
+    # so its link never outlives the caveat stripped below.
+    added = any(item.startswith(ADDED_ENVIRONMENT_CAVEAT_PREFIX) for item in observation.caveats)
     label = (
-        None if observation.superseded_by == TREE_CHANGE_SUPERSESSION
+        None if added or observation.superseded_by == TREE_CHANGE_SUPERSESSION
         else observation.superseded_by
     )
     # Issue #1633: the cross-restart caveat is likewise derived per reconcile;
@@ -1780,6 +1778,7 @@ def _clear_tree_change_label(observation: LocalTestObservation) -> LocalTestObse
         item
         for item in observation.caveats
         if item not in {TREE_CHANGE_CAVEAT, CROSS_RESTART_SUPERSESSION_CAVEAT}
+        and not item.startswith(ADDED_ENVIRONMENT_CAVEAT_PREFIX)
     )
     if label == observation.superseded_by and caveats == observation.caveats:
         return observation
@@ -1849,6 +1848,58 @@ def _classify_tree_change_failures(
             superseded_by=TREE_CHANGE_SUPERSESSION,
             caveats=(*row.caveats, TREE_CHANGE_CAVEAT),
         )
+
+
+def _settle_clearing_pass_labels(
+    rows: list[LocalTestObservation], refusals: Mapping[int, Sequence[int]]
+) -> tuple[tuple[str, bool], ...]:
+    """Withdraw the divergence label of passes that cleared by addition (#2268).
+
+    ``refusals`` maps each such pass to the live failures that refused it on
+    environment or per-test grounds.  While one of them is still open the pass
+    keeps its label, because the cross-restart rule compares no environments
+    and only the label stops it from accepting the pass for that failure.
+    Returns ``(receipt, still refused)`` per clearing pass.
+    """
+    verdicts: list[tuple[str, bool]] = []
+    for index, refused_by in refusals.items():
+        refused = any(not rows[failure_index].superseded_by for failure_index in refused_by)
+        if rows[index].receipt_id:
+            verdicts.append((rows[index].receipt_id, refused))
+        if not refused:
+            rows[index] = _with_divergence_label(rows[index], False)
+    return tuple(verdicts)
+
+
+def _with_divergence_label(row: LocalTestObservation, differs: bool) -> LocalTestObservation:
+    if (row.environment_state == "different") is differs:
+        return row
+    caveats = tuple(c for c in row.caveats if c != ENVIRONMENT_DIFFERS_CAVEAT)
+    if differs:
+        return replace(row, environment_state="different", caveats=(*caveats, ENVIRONMENT_DIFFERS_CAVEAT))
+    return replace(row, environment_state="not-compared", caveats=caveats)
+
+
+def apply_clearing_verdicts(
+    evidence: LocalTestEvidence, cumulative: LocalTestEvidence
+) -> LocalTestEvidence:
+    """Judge one turn's clearing passes by the cumulative live journal (#2268).
+
+    A turn's own rows can miss the failure a pass cleared, or a still-open one
+    that refused it.  Only a label the turn's own comparison produced is
+    withdrawn or put back, so no pass gains a label from an earlier turn.
+    """
+    if not cumulative.clearing_passes:
+        return evidence
+    refused = dict(cumulative.clearing_passes)
+    settled_here = {receipt for receipt, still_refused in evidence.clearing_passes if not still_refused}
+    return replace(evidence, observations=tuple(
+        _with_divergence_label(row, refused[row.receipt_id])
+        if row.receipt_id in refused
+        and (row.environment_state == "different" or row.receipt_id in settled_here)
+        else row
+        for row in evidence.observations
+    ))
 
 
 def reconcile_test_observations(
@@ -2052,49 +2103,64 @@ def reconcile_test_observations(
     )
     # Issue #1999: every rejected later pass, per failure index, in order.
     rejected_passes: dict[int, list[tuple[str, str]]] = {}
-    for failure_index, failure in enumerate(rows):
-        if (
-            not failure.is_failure
-            or failure.superseded_by
-            or failure.is_out_of_checkout_context
-            or failure.is_non_evidence_launch_failure
-        ):
-            continue
-        for later_index in range(failure_index + 1, len(rows)):
-            later = rows[later_index]
-            if later.outcome != "passed" or later.provenance == "self-reported":
-                # A self-reported declaration (legacy tests_run) mirrors a
-                # run and can never supersede; recording it would mask the
-                # meaningful latest reason (review item-2).
+    # Issue #2268: live failures first, then the labels of the passes that
+    # cleared them, then restored failures, which judge a pass by its label.
+    cleared_by_addition: set[int] = set()
+    environment_refusals: dict[int, list[int]] = {}
+    for restored_phase in (False, True):
+        if restored_phase:
+            clearing_passes = _settle_clearing_pass_labels(
+                rows, {index: environment_refusals.get(index, ()) for index in cleared_by_addition}
+            )
+        for failure_index, failure in enumerate(rows):
+            if (
+                failure.restored is not restored_phase
+                or not failure.is_failure
+                or failure.superseded_by
+                or failure.is_out_of_checkout_context
+                or failure.is_non_evidence_launch_failure
+            ):
                 continue
-            pass_receipt = later.receipt_id or f"observation-{later_index}"
-            if later.is_out_of_checkout_context:
+            for later_index in range(failure_index + 1, len(rows)):
+                later = rows[later_index]
+                if later.outcome != "passed" or later.provenance == "self-reported":
+                    # A self-reported declaration (legacy tests_run) mirrors a
+                    # run and can never supersede; recording it would mask the
+                    # meaningful latest reason (review item-2).
+                    continue
+                pass_receipt = later.receipt_id or f"observation-{later_index}"
+                if later.is_out_of_checkout_context:
+                    rejected_passes.setdefault(failure_index, []).append(
+                        (pass_receipt, REASON_OUT_OF_CHECKOUT)
+                    )
+                    continue
+                allowed, reason = _can_supersede(
+                    failure, later, registry=registry, context=restart_context,
+                    failure_index=failure_index, passing_index=later_index,
+                )
+                if allowed:
+                    receipt = later.receipt_id or f"observation-{rows.index(later)}"
+                    # Issues #1633, #2268: only the failure carries the caveat.
+                    caveat = (
+                        CROSS_RESTART_SUPERSESSION_CAVEAT if failure.restored
+                        else _environment_verdict(failure, later, registry)[1]
+                    )
+                    if caveat is not None and not failure.restored:
+                        cleared_by_addition.add(later_index)
+                    rows[failure_index] = replace(
+                        failure,
+                        superseded_by=receipt,
+                        caveats=failure.caveats if caveat is None else (*failure.caveats, caveat),
+                    )
+                    break
+                if not failure.restored and refused_on_environment_or_tests(reason):
+                    environment_refusals.setdefault(later_index, []).append(failure_index)
+                # Issue #1999: every reason family is kept (structured, bounded
+                # and separate from the generic caveats); the allow/deny
+                # decision above is unchanged.
                 rejected_passes.setdefault(failure_index, []).append(
-                    (pass_receipt, REASON_OUT_OF_CHECKOUT)
+                    (pass_receipt, reason if is_supersession_reason(reason) else REASON_NOT_A_FAILURE_PASS_PAIR)
                 )
-                continue
-            allowed, reason = _can_supersede(
-                failure, later, registry=registry, context=restart_context,
-                failure_index=failure_index, passing_index=later_index,
-            )
-            if allowed:
-                receipt = later.receipt_id or f"observation-{rows.index(later)}"
-                rows[failure_index] = replace(
-                    failure,
-                    superseded_by=receipt,
-                    # Issue #1633: only the failure carries the caveat.
-                    caveats=(
-                        (*failure.caveats, CROSS_RESTART_SUPERSESSION_CAVEAT)
-                        if failure.restored else failure.caveats
-                    ),
-                )
-                break
-            # Issue #1999: every reason family is kept (structured, bounded
-            # and separate from the generic caveats); the allow/deny
-            # decision above is unchanged.
-            rejected_passes.setdefault(failure_index, []).append(
-                (pass_receipt, reason if is_supersession_reason(reason) else REASON_NOT_A_FAILURE_PASS_PAIR)
-            )
 
     # A current-head pass cannot retroactively make a changed-head failure
     # current, and restored metadata has no live identity with which to prove
@@ -2143,6 +2209,7 @@ def reconcile_test_observations(
         legacy_capture_limited=legacy_limited,
         supersession_rejections=rejections,
         supersession_diagnostics=diagnostics,
+        clearing_passes=clearing_passes,
     )
 
 
@@ -5428,6 +5495,7 @@ class TestBrokerServer:
                     tuple(str(item) for item in (getattr(result, "args", None) or argv)), cwd=cwd,
                 )[1][:512],
             )
+        test_outcomes = getattr(result, "test_outcomes", None)
         pre_collection = getattr(result, "pre_collection_launch_failure", None)
         result_outcome = str(result.outcome)
         result_diagnostic = getattr(result, "diagnostic", "")
@@ -5507,6 +5575,7 @@ class TestBrokerServer:
                 ),
                 tool_identity=tool_identity,
                 rerun_of=rerun_of,
+                test_outcomes=test_outcomes if isinstance(test_outcomes, TestOutcomes) else None,
             )
             if client_lost:
                 # Applied after fixture folding, so folding can never restore
@@ -5857,7 +5926,8 @@ def unsuperseded_receipts_sentence(value: object) -> str:
         " The latest local test evidence still holds unsuperseded failure receipts: "
         + ", ".join(named) + more
         + ". A live failure is cleared only by an identical passing rerun at the current head "
-        "via `run-tests --rerun <receipt>`; other selections never supersede it."
+        "via `run-tests --rerun <receipt>`; other selections never supersede it. "
+        + MISSING_VARIABLE_RULE
         + " This stop may be evidence bookkeeping rather than a missing code change; an operator "
         "can verify the command and decide whether the receipts are still meaningful."
     )

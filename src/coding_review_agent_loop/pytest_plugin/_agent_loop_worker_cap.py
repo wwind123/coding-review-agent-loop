@@ -22,6 +22,7 @@ import (issue #1008).  It is restored when a claim ends so a later sequential
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sys
@@ -34,6 +35,8 @@ _NESTED_ENV = "AGENT_LOOP_WORKER_CAP_NESTED"
 _MODES = ("clamp", "refuse")
 _PLUGINS_ENV = "PYTEST_PLUGINS"
 _SELF = "_agent_loop_worker_cap"
+# Mirrors ``MAX_OUTCOME_DIGESTS`` in the parent's ``environment_addition.py``.
+_MAX_OUTCOME_DIGESTS = 50_000
 
 
 def _load_spec():
@@ -205,6 +208,77 @@ class _Session:
         )
 
 
+class _OutcomeRecorder:
+    """Which tests failed or passed in one claimed session (issue #2268).
+
+    Registered on the claimed Config only, so a nested in-process pytest never
+    feeds it; under pytest-xdist it runs in the controller, which receives
+    every worker report.  It keeps digests, never node ids: a parametrized id
+    can contain an environment value.
+    """
+
+    def __init__(self):
+        self.failed = set()
+        self.call_passed = set()
+        self.not_passed = set()
+        # A failed collect report is a failure no test node id describes.
+        self.collection_failed = False
+        self.unreliable = False
+
+    def pytest_runtest_logreport(self, report):
+        try:
+            digest = hashlib.sha256(report.nodeid.encode("utf-8", "surrogatepass")).hexdigest()
+            if report.failed:
+                self.failed.add(digest)
+            elif report.skipped or hasattr(report, "wasxfail"):
+                self.not_passed.add(digest)
+            elif report.passed and report.when == "call":
+                self.call_passed.add(digest)
+        except Exception:
+            self.unreliable = True
+
+    def pytest_collectreport(self, report):
+        try:
+            if report.failed:
+                self.collection_failed = True
+        except Exception:
+            self.unreliable = True
+
+    def record(self, exit_code):
+        """The ``outcomes`` record; without digests when they cannot be vouched for."""
+        record = {"kind": "outcomes", "exit_code": int(exit_code)}
+        if self.unreliable or self.collection_failed:
+            return record
+        if exit_code == 1:
+            key, digests = "failed", self.failed
+        elif exit_code == 0:
+            key, digests = "passed", self.call_passed - self.failed - self.not_passed
+        else:
+            return record
+        if len(digests) <= _MAX_OUTCOME_DIGESTS:
+            record[key] = sorted(digests)
+        return record
+
+
+def _install_recorder(config):
+    try:
+        recorder = _OutcomeRecorder()
+        config.pluginmanager.register(recorder, "_agent_loop_outcome_recorder")
+        return recorder
+    except Exception:
+        return None
+
+
+def _emit_outcomes(state, recorder, result) -> None:
+    """Never raises; no record reads as unavailable results in the parent."""
+    if recorder is None or isinstance(result, bool) or not isinstance(result, int):
+        return
+    try:
+        state.emit(recorder.record(result))
+    except Exception:
+        pass
+
+
 def _state(config):
     claim = _CLAIM
     if claim is not None and claim.config is config:
@@ -259,7 +333,10 @@ if _pluggy_supports_wrappers():
             return (yield)
         try:
             _option_gate(state, config)
-            return (yield)
+            recorder = _install_recorder(config)
+            result = yield
+            _emit_outcomes(state, recorder, result)
+            return result
         finally:
             if _CLAIM is state:
                 _CLAIM = None
