@@ -146,7 +146,7 @@ def test_issue_implementation_keeps_pr_and_persists_derived_evidence_after_head_
     monkeypatch.setattr(
         response_validation,
         "reconcile_test_observations",
-        lambda observations, **_kwargs: SimpleNamespace(observations=tuple(observations)),
+        lambda observations, **_kwargs: SimpleNamespace(observations=tuple(observations), clearing_passes=()),
     )
 
     assert (
@@ -323,7 +323,7 @@ def test_issue_implementation_runs_bounded_post_auth_correction_without_losing_p
     monkeypatch.setattr(
         response_validation,
         "reconcile_test_observations",
-        lambda observations, **_kwargs: SimpleNamespace(observations=tuple(observations)),
+        lambda observations, **_kwargs: SimpleNamespace(observations=tuple(observations), clearing_passes=()),
     )
     snapshot_heads = iter(
         ("6367c48dd193d56ea7b0baad25b19455e529f5ee", "6367c48dd193d56ea7b0baad25b19455e529f5ee") if mode != "head-race" else ("6367c48dd193d56ea7b0baad25b19455e529f5ee", "a607eb2974b572fbd8ce0410e987804f1e0775a6")
@@ -497,7 +497,7 @@ def test_issue_implementation_accepts_selector_only_claim_and_corrects_once_afte
     monkeypatch.setattr(
         response_validation,
         "reconcile_test_observations",
-        lambda observations, **_kwargs: SimpleNamespace(observations=tuple(observations)),
+        lambda observations, **_kwargs: SimpleNamespace(observations=tuple(observations), clearing_passes=()),
     )
     monkeypatch.setattr(
         response_validation,
@@ -667,7 +667,7 @@ def test_issue_implementation_with_command_string_refs_is_handed_off_and_unverif
     monkeypatch.setattr(
         response_validation,
         "reconcile_test_observations",
-        lambda observations, **_kwargs: SimpleNamespace(observations=tuple(observations)),
+        lambda observations, **_kwargs: SimpleNamespace(observations=tuple(observations), clearing_passes=()),
     )
     monkeypatch.setattr(
         response_validation,
@@ -784,7 +784,7 @@ def test_issue_implementation_reasks_unverified_citation_through_real_call_site(
     )
     monkeypatch.setattr(
         response_validation, "reconcile_test_observations",
-        lambda observations, **_kwargs: SimpleNamespace(observations=tuple(observations)),
+        lambda observations, **_kwargs: SimpleNamespace(observations=tuple(observations), clearing_passes=()),
     )
     monkeypatch.setattr(
         response_validation, "stable_tracked_tree_snapshot",

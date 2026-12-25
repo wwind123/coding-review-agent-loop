@@ -1889,6 +1889,8 @@ def apply_clearing_verdicts(
     that refused it.  Only a label the turn's own comparison produced is
     withdrawn or put back, so no pass gains a label from an earlier turn.
     """
+    if not cumulative.clearing_passes:
+        return evidence
     refused = dict(cumulative.clearing_passes)
     settled_here = {receipt for receipt, still_refused in evidence.clearing_passes if not still_refused}
     return replace(evidence, observations=tuple(

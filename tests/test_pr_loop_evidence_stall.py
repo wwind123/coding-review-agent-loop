@@ -1001,7 +1001,7 @@ def _run_followups(tmp_path, monkeypatch, *, reviews, turns, expected_error=None
     monkeypatch.setattr(
         response_validation_module,
         "reconcile_test_observations",
-        lambda observations, **_kwargs: SimpleNamespace(observations=tuple(observations)),
+        lambda observations, **_kwargs: SimpleNamespace(observations=tuple(observations), clearing_passes=()),
     )
     if expected_error is None:
         result = run_pr_loop(runner, pr_number=77, config=config, approved_plan_context=plan_context)
@@ -1699,7 +1699,7 @@ def _run_census_loop(tmp_path, monkeypatch, *, reviews, turns, mode=None, expect
     ))
     monkeypatch.setattr(pr_loop_module, "_read_assigned_workdir_head", lambda *_a, **_k: _HEAD_2229)
     monkeypatch.setattr(response_validation_module, "reconcile_test_observations",
-                        lambda observations, **_kwargs: SimpleNamespace(observations=tuple(observations)))
+                        lambda observations, **_kwargs: SimpleNamespace(observations=tuple(observations), clearing_passes=()))
     # The fake snapshot carries no file digests; the cumulative journal keeps
     # the recorded attribution, exactly like the catalog above.
     monkeypatch.setattr(runner, "cumulative_reconciled_observations",
@@ -1886,7 +1886,7 @@ def test_followup_validation_carries_only_without_an_unsuperseded_failure_2229(
         head=c2229.HEAD, tracked_digest=c2229.TREE, complete=True, stable=True, status_clean=True,
     ))
     monkeypatch.setattr(response_validation_module, "reconcile_test_observations",
-                        lambda observations, **_kwargs: SimpleNamespace(observations=tuple(observations)))
+                        lambda observations, **_kwargs: SimpleNamespace(observations=tuple(observations), clearing_passes=()))
 
     class _Runner:
         latest_test_turn_id = "turn-3"
@@ -1965,7 +1965,7 @@ def _derive_after_correction_2229(tmp_path, monkeypatch, original_claims, *, res
         head=c2229.HEAD, tracked_digest=c2229.TREE, complete=True, stable=True, status_clean=True,
     ))
     monkeypatch.setattr(response_validation_module, "reconcile_test_observations",
-                        lambda observations, **_kwargs: SimpleNamespace(observations=tuple(observations)))
+                        lambda observations, **_kwargs: SimpleNamespace(observations=tuple(observations), clearing_passes=()))
 
     class _Runner:
         latest_test_turn_id = "turn-3"
