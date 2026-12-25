@@ -290,7 +290,10 @@ live failures first, then settles labels, then judges restored failures. The
 settle step withdraws `different` from a pass that cleared a failure this way,
 unless a still-open live failure refused it on environment or per-test grounds,
 because the cross-restart rule compares no environments and relies on that
-label. The [CLI guide](../local_agent_loop.md#failures-caused-by-a-missing-environment-variable)
+label. Matrix validation in `response_validation.py` selects only from the
+current turn, but `apply_clearing_verdicts` takes a clearing pass's label from
+a reconcile that also includes the live rows of earlier turns. Those rows are
+never selectable and are frozen before a semantic correction. The [CLI guide](../local_agent_loop.md#failures-caused-by-a-missing-environment-variable)
 lists the limits.
 
 ## Unstable local test attribution (#1753)

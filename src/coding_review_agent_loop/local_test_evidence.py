@@ -1707,6 +1707,8 @@ class LocalTestEvidence:
     supersession_diagnostics: tuple[tuple[str, str, str], ...] = field(
         default=(), repr=False, compare=False
     )
+    # Issue #2268: live-only ``(receipt, still refused by an open failure)``.
+    clearing_passes: tuple[tuple[str, bool], ...] = field(default=(), repr=False, compare=False)
 
     def latest_rejection_for(self, receipt_id: object) -> tuple[str, str, int] | None:
         """``(latest pass receipt, reason, count)`` from live state, else ``None``."""
@@ -1850,24 +1852,52 @@ def _classify_tree_change_failures(
 
 def _settle_clearing_pass_labels(
     rows: list[LocalTestObservation], refusals: Mapping[int, Sequence[int]]
-) -> None:
+) -> tuple[tuple[str, bool], ...]:
     """Withdraw the divergence label of passes that cleared by addition (#2268).
 
     ``refusals`` maps each such pass to the live failures that refused it on
     environment or per-test grounds.  While one of them is still open the pass
     keeps its label, because the cross-restart rule compares no environments
     and only the label stops it from accepting the pass for that failure.
+    Returns ``(receipt, still refused)`` per clearing pass.
     """
+    verdicts: list[tuple[str, bool]] = []
     for index, refused_by in refusals.items():
-        if rows[index].environment_state != "different" or any(
-            not rows[failure_index].superseded_by for failure_index in refused_by
-        ):
-            continue
-        rows[index] = replace(
-            rows[index],
-            environment_state="not-compared",
-            caveats=tuple(c for c in rows[index].caveats if c != ENVIRONMENT_DIFFERS_CAVEAT),
-        )
+        refused = any(not rows[failure_index].superseded_by for failure_index in refused_by)
+        if rows[index].receipt_id:
+            verdicts.append((rows[index].receipt_id, refused))
+        if not refused:
+            rows[index] = _with_divergence_label(rows[index], False)
+    return tuple(verdicts)
+
+
+def _with_divergence_label(row: LocalTestObservation, differs: bool) -> LocalTestObservation:
+    if (row.environment_state == "different") is differs:
+        return row
+    caveats = tuple(c for c in row.caveats if c != ENVIRONMENT_DIFFERS_CAVEAT)
+    if differs:
+        return replace(row, environment_state="different", caveats=(*caveats, ENVIRONMENT_DIFFERS_CAVEAT))
+    return replace(row, environment_state="not-compared", caveats=caveats)
+
+
+def apply_clearing_verdicts(
+    evidence: LocalTestEvidence, cumulative: LocalTestEvidence
+) -> LocalTestEvidence:
+    """Judge one turn's clearing passes by the cumulative live journal (#2268).
+
+    A turn's own rows can miss the failure a pass cleared, or a still-open one
+    that refused it.  Only a label the turn's own comparison produced is
+    withdrawn or put back, so no pass gains a label from an earlier turn.
+    """
+    refused = dict(cumulative.clearing_passes)
+    settled_here = {receipt for receipt, still_refused in evidence.clearing_passes if not still_refused}
+    return replace(evidence, observations=tuple(
+        _with_divergence_label(row, refused[row.receipt_id])
+        if row.receipt_id in refused
+        and (row.environment_state == "different" or row.receipt_id in settled_here)
+        else row
+        for row in evidence.observations
+    ))
 
 
 def reconcile_test_observations(
@@ -2077,7 +2107,7 @@ def reconcile_test_observations(
     environment_refusals: dict[int, list[int]] = {}
     for restored_phase in (False, True):
         if restored_phase:
-            _settle_clearing_pass_labels(
+            clearing_passes = _settle_clearing_pass_labels(
                 rows, {index: environment_refusals.get(index, ()) for index in cleared_by_addition}
             )
         for failure_index, failure in enumerate(rows):
@@ -2177,6 +2207,7 @@ def reconcile_test_observations(
         legacy_capture_limited=legacy_limited,
         supersession_rejections=rejections,
         supersession_diagnostics=diagnostics,
+        clearing_passes=clearing_passes,
     )
 
 

@@ -2599,9 +2599,12 @@ Known limits:
 - A pass repeated in the same environment as an earlier refused pass is compared
   with that pass, so it carries no divergence label and the cross-restart rule
   can accept it. This gap predates the rule.
-- Matrix evidence is reconciled per coder turn. If the failure is from an
-  earlier turn and a refused pass precedes the clearing pass in the current
-  turn, the clearing pass keeps its label there; run it once more to cite it.
+- Matrix evidence only accepts runs of the current coder turn and compares
+  environments within that turn. Whether a clearing pass keeps its label is
+  still decided from every live run of the process, so the failure may come from
+  an earlier turn. A refused pass that is the first run of its command in its
+  turn has nothing to be compared with there, so it carries no label; this gap
+  predates the rule.
 
 #### Pre-collection launch failures
 

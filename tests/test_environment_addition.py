@@ -17,6 +17,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from agent_loop_helpers import structured_coder_followup
+from coding_review_agent_loop import response_validation
 from coding_review_agent_loop.comment_rendering import _render_test_observation_citations
 from coding_review_agent_loop.environment_addition import (
     ADDED_ENVIRONMENT_CAVEAT_PREFIX,
@@ -56,6 +58,7 @@ from coding_review_agent_loop.local_test_evidence import (
     unsuperseded_receipts_sentence,
 )
 from coding_review_agent_loop.local_test_rerun import RerunCatalog, unsuperseded_failure_rerun_block
+from coding_review_agent_loop.protocol import validate_structured_coder_followup
 from coding_review_agent_loop.protocol_risk import (
     SemanticRiskCoverageClaim,
     SemanticRiskCoverageClaims,
@@ -64,6 +67,7 @@ from coding_review_agent_loop.protocol_risk import (
     parse_risk_test_matrix,
     risk_test_matrix_identity,
 )
+from coding_review_agent_loop.round_state import make_approved_plan_context
 from coding_review_agent_loop.test_runtime import normalize_test_command
 from coding_review_agent_loop.test_workers import WorkerBudget
 
@@ -370,6 +374,24 @@ def _refused_then_clearing():
     )
 
 
+def _matrix_and_claims(*names):
+    """One unit row per name, each claiming the run with that receipt."""
+    matrix = parse_risk_test_matrix({
+        "applicability": "applicable", "important_exclusions": ["none"],
+        "rows": [{
+            "row_id": name, "label": name, "entry_path_or_mode": "run-tests", "initial_state": "failure",
+            "event": "pass", "expected_outcome": "cleared", "forbidden_side_effects": ["none"],
+            "proposed_test_level": "unit", "proposed_test_location": "tests/test_x.py",
+            "applicability": "required", "related_scope_item_ids": ["scope"], "execution_owner": "one-shot",
+        } for name in names],
+    })
+    return matrix, SemanticRiskCoverageClaims(tuple(SemanticRiskCoverageClaim(
+        row_id=name, execution_refs=(f"ref-{name}",), test_identifiers=("a",),
+        test_locations=("tests/test_x.py::a",), workflow_path_claim="path",
+        outcome_assertions=("passed",), forbidden_effect_assertions=("none",),
+    ) for name in names))
+
+
 def test_clearing_pass_is_matrix_evidence_and_the_refused_pass_is_not():
     evidence = _reconcile(*_refused_then_clearing())
     rows = _by_receipt(evidence)
@@ -378,28 +400,71 @@ def test_clearing_pass_is_matrix_evidence_and_the_refused_pass_is_not():
     assert rows["p"].environment_state == "not-compared" and ENVIRONMENT_DIFFERS_CAVEAT not in rows["p"].caveats
     assert _receipt_passes_core(rows["p"], claim="current-result")
     assert not _receipt_passes_core(rows["skip"], claim="current-result")
-    matrix = parse_risk_test_matrix({
-        "applicability": "applicable", "important_exclusions": ["none"],
-        "rows": [{
-            "row_id": name, "label": name, "entry_path_or_mode": "run-tests", "initial_state": "failure",
-            "event": "pass", "expected_outcome": "cleared", "forbidden_side_effects": ["none"],
-            "proposed_test_level": "unit", "proposed_test_location": "tests/test_x.py",
-            "applicability": "required", "related_scope_item_ids": ["scope"], "execution_owner": "one-shot",
-        } for name in ("skip", "p")],
-    })
+    matrix, claims = _matrix_and_claims("skip", "p")
     result = derive_risk_test_matrix_evidence(
-        matrix=matrix, observations=evidence.observations,
-        claims=SemanticRiskCoverageClaims(tuple(SemanticRiskCoverageClaim(
-            row_id=name, execution_refs=(f"ref-{name}",), test_identifiers=("a",),
-            test_locations=("tests/test_x.py::a",), workflow_path_claim="path",
-            outcome_assertions=("passed",), forbidden_effect_assertions=("none",),
-        ) for name in ("skip", "p"))),
+        matrix=matrix, observations=evidence.observations, claims=claims,
         invocation_id="turn-2268", current_head=HEAD, current_tree_digest=TREE,
         authenticated_checkout_head=HEAD, authenticated_tree_clean=True,
         expected_identity=risk_test_matrix_identity(matrix),
     )
     status = {row.row_id: row.status for row in result.evidence.rows}
     assert status["p"] == "verified" and status["skip"] != "verified"
+
+
+def _validate_turn(monkeypatch, tmp_path, rows, *names):
+    """Row statuses from the real validation path; only ``turn-2268`` is selectable."""
+    matrix, claims = _matrix_and_claims(*names)
+    identity = risk_test_matrix_identity(matrix)
+    context = make_approved_plan_context(
+        None, expected_hash="a" * 16, expected_subject="b" * 64,
+        risk_test_matrix_contract_version=1, risk_test_matrix_payload=matrix.to_payload(),
+        risk_test_matrix_changes_payload=(), risk_test_matrix_identity=identity,
+        risk_test_matrix_boundary_digest=identity,
+    )
+    rows = [replace(row, cwd=str(tmp_path)) for row in rows]
+    current = tuple(row for row in rows if row.turn_id == "turn-2268")
+    monkeypatch.setattr(response_validation, "stable_tracked_tree_snapshot", lambda _cwd: TrackedTreeSnapshot(
+        root=str(tmp_path), head=HEAD, digest="d", tracked_digest=TREE,
+        status_clean=True, complete=True, stable=True,
+    ))
+    parsed = replace(validate_structured_coder_followup(structured_coder_followup()), risk_test_matrix_claims=claims)
+    derived, _result = response_validation._derive_authenticated_risk_evidence_for_coder(
+        parsed, approved_plan_context=context, assigned_workdir=tmp_path, head_sha=HEAD,
+        runner=SimpleNamespace(latest_test_turn_id="turn-2268", local_test_observations=lambda: tuple(rows)),
+        invocation_id="turn-2268", assigned_worktree_head=HEAD,
+        _closed_execution_catalog=current, _journal_observations=current,
+    )
+    return {row.row_id: row.status for row in derived.risk_test_matrix_evidence.rows}
+
+
+def test_validation_accepts_a_pass_that_cleared_an_earlier_turns_failure(monkeypatch, tmp_path):
+    failure, refused, passing = _refused_then_clearing()
+    failure = replace(failure, turn_id="turn-earlier")
+    assert _validate_turn(monkeypatch, tmp_path, (failure, refused, passing), "p") == {"p": "verified"}
+    # Without the failure the pass cleared nothing, so its label still refuses it.
+    assert _validate_turn(monkeypatch, tmp_path, (refused, passing), "p")["p"] != "verified"
+
+
+@pytest.mark.parametrize("first, clears_in_turn", [
+    (("f1", "failed", 0, {**BASE, "OLD": "1"}), True),
+    (("f1", "failed", 0, BASE, ("a", "extra")), True),
+    (("f1", "failed", 0, BASE, ("a", "extra")), False),
+])
+def test_validation_refuses_a_pass_an_earlier_open_failure_refused(monkeypatch, tmp_path, first, clears_in_turn):
+    turn = "turn-2268" if clears_in_turn else "turn-earlier"
+    rows = [
+        _row(*first, turn_id="turn-earlier"), _row("f2", "failed", 1, BASE, turn_id=turn),
+        _row("skip", "passed", 2, {**BASE, "SKIP_IT": "1"}, ("b",)), _row("p", "passed", 3, WITH_VAR),
+    ]
+    assert _validate_turn(monkeypatch, tmp_path, rows, "p")["p"] != "verified"
+
+
+def test_validation_never_selects_or_relabels_from_an_earlier_turn(monkeypatch, tmp_path):
+    # A passing run of an earlier turn is not selectable, and it does not make a
+    # current pass in another environment inadmissible.
+    old = _row("old", "passed", 0, BASE, turn_id="turn-earlier")
+    status = _validate_turn(monkeypatch, tmp_path, (old, _row("p", "passed", 1, WITH_VAR)), "old", "p")
+    assert status["old"] != "verified" and status["p"] == "verified"
 
 
 def test_a_divergent_pass_that_cleared_nothing_by_addition_keeps_its_label():
