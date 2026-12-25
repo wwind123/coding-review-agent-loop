@@ -98,6 +98,7 @@ from .test_runtime import (
     parse_managed_test_invocation,
     resolve_timeout_seconds,
 )
+from .environment_addition import names_from_caveats
 from .local_test_evidence import (
     CROSS_RESTART_SUPERSESSION_CAVEAT,
     TREE_CHANGE_SUPERSESSION,
@@ -199,8 +200,11 @@ def _render_out_of_checkout_tests(
     ])
 
 
-def _cross_restart_superseding_receipt(item: object) -> str | None:
-    """The superseding receipt of a failure superseded across a restart (#1633)."""
+def _relaxed_supersession_label(item: object) -> str | None:
+    """How a failure was superseded without an equivalent environment.
+
+    Either across a restart (#1633) or by a run that added variables (#2268).
+    """
     superseded_by = getattr(item, "superseded_by", None)
     if (
         getattr(item, "is_failure", False)
@@ -208,9 +212,19 @@ def _cross_restart_superseding_receipt(item: object) -> str | None:
         and isinstance(superseded_by, str)
         and superseded_by
         and superseded_by != TREE_CHANGE_SUPERSESSION
-        and CROSS_RESTART_SUPERSESSION_CAVEAT in getattr(item, "caveats", ())
     ):
-        return superseded_by
+        caveats = getattr(item, "caveats", ())
+        if CROSS_RESTART_SUPERSESSION_CAVEAT in caveats:
+            return (
+                f"failure superseded across a restart by receipt `{superseded_by[:256]}`; "
+                "environment not compared"
+            )
+        added = names_from_caveats(caveats)
+        if added:
+            return (
+                f"failure superseded by receipt `{superseded_by[:256]}`; "
+                "environment variable(s) added: " + ", ".join(f"`{name}`" for name in added)
+            )
     return None
 
 
@@ -316,12 +330,9 @@ def _render_test_observation_citations(
                 f"obligation) `{observed.outcome}`"
             )
         elif observed is not None and (
-            superseding := _cross_restart_superseding_receipt(observed)
+            superseded_label := _relaxed_supersession_label(observed)
         ):
-            reason = (
-                "failure superseded across a restart by receipt "
-                f"`{superseding[:256]}`; environment not compared `{observed.outcome}`"
-            )
+            reason = f"{superseded_label} `{observed.outcome}`"
         if supported:
             cited.add(receipt_id)
         lines.append(
@@ -345,15 +356,14 @@ def _render_test_observation_citations(
                     f"obligation) `{item.outcome}`" + tool_suffix(item)
                 )
                 continue
-            superseding = _cross_restart_superseding_receipt(item)
-            if item.receipt_id and item.receipt_id not in cited and superseding:
-                # Issue #1633: the relaxation stays visible; the failure is
+            superseded_label = _relaxed_supersession_label(item)
+            if item.receipt_id and item.receipt_id not in cited and superseded_label:
+                # Issues #1633, #2268: the relaxation stays visible; the failure is
                 # journaled and shown, never hidden.
                 safe_command, _identifiers, _caveats = redact_test_command(item.command)
                 lines.append(
                     f"- `{safe_command}` — receipt `{item.receipt_id[:256]}` — "
-                    f"failure superseded across a restart by receipt `{superseding[:256]}`; "
-                    f"environment not compared `{item.outcome}`" + tool_suffix(item)
+                    f"{superseded_label} `{item.outcome}`" + tool_suffix(item)
                 )
                 continue
             if (

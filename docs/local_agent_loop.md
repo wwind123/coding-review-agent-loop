@@ -2404,7 +2404,9 @@ Each observation records a typed outcome (`passed`, `failed`, `timed_out`,
 `interrupted`, `incomplete`, or overlap rejection), provenance, scope, opaque
 receipt/turn identities, and tracked-tree attribution. A later pass supersedes
 a live failure only when it is parent-observed and has the same normalized
-command, scope, stable tracked tree, and live in-process environment. A failure
+command, scope, stable tracked tree, and live in-process environment, or an
+environment that only adds variables under the rule in
+[Failures caused by a missing environment variable](#failures-caused-by-a-missing-environment-variable). A failure
 restored from an earlier run follows the separate gated rule in
 [Failures restored across a restart](#failures-restored-across-a-restart). A passing subset,
 superset mismatch, changed head, environment difference, unknown identity,
@@ -2417,7 +2419,7 @@ commit and never performs a dangerous checkout mutation or live-service test.
 An explicitly unstable (`stable=false`) parent-observed live failure also
 allows a narrow exception (#1753): a later passing receipt must match the
 normalized command, fixture and scope, have equivalent live environment
-identities, and be stably attributable to the authenticated current head and
+identities (or satisfy the added-variable rule below), and be stably attributable to the authenticated current head and
 tracked digest. A complete, stable, clean current snapshot must positively
 confirm that head and digest, without untracked-input uncertainty on the pass.
 The failure's uncertain head and digest need not match. Its original unstable
@@ -2432,6 +2434,8 @@ out-of-checkout context and non-evidence launch exclusions remain in effect.
 Only an identical rerun clears a live failure (issue #1999): it must pass, be
 parent-observed, run at the current head and tracked tree, and run in an
 equivalent environment, with the same normalized command, fixture and scope.
+The only relaxation of the environment check is described in
+[Failures caused by a missing environment variable](#failures-caused-by-a-missing-environment-variable).
 A broader, narrower or otherwise different selection never supersedes a
 failure, however many tests it passes.
 
@@ -2466,8 +2470,9 @@ replayed command and the citation spelling
 `agent-loop run-tests --rerun <receipt-id>`. That citation is verified only
 against the current-acquisition row whose `rerun_of` names the same failure.
 `rerun_of` never grants supersession: the replay clears the failure only
-through the unchanged rules above. A replay after the tracked tree changed,
-or in a different environment, runs but does not supersede.
+through the unchanged rules above. A replay after the tracked tree changed
+runs but does not supersede. A replay uses the recorded environment, so when a
+missing variable caused the failure it fails again.
 
 These requests are refused before anything runs, with a not-evidence message,
 and record nothing:
@@ -2517,12 +2522,86 @@ each listed failure by receipt id and latest reason and points to
 
 **Superset supersession is rejected.** A pass whose selection merely looks
 like a superset of the failed one never supersedes it. Containment cannot be
-proven from recorded data: no parent-observed collected-node-id set exists
-for either run, the recorded identifiers come from argv redaction and are
+proven from recorded data: no parent-observed set of collected tests exists
+for either run (the per-test digests described below are live-only, cover only
+failed or only passed tests, and are read only for the identical command), the
+recorded identifiers come from argv redaction and are
 cleared by transport compaction, and a `-k`/`-m` expression or a
 parametrization can select differently under another fixture or environment.
 Inferring containment from argv is exactly what the rule forbids, so the
 exact rerun is the path.
+
+#### Failures caused by a missing environment variable
+
+A test can fail only because a variable, such as a service address, was unset.
+An exact rerun replays that environment and fails again. Instead, set the
+variable on the `run-tests` process and repeat the same command (issue #2268):
+
+```bash
+NAME=... agent-loop run-tests -- <same command>
+```
+
+Do not put the assignment inside the inner command: that changes the command
+identity. Add nothing else to the environment, and never put the value in a
+citation.
+
+Such a pass supersedes a live failure in a different environment only when all
+of these hold, after every other check (parent observation, command, fixture,
+scope, head, tracked tree, stability and chronology) has passed unchanged:
+
+- Every variable recorded for the failure is present with an equal value, and
+  at least one variable is new. A changed or removed variable is still rejected
+  with `environment identity is different`. A variable recorded as an empty
+  string and later set is a changed value.
+- The failure exited 1 with at least one failed test, and every test that
+  failed is recorded as run and passed in the later run. A test that was
+  skipped, deselected (for example through `PYTEST_ADDOPTS`), xfailed or
+  xpassed does not count. The rejection reason is `variables were added and the
+  failed tests did not all run and pass in the later run`.
+- Every added name is a plain identifier, and all the names fit in one caveat.
+  Otherwise the failure stays, with `environment identity is different`.
+
+The per-test proof comes from the pytest plugin that `run-tests` already
+injects for the worker budget. It writes SHA-256 digests of the failed or
+passed test node ids to the private report, and the parent reads them strictly.
+Test output and agent text are never parsed for this. The digests stay in
+process memory and are never projected, logged, prompted or persisted.
+
+When the digests are missing, malformed, over 50,000 tests or inconsistent with
+the exit code, the failure stays with `variables were added and per-test results
+are unavailable for one of the runs`. That is always the case for:
+
+- commands that are not a direct pytest run, or that start several sessions;
+- worker enforcement `off`, or pluggy older than 1.2;
+- timeouts, interruptions and other exit codes;
+- any run with a collection error, even one that exits 1 because other tests
+  still ran (under pytest-xdist or `--continue-on-collection-errors`), because
+  nothing shows that the uncollected part ran later.
+
+The failed receipt keeps its `failed` outcome and carries `superseded by a run
+with added environment variable(s): NAME, ...`. PR comments list it, cited or
+not, as `failure superseded by receipt <id>; environment variable(s) added:
+<names>`. Values are never recorded. The clearing pass loses its
+`effective target environment differs` label, so it stays usable as matrix
+evidence and after a restart, unless a live failure that is still open refused
+it on environment or per-test grounds. After a restart the environments and
+digests are gone, so the cross-restart rule below decides and shows its own
+caveat.
+
+Known limits:
+
+- Adding or changing `--fixture` is not covered. A setup program can change more
+  than the environment, so the fixture identity check still refuses the pass,
+  and a service that can only be provisioned through a fixture remains a gap.
+  When both runs use the same fixture, the rule applies normally.
+- A test body that returns early because a variable is set is reported by pytest
+  as passed and cannot be detected. The recorded names let reviewers judge that.
+- A pass repeated in the same environment as an earlier refused pass is compared
+  with that pass, so it carries no divergence label and the cross-restart rule
+  can accept it. This gap predates the rule.
+- Matrix evidence is reconciled per coder turn. If the failure is from an
+  earlier turn and a refused pass precedes the clearing pass in the current
+  turn, the clearing pass keeps its label there; run it once more to cite it.
 
 #### Pre-collection launch failures
 
@@ -2669,8 +2748,8 @@ persisted copy is stripped on input. A live row is never environment-compared
 against a restored row, so a live pass whose only same-key predecessors are
 restored keeps `not-compared` and its receipt-pass authority. A restored pass
 from an earlier run can re-derive the supersession on a later restart. Live
-failures keep the strict rule above: a pass in a different environment, or a
-restored pass, never supersedes them. Nothing environment-derived and no raw
+failures keep the live rules above: a pass whose environment changes or removes
+a variable, or a restored pass, never supersedes them. Nothing environment-derived and no raw
 command token is persisted; the only new persisted field is the 32-hex
 `restart_command_digest`, an unkeyed hash in the same exposure class as the
 existing per-secret redaction digests.

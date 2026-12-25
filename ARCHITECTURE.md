@@ -30,7 +30,7 @@ document holds the full description.
 | Checkouts and process execution | Per-run worktrees, the Git boundary, containment, test workers. | `run_worktrees.py`, `worktree_link_integrity.py`, `secure_git.py`, `git_transport.py`, `runner.py`, `containment.py`, `test_workers.py` | [execution and concurrency](docs/architecture/execution-and-concurrency.md) |
 | Architecture and prompt context | Render issue, plan, feedback and bounded advisory architecture context. | `prompts.py`, `prompt_support.py`, `prompt_context.py`, `memory.py`, `architecture_context.py`, `architecture_contract.py` | [testing and doc maintenance](docs/architecture/testing-and-doc-maintenance.md) |
 | Visual review | Opt-in exact-head visible-defects acquisition with independent code authority. | `review_images.py`, `review_images_coverage_run.py`, `review_images_usage.py` | [execution](docs/architecture/execution-and-concurrency.md) |
-| Local evidence, history and triage | Test evidence, salvage, usage, history export and advisory triage. | `test_runtime.py`, `local_test_evidence.py`, `salvage.py`, `usage.py`, `history_export.py`, `triage.py` | [components](docs/architecture/components.md) |
+| Local evidence, history and triage | Test evidence, salvage, usage, history export and advisory triage. | `test_runtime.py`, `local_test_evidence.py`, `environment_addition.py`, `salvage.py`, `usage.py`, `history_export.py`, `triage.py` | [components](docs/architecture/components.md) |
 
 ## System-wide invariants
 

@@ -3625,3 +3625,55 @@ def test_matrix_evidence_renders_a_waived_row_only_at_its_head_and_matrix():
             assert f"**{row_id}** — `{status}`" in text
     for text in (other_head, unbound):
         assert "accepted by operator" not in text
+
+
+@pytest.mark.parametrize("cited", [True, False])
+def test_failure_cleared_by_an_added_variable_names_the_receipt_and_variables(cited):
+    """Issue #2268: the clearance stays visible in the comment, cited or not."""
+    from types import SimpleNamespace
+
+    from coding_review_agent_loop.comment_rendering import _render_test_observation_citations
+    from coding_review_agent_loop.environment_addition import TestOutcomes
+    from coding_review_agent_loop.local_test_evidence import (
+        EnvironmentIdentityRegistry,
+        LocalTestObservation,
+        TreeAttribution,
+        bounded_evidence_for_round,
+        canonicalize_bounded_evidence,
+        reconcile_test_observations,
+    )
+
+    registry = EnvironmentIdentityRegistry()
+    command = ("python", "-m", "pytest", "tests/test_x.py", "-q")
+
+    def row(receipt, outcome, minute, environment, outcomes):
+        return LocalTestObservation(
+            command=command, outcome=outcome, provenance="parent-observed", receipt_id=receipt,
+            turn_id="turn-1", timestamp=f"2026-12-25T10:0{minute}:00+00:00",
+            normalized_command=" ".join(command), returncode=outcomes.exit_code,
+            attribution=TreeAttribution(state="current-head", head="h", tracked_digest="t", stable=True),
+            environment_state="not-compared", environment_identity=registry.capture(environment),
+            test_outcomes=outcomes,
+        )
+
+    digest = frozenset({"a" * 64})
+    encoded = bounded_evidence_for_round(reconcile_test_observations([
+        row("cleared-failure", "failed", 0, {"PATH": "/bin"}, TestOutcomes(1, failed=digest)),
+        row("clearing-pass", "passed", 1, {"PATH": "/bin", "DB_URL": "secret-v", "REDIS_URL": "secret-v"},
+            TestOutcomes(0, passed=digest)),
+    ], registry=registry))
+    citations = [SimpleNamespace(
+        command=" ".join(command), receipt_id="cleared-failure", claim="current-result",
+    )] if cited else []
+    for _round in range(3):
+        rendered = _render_test_observation_citations(
+            citations, local_test_evidence=encoded, current_test_turn_id="turn-1",
+        )
+        lines = [line for line in rendered.splitlines() if "receipt `cleared-failure`" in line]
+        assert len(lines) == 1
+        assert (
+            "failure superseded by receipt `clearing-pass`; environment variable(s) added: "
+            "`DB_URL`, `REDIS_URL` `failed`"
+        ) in lines[0]
+        assert "secret-v" not in rendered
+        encoded = canonicalize_bounded_evidence(encoded, strict=True)

@@ -20,6 +20,7 @@ from pathlib import Path
 from threading import Lock
 from typing import Mapping, Sequence
 
+from .environment_addition import MISSING_VARIABLE_RULE
 from .local_test_evidence import (
     BROKER_FIXTURE_FIELD,
     BROKER_REFUSAL_DIAGNOSTIC_BYTES,
@@ -242,9 +243,12 @@ MAX_RERUN_BLOCK_DETAILED = 8
 RERUN_HANDLE_FALLBACK_PREFIX = '"${AGENT_LOOP_EXECUTABLE:-agent-loop}" run-tests'
 IDENTICAL_RERUN_RULE = (
     "Only an identical rerun clears a failure: it must pass, be parent-observed, run at the "
-    "current head and tracked tree, and run in an equivalent environment. Broader, narrower or "
-    "otherwise different selections never supersede it, however many tests they pass. Use the "
-    "exact rerun handle, which replays the recorded command, fixture and environment."
+    "current head and tracked tree, and run in an equivalent environment or, for a direct pytest "
+    "command, in the recorded environment plus added variables with every failed test run and "
+    "passed. Broader, narrower or otherwise different selections never supersede it, however "
+    "many tests they pass. Use the exact rerun handle, which replays the recorded command, "
+    "fixture and environment. " + MISSING_VARIABLE_RULE + " Add nothing else to the environment, "
+    "and never put the value in a citation; the record names the variable only."
 )
 NO_RERUN_HANDLE_REASON = (
     "no exact rerun handle in this invocation: raw argv and environment are never persisted, "

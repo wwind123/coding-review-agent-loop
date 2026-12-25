@@ -1128,3 +1128,98 @@ def test_dirty_root_control_exercises_rotation(tmp_path, dirty_pytest_root):
     changed = any(not p.exists() or (p.stat().st_ino, p.stat().st_mode) != (ino, mode)
                   for p, ino, mode, _contents in snapshot)
     assert changed or ("rm_rf" in proc.stderr and str(root) in proc.stderr), proc.stdout + proc.stderr
+
+
+# ---------------------------------------------------------------------------
+# Per-test outcome digests (issue #2268)
+# ---------------------------------------------------------------------------
+
+OUTCOME_SENTINEL = "outcome-sentinel-2268"
+OUTCOME_TESTS = f"""
+import os, tempfile, pytest
+
+@pytest.fixture
+def bad_teardown():
+    yield
+    assert False
+
+@pytest.mark.parametrize("value", ["{OUTCOME_SENTINEL}"])
+def test_pass(value):
+    pass
+
+def test_fail():
+    assert "FIXED" in os.environ
+
+@pytest.mark.skip
+def test_skip():
+    pass
+
+@pytest.mark.xfail
+def test_xfail():
+    assert False
+
+@pytest.mark.xfail
+def test_xpass():
+    pass
+
+@pytest.mark.skipif("FIXED" in os.environ, reason="fixed")
+def test_teardown(bad_teardown):
+    pass
+
+def test_nested(tmp_path):
+    (tmp_path / "test_inner.py").write_text(
+        "def test_inner_pass():\\n    pass\\ndef test_inner_fail():\\n    assert False\\n"
+    )
+    args = ["--basetemp=" + tempfile.mkdtemp(dir=os.environ["WORKER_TEST_TEMP_ROOT"]),
+            "-p", "{PLUGIN_MODULE}", "-p", "no:cacheprovider", "-q", "--rootdir=" + str(tmp_path),
+            str(tmp_path / "test_inner.py")]
+    assert pytest.main(args) == 1
+"""
+RUN_MODES = pytest.mark.parametrize(
+    "mode_args", [["-n", "0"], ["-n", "2"], ["--continue-on-collection-errors"]],
+    ids=["serial", "xdist", "continue"],
+)
+
+
+def _node_digests(*names):
+    import hashlib
+
+    return sorted(hashlib.sha256(f"test_outcomes.py::{name}".encode()).hexdigest() for name in names)
+
+
+@RUN_MODES
+def test_outcome_record_names_the_top_level_session_only(tmp_path, mode_args):
+    project = _project(tmp_path, {"test_outcomes.py": OUTCOME_TESTS})
+    proc, rows, _ran = _run(project, ["test_outcomes.py", *mode_args])
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    (record,) = _only(rows, "outcomes")
+    assert record["exit_code"] == 1 and "passed" not in record
+    assert record["failed"] == _node_digests("test_fail", "test_teardown")
+    assert record["session"] == _confirmed(rows)["session"]
+    proc, rows, _ran = _run(project, ["test_outcomes.py", *mode_args], env={"FIXED": "1"})
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    (record,) = _only(rows, "outcomes")
+    assert record["exit_code"] == 0 and "failed" not in record
+    # Skipped, xfailed and xpassed tests did not plainly run and pass.
+    assert record["passed"] == _node_digests("test_fail", "test_nested", f"test_pass[{OUTCOME_SENTINEL}]")
+    assert "test_" not in json.dumps(record) and OUTCOME_SENTINEL not in json.dumps(record)
+
+
+@RUN_MODES
+def test_a_collection_error_beside_a_failure_records_no_digests(tmp_path, mode_args):
+    project = _project(tmp_path, {
+        "test_outcomes.py": "def test_fail():\n    assert False\n",
+        "test_broken.py": "raise RuntimeError('cannot import')\n",
+    })
+    proc, rows, _ran = _run(project, ["test_outcomes.py", "test_broken.py", *mode_args])
+    assert proc.returncode == (2 if mode_args == ["-n", "0"] else 1), proc.stdout + proc.stderr
+    (record,) = _only(rows, "outcomes")
+    assert record["exit_code"] == proc.returncode
+    assert "failed" not in record and "passed" not in record
+
+
+def test_outcome_digest_bound_matches_the_parent_reader():
+    from coding_review_agent_loop.environment_addition import MAX_OUTCOME_DIGESTS
+
+    source = (plugin_directory() / f"{PLUGIN_MODULE}.py").read_text(encoding="utf-8")
+    assert f"_MAX_OUTCOME_DIGESTS = {MAX_OUTCOME_DIGESTS:_}\n" in source
