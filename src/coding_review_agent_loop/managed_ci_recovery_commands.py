@@ -81,7 +81,7 @@ _ISSUE_ONLY_RECOVERY_OPTIONS = frozenset({
     "--plan-first", "--implement-after-approval", "--plan-execution-mode",
     "--materialize-split-issues", "--split-stage", "--implementation-coder",
     "--implementation-coder-model", "--implementation-codex-reasoning-effort",
-    "--implementation-claude-effort",
+    "--implementation-claude-effort", "--keep-issue-open",
 })
 _PR_ONLY_RECOVERY_OPTIONS = frozenset({"--managed-ci-adopt-existing-pr"})
 _MANAGED_PR_ONLY_RECOVERY_OPTIONS = frozenset({"--head", "--title", "--body-file"})

@@ -60,6 +60,7 @@ from .github import (
 )
 from .issue_pr_handoff import (
     post_issue_pr_handoff_comment,
+    recover_closing_contract,
     require_pr_metadata_for_handoff,
     resolve_canonical_pr_for_issue,
 )
@@ -379,23 +380,26 @@ def _implement_approved_issue_unscoped(
             approved_plan_hash=plan_hash,
         ),
     )
-    recovered_contract_ids = (
-        resolved_pr.metadata.expected_closing_issue_ids
-        if resolved_pr is not None and resolved_pr.metadata is not None
-        else (issue_number,) if resolved_pr is not None else None
+    recovered_contract = recover_closing_contract(
+        runner, config=config, issue_number=issue_number,
+        resolved=resolved_pr, flow="approved-plan-implementation",
     )
     closing_contract = resolve_issue_contract(
         primary_issue=issue_number,
         cli_additions=config.expected_closing_issue_ids,
         plan_additions=plan_additions,
-        recovered=recovered_contract_ids,
+        recovered=recovered_contract.issue_ids,
         supersede=config.supersede_expected_closing_contract,
+        keep_open=config.keep_open_issue_number == issue_number,
+        recovered_keep_open=recovered_contract.keep_open,
     )
+    closing_contract = recovered_contract.settle(closing_contract)
     reject_parent_from_contract(closing_contract, parent_issue=staged_parent_issue)
     implementation_config = dataclasses_replace(
         implementation_config,
         expected_closing_issue_ids=closing_contract.issue_ids,
         expected_closing_contract_resolved=True,
+        keep_open_issue_number=issue_number if closing_contract.keep_open else None,
     )
     if resolved_pr is not None:
         existing_pr_number = resolved_pr.pr_number
@@ -450,16 +454,18 @@ def _implement_approved_issue_unscoped(
                 primary_issue_number=issue_number,
                 expected_closing_issue_ids=closing_contract.issue_ids,
                 supersedes_hash=closing_contract.supersedes_hash,
+                primary_issue_kept_open=closing_contract.keep_open,
             )
-            post_trusted_pr_comment(
-                runner,
-                config=implementation_config,
-                pr_number=existing_pr_number,
-                body=TrustedBody.canonical(
-                    format_pr_contract_comment(pr_contract),
-                    expected_tokens=("AGENT_PR_EXPECTED_CLOSING_ISSUES",),
-                ),
-            )
+            if not recovered_contract.reuses_pr_record(closing_contract):
+                post_trusted_pr_comment(
+                    runner,
+                    config=implementation_config,
+                    pr_number=existing_pr_number,
+                    body=TrustedBody.canonical(
+                        format_pr_contract_comment(pr_contract),
+                        expected_tokens=("AGENT_PR_EXPECTED_CLOSING_ISSUES",),
+                    ),
+                )
             if not implementation_config.managed_ci:
                 post_issue_pr_handoff_comment(
                     runner,
@@ -472,6 +478,7 @@ def _implement_approved_issue_unscoped(
                     plan_hash=plan_hash,
                     expected_closing_issue_ids=closing_contract.issue_ids,
                     supersedes_hash=closing_contract.supersedes_hash,
+                    primary_issue_kept_open=closing_contract.keep_open,
                     plan_growth_verdict=plan_growth_verdict,
                 )
         if one_shot_parent_issue is not None:
@@ -831,6 +838,7 @@ def _implement_approved_issue_unscoped(
             primary_issue_number=issue_number,
             expected_closing_issue_ids=closing_contract.issue_ids,
             supersedes_hash=closing_contract.supersedes_hash,
+            primary_issue_kept_open=closing_contract.keep_open,
         )
         post_trusted_pr_contract_record(
             runner,
@@ -852,6 +860,7 @@ def _implement_approved_issue_unscoped(
             plan_hash=plan_hash,
             expected_closing_issue_ids=closing_contract.issue_ids,
             supersedes_hash=closing_contract.supersedes_hash,
+            primary_issue_kept_open=closing_contract.keep_open,
             plan_growth_verdict=plan_growth_verdict,
         )
         if one_shot_parent_issue is not None:

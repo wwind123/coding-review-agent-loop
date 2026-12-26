@@ -1175,6 +1175,7 @@ def _rebind_superseded_child_plan(
         # The annotation the same-PR approved-plan replacement rule requires.
         # It never identifies the replacement: unchanged-ID rebinds all share it.
         supersedes_hash=current.contract_hash,
+        primary_issue_kept_open=current.primary_issue_kept_open,
         plan_growth_verdict=_plan_growth_verdict_for_hash(
             config, plan_hash=plan_hash, comment_sources=(issue_context.comments,)
         ),

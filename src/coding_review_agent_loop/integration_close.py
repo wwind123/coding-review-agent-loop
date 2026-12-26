@@ -392,6 +392,9 @@ def require_child_closed_or_report(
     pr_number: int,
 ) -> bool:
     """Close the child and report unresolved closure; ``False`` means incomplete."""
+    if issue_context is not None and config.keep_open_issue_number == issue_context.number:
+        # The PR only refers to this issue, so there is nothing to close (#2271).
+        return True
     outcome = close_child_after_integration_merge(
         runner, config=config, issue_context=issue_context, pr_number=pr_number
     )
@@ -435,6 +438,9 @@ def reconcile_merged_integration_child(
         # (and reports) every other canonical-handoff problem unchanged.
         return False
     if authenticated is None or authenticated.state != "MERGED":
+        return False
+    if authenticated.record.primary_issue_kept_open:
+        # The merged PR deliberately left the issue open (#2271).
         return False
     outcome = close_child_after_integration_merge(
         runner, config=config, issue_context=issue_context, pr_number=authenticated.pr_number

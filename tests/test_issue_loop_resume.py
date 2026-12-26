@@ -1463,3 +1463,259 @@ def test_legacy_resume_observes_before_publication(tmp_path, monkeypatch, outcom
         assert not delegated
         assert not runner.comments
         assert not runner.pr_payload.get("comments")
+
+
+# --- --keep-issue-open (#2271) ---------------------------------------------------------
+
+from coding_review_agent_loop.expected_closure import contract_hash  # noqa: E402
+from coding_review_agent_loop.pr_contract import (  # noqa: E402
+    PR_EXPECTED_CLOSING_MARKER_RE,
+    decode_pr_contract,
+    format_pr_contract_comment,
+    make_pr_contract,
+)
+
+_LGTM = "LGTM.\n<!-- AGENT_STATE: approved -->\n-- OpenAI Codex"
+_FLOWS = {False: "issue-implementation", True: "approved-plan-implementation"}
+
+
+def _keep_open_plan(additions=None):
+    plan = structured_plan_state(summary="Do the first part.", plan_steps=["Change one part."])
+    if additions is None:
+        return plan
+    payload, end = json.JSONDecoder().raw_decode(plan)
+    payload["additional_closing_issue_ids"] = list(additions)
+    return json.dumps(payload) + plan[end:]
+
+
+def _approved_plan_history(plan):
+    """The coder plan and reviewer approval that an earlier run posted."""
+    records = (
+        (plan, "coder", "Claude", None),
+        ("Plan looks sound.\n<!-- AGENT_PLAN_STATE: approved -->\n-- OpenAI Codex",
+         "reviewer", "Codex", "approved"),
+    )
+    return [
+        {
+            "author": {"login": "bot"},
+            "createdAt": f"2026-05-23T00:00:0{index}Z",
+            "body": _attach_round_metadata(body, PostedRoundMetadata(
+                flow="plan", role=role, agent=agent, round_number=1,
+                subject=_plan_subject(plan), state=state,
+            )),
+        }
+        for index, (body, role, agent, state) in enumerate(records)
+    ]
+
+
+def _trailer(plan):
+    scope = "flow=direct" if plan is None else f"flow=approved plan={approved_plan_hash(plan)}"
+    return f"Implement issue.\n\nAgent-Issue-Provenance: v1 repo=owner/repo issue=56 {scope}"
+
+
+def _interrupted_runner(*, approved, body="Refs #56", additions=None, records=()):
+    """PR #77 exists, but the earlier run stopped before the issue-side handoff."""
+    plan = _keep_open_plan(additions) if approved else None
+    return FakeRunner(
+        issue_comments=_approved_plan_history(plan) if approved else [],
+        codex_outputs=[_LGTM],
+        open_prs_payload=[{"number": 77, "body": body}],
+        pr_payload={"body": body, "comments": [
+            {"author": {"login": "bot"}, "createdAt": f"2026-05-23T00:00:0{index}Z",
+             "body": format_pr_contract_comment(record)}
+            for index, record in enumerate(records)
+        ]},
+        pr_commit_pages=_provenance_pages(_trailer(plan)),
+    )
+
+
+def _run_keep_open(runner, tmp_path, *, approved, flag=True, **config):
+    return run_issue_loop(
+        runner, issue_number=56,
+        config=make_config(tmp_path, keep_open_issue_number=56 if flag else None, **config),
+        plan_first=approved, implement_after_approval=approved,
+    )
+
+
+def _pr_records(runner):
+    return [
+        decode_pr_contract(match.group(1))
+        for comment in runner.pr_payload["comments"]
+        for match in PR_EXPECTED_CLOSING_MARKER_RE.finditer(comment["body"])
+    ]
+
+
+def _issue_handoff(runner):
+    from coding_review_agent_loop.issue_pr_handoff import find_latest_issue_pr_handoff
+
+    return find_latest_issue_pr_handoff(
+        [SimpleNamespace(body=c["body"]) for c in runner.issue_comments],
+        issue_number=56, repo="OWNER/REPO",
+    )
+
+
+def _keep_open_record(approved, ids=(), *, kept=True, supersedes=None):
+    return make_pr_contract(
+        repository="OWNER/REPO", pr_number=77, origin_flow=_FLOWS[approved],
+        primary_issue_number=56, expected_closing_issue_ids=ids,
+        supersedes_hash=supersedes, primary_issue_kept_open=kept,
+    )
+
+
+def _agent_calls(runner, name):
+    return [cmd for cmd, _cwd in runner.commands if cmd[:1] == [name]]
+
+
+def _assert_both_records(runner, ids, *, flow, supersedes=None):
+    record, handoff = _pr_records(runner)[-1], _issue_handoff(runner)
+    for item in (record, handoff):
+        assert item.expected_closing_issue_ids == ids
+        assert item.primary_issue_kept_open is True
+        assert item.supersedes_hash == supersedes
+    assert record.origin_flow == handoff.flow == flow
+    assert record.contract_hash == handoff.contract_hash == contract_hash(ids)
+
+
+def test_approved_plan_keep_open_run_then_rerun_without_the_flag(tmp_path, capsys):
+    """plan-refs and rerun-no-flag, through the public issue entry point."""
+    plan = _keep_open_plan()
+    runner = FakeRunner(
+        claude_outputs=[
+            plan,
+            "Implemented approved plan.\n<!-- AGENT_PR: 77 -->\n<!-- AGENT_STATE: blocking -->\n"
+            "-- Anthropic Claude",
+        ],
+        codex_outputs=[
+            "Plan looks sound.\n<!-- AGENT_PLAN_STATE: approved -->\n-- OpenAI Codex", _LGTM,
+        ],
+        pr_payload={"body": "Refs #56"},
+    )
+
+    assert _run_keep_open(runner, tmp_path, approved=True) == 0
+
+    _assert_both_records(runner, (), flow="approved-plan-implementation")
+    implementation = _agent_calls(runner, "claude")[1][-1]
+    assert "Issue #56 must stay open" in implementation and "`Refs #56`" in implementation
+    assert "closing phrase targeting issue #56" not in implementation
+    assert "Issue #56 stays open" in capsys.readouterr().out
+
+    posted, coder_calls = len(_pr_records(runner)), len(_agent_calls(runner, "claude"))
+    handoffs = sum("AGENT_ISSUE_PR_HANDOFF" in c["body"] for c in runner.issue_comments)
+    assert _run_keep_open(runner, tmp_path, approved=True, flag=False) == 0
+
+    assert len(_agent_calls(runner, "claude")) == coder_calls
+    assert len(_pr_records(runner)) == posted == 1
+    assert sum("AGENT_ISSUE_PR_HANDOFF" in c["body"] for c in runner.issue_comments) == handoffs
+    assert "Issue #56 stays open" in capsys.readouterr().out
+
+
+def test_direct_rerun_without_the_flag_still_enforces_the_recorded_choice(tmp_path):
+    runner = _interrupted_runner(approved=False)
+    assert _run_keep_open(runner, tmp_path, approved=False) == 0
+    runner.codex_outputs = [_LGTM]
+    assert _run_keep_open(runner, tmp_path, approved=False, flag=False) == 0
+    assert _agent_calls(runner, "claude") == []
+
+    runner.pr_payload["body"] = "Refs #56\n\nFixes #56"
+    with pytest.raises(AgentLoopError, match="must keep issue #56 open"):
+        _run_keep_open(runner, tmp_path, approved=False, flag=False)
+
+
+@pytest.mark.parametrize("approved", [False, True])
+def test_keep_open_rerun_adopts_a_refs_only_pr_without_a_handoff(tmp_path, approved):
+    runner = _interrupted_runner(approved=approved)
+
+    assert _run_keep_open(runner, tmp_path, approved=approved) == 0
+
+    assert _agent_calls(runner, "claude") == []
+    assert len(_agent_calls(runner, "codex")) == 1
+    assert len(_pr_records(runner)) == 1
+    _assert_both_records(runner, (), flow=_FLOWS[approved])
+
+
+@pytest.mark.parametrize("approved,source", [(False, "cli"), (True, "cli"), (True, "plan")])
+def test_keep_open_rerun_without_a_handoff_keeps_first_attempt_additions(
+    tmp_path, approved, source
+):
+    runner = _interrupted_runner(
+        approved=approved, body="Refs #56\n\nCloses #90",
+        additions=(90,) if source == "plan" else None,
+    )
+
+    assert _run_keep_open(
+        runner, tmp_path, approved=approved,
+        expected_closing_issue_ids=(90,) if source == "cli" else None,
+    ) == 0
+
+    assert _agent_calls(runner, "claude") == []
+    _assert_both_records(runner, (90,), flow=_FLOWS[approved])
+
+
+def test_keep_open_rerun_without_a_handoff_still_checks_the_body(tmp_path):
+    runner = _interrupted_runner(approved=False, body="Refs #56\n\nFixes #56")
+    with pytest.raises(AgentLoopError, match="uses a closing keyword for issue #56"):
+        _run_keep_open(runner, tmp_path, approved=False)
+    assert _agent_calls(runner, "claude") == []
+    assert _pr_records(runner) == [] and _issue_handoff(runner) is None
+
+
+@pytest.mark.parametrize("approved", [False, True])
+@pytest.mark.parametrize("ids", [(), (90,)])
+def test_keep_open_rerun_reuses_an_existing_pr_record(tmp_path, approved, ids):
+    body = "Refs #56" + "".join(f"\n\nCloses #{number}" for number in ids)
+    record = _keep_open_record(approved, ids)
+    runner = _interrupted_runner(approved=approved, body=body, records=[record])
+
+    assert _run_keep_open(runner, tmp_path, approved=approved) == 0
+
+    assert _pr_records(runner) == [record]
+    _assert_both_records(runner, ids, flow=_FLOWS[approved])
+
+
+@pytest.mark.parametrize("approved", [False, True])
+def test_keep_open_rerun_keeps_an_earlier_widening_authenticatable(tmp_path, approved):
+    first = _keep_open_record(approved)
+    widened = _keep_open_record(approved, (90,), supersedes=first.contract_hash)
+    runner = _interrupted_runner(
+        approved=approved, body="Refs #56\n\nCloses #90", records=[first, widened]
+    )
+
+    assert _run_keep_open(runner, tmp_path, approved=approved) == 0
+    assert _pr_records(runner) == [first, widened]
+    _assert_both_records(
+        runner, (90,), flow=_FLOWS[approved], supersedes=first.contract_hash
+    )
+
+    # The next rerun authenticates the handoff against the reused PR record.
+    runner.codex_outputs = [_LGTM]
+    assert _run_keep_open(runner, tmp_path, approved=approved) == 0
+    assert _pr_records(runner) == [first, widened]
+    assert _agent_calls(runner, "claude") == []
+
+
+def test_keep_open_rerun_needs_supersession_to_change_a_pr_record(tmp_path):
+    record = _keep_open_record(False)
+    runner = _interrupted_runner(
+        approved=False, body="Refs #56\n\nCloses #90", records=[record]
+    )
+    with pytest.raises(AgentLoopError, match="(?i)recovered .*current"):
+        _run_keep_open(runner, tmp_path, approved=False, expected_closing_issue_ids=(90,))
+    assert _pr_records(runner) == [record] and _issue_handoff(runner) is None
+    # The fake serves each scripted commit page once.
+    runner.pr_commit_pages = _provenance_pages(_trailer(None))
+
+    assert _run_keep_open(
+        runner, tmp_path, approved=False, expected_closing_issue_ids=(90,),
+        supersede_expected_closing_contract=True,
+    ) == 0
+    _assert_both_records(
+        runner, (90,), flow="issue-implementation", supersedes=record.contract_hash
+    )
+    assert _agent_calls(runner, "claude") == []
+
+
+def test_keep_open_rerun_refuses_a_pr_record_of_another_flow(tmp_path):
+    runner = _interrupted_runner(approved=False, records=[_keep_open_record(True)])
+    with pytest.raises(AgentLoopError, match="not for issue #56 .flow issue-implementation"):
+        _run_keep_open(runner, tmp_path, approved=False)
+    assert _issue_handoff(runner) is None and _agent_calls(runner, "claude") == []

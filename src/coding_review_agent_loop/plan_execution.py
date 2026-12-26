@@ -646,6 +646,15 @@ def _staged_child_relaunch_lines(decomposition, outcome) -> tuple[str, ...]:
     )
 
 
+def _keep_open_staged_message(issue_number: int) -> str:
+    return (
+        f"--keep-issue-open cannot be applied: the approved plan for issue #{issue_number} "
+        "resolves to staged delivery, whose child issues are implemented one by one while the "
+        f"parent issue #{issue_number} already stays open. No child issue was created. Rerun "
+        "without --keep-issue-open."
+    )
+
+
 def _execute_approved_plan(
     *,
     coder_session_id,
@@ -952,6 +961,8 @@ def _execute_approved_plan(
         or _extract_current_child_stages(current_plan)
         or _extract_current_deferred_stages(current_plan)
     )
+    if split_topology and config.keep_open_issue_number == issue_number:
+        raise AgentLoopError(_keep_open_staged_message(issue_number))
     if split_topology and (config.expected_closing_issue_ids or plan_additions):
         raise AgentLoopError(
             "Additional expected closing issue IDs are single-PR-only and cannot be "
@@ -1163,6 +1174,8 @@ def _execute_approved_plan(
             and split_metadata.children
             and not current_plan_declares_own_deferred_stages
         ):
+            if config.keep_open_issue_number == issue_number:
+                raise AgentLoopError(_keep_open_staged_message(issue_number))
             stage_handoff = find_existing_split_stage_handoff(
                 issue_context.comments, parent_issue=issue_number, plan_hash=plan_hash
             )
@@ -1221,7 +1234,15 @@ def _execute_approved_plan(
                 approved_plan_hash=plan_hash,
             ),
         )
-        if resolved_pr is not None:
+        # A kept-open PR found without a handoff has no recorded contract to
+        # assume; `_implement_approved_issue` validates it and writes both
+        # records (#2271).
+        adopt_kept_open_pr = (
+            resolved_pr is not None
+            and resolved_pr.source == "legacy-closing-reference"
+            and config.keep_open_issue_number == target_issue_number
+        )
+        if resolved_pr is not None and not adopt_kept_open_pr:
             if (
                 resolved_pr.source == "canonical"
                 and resolved_pr.metadata is not None
@@ -1311,7 +1332,7 @@ def _execute_approved_plan(
                     f"`agent-loop pr {any_one_shot_handoff.pr_number}` or remove the "
                     "stale handoff before creating another implementation PR."
                 )
-        if existing_handoff is not None:
+        if existing_handoff is not None and not adopt_kept_open_pr:
             try:
                 pr_state = get_pr_state(
                     runner, config=config, pr_number=existing_handoff.pr_number

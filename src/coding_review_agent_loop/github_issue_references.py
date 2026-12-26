@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal
 
@@ -226,6 +227,69 @@ def parse_non_closing_issue_reference_evidence(
         and evidence.target_repo.casefold() == normalized_repo
         and evidence.issue_number == issue_number
     )
+
+
+def missing_expected_closing_issue_ids(
+    body: str | None,
+    *,
+    repo: str,
+    expected_issue_ids: Sequence[int],
+) -> tuple[int, ...]:
+    """Return expected IDs without their own affirmative closing pair."""
+    observed = {
+        evidence.issue_number
+        for evidence in parse_issue_reference_evidence(
+            body, repo=repo, include_non_closing=False, affirmative=True
+        )
+        if evidence.closing and evidence.target_repo.casefold() == repo.casefold()
+    }
+    return tuple(sorted(set(expected_issue_ids) - observed))
+
+
+def unexpected_closing_issue_ids(
+    body: str | None,
+    *,
+    repo: str,
+    expected_issue_ids: Sequence[int],
+) -> tuple[int, ...]:
+    """Return same-repository closing IDs outside the durable contract."""
+    observed = {
+        evidence.issue_number
+        for evidence in parse_issue_reference_evidence(
+            body, repo=repo, include_non_closing=False, affirmative=True
+        )
+        if evidence.closing and evidence.target_repo.casefold() == repo.casefold()
+    }
+    return tuple(sorted(observed - set(expected_issue_ids)))
+
+
+def validate_kept_open_issue_body(
+    body: str | None, *, repo: str, pr_number: int, issue_number: int
+) -> None:
+    """Require ``Refs #N`` and no closing keyword for a kept-open issue (#2271).
+
+    The closing check reads the raw body, like the staged-parent prohibition,
+    so code samples and HTML comments cannot hide a closing keyword.
+    """
+    closing = parse_raw_strong_issue_reference_evidence(
+        body, repo=repo, issue_number=issue_number
+    )
+    if closing:
+        found = ", ".join(dict.fromkeys(f"`{item.matched_text}`" for item in closing))
+        raise AgentLoopError(
+            f"PR #{pr_number} body uses a closing keyword for issue #{issue_number} ({found}), "
+            f"but this PR must keep issue #{issue_number} open (--keep-issue-open). Edit the PR "
+            f"description on GitHub to replace each such phrase with `Refs #{issue_number}`, "
+            "then rerun the same command; do not create another PR."
+        )
+    if not parse_non_closing_issue_reference_evidence(
+        body, repo=repo, issue_number=issue_number
+    ):
+        raise AgentLoopError(
+            f"PR #{pr_number} body does not refer to issue #{issue_number}, which it must keep "
+            f"open (--keep-issue-open). Edit the PR description on GitHub to include "
+            f"`Refs #{issue_number}`, then rerun the same command; do not create another PR."
+        )
 
 
 def parse_linked_issue_numbers(pr_body: str | None, *, repo: str) -> tuple[int, ...]:

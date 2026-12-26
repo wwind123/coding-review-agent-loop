@@ -2491,3 +2491,202 @@ def test_managed_ci_recovery_refuses_an_unbound_requirement_and_a_lost_obligatio
         run_pr_loop(runner, pr_number=77, config=config)
     assert merges == []
     assert _agent_commands(runner) == []
+
+
+# --- `issue N --keep-issue-open` (#2271) -----------------------------------------------
+
+
+def _kept_open_metadata(**overrides):
+    return _metadata(primary_issue_kept_open=True, expected_closing_issue_ids=(), **overrides)
+
+
+def _handoff_payload(metadata):
+    import json
+
+    encoded = _encode_issue_pr_handoff_metadata(metadata)
+    return json.loads(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)))
+
+
+def _encode_handoff_payload(payload):
+    import json
+
+    return base64.urlsafe_b64encode(
+        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+    ).decode()
+
+
+def test_kept_open_handoff_round_trips_with_empty_and_other_closing_ids():
+    for metadata in (
+        _kept_open_metadata(),
+        _metadata(primary_issue_kept_open=True, expected_closing_issue_ids=(90,)),
+    ):
+        encoded = _encode_issue_pr_handoff_metadata(metadata)
+        assert _decode_issue_pr_handoff_metadata(encoded) == metadata
+    assert "primary_issue_kept_open" not in _handoff_payload(_metadata())
+    rendered = format_issue_pr_handoff_comment(
+        issue_number=56, pr_number=77, pr_url="https://github.com/OWNER/REPO/pull/77",
+        pr_head_sha="6367c48dd193d56ea7b0baad25b19455e529f5ee", flow="issue-implementation",
+        plan_hash=None, expected_closing_issue_ids=(), primary_issue_kept_open=True,
+    )
+    assert "Expected closing issues: (none)." in rendered
+    assert "Issue #56 stays open." in rendered
+
+
+@pytest.mark.parametrize("tamper,problem", [
+    (lambda p: p.update(primary_issue_kept_open=False), "must be true"),
+    (lambda p: p.update(primary_issue_kept_open="yes"), "must be true"),
+    (lambda p: p.pop("primary_issue_kept_open"), "must retain"),
+    (lambda p: p.update(expected_closing_issue_ids=[56]), "contradicts"),
+    (lambda p: (p.pop("expected_closing_issue_ids"), p.pop("contract_hash")), "requires"),
+])
+def test_tampered_kept_open_handoff_is_rejected(tamper, problem):
+    payload = _handoff_payload(_kept_open_metadata())
+    tamper(payload)
+    with pytest.raises(AgentLoopError, match=problem):
+        _decode_issue_pr_handoff_metadata(_encode_handoff_payload(payload))
+
+
+def _choice_handoff(kept_open, *, ids=None, supersedes=None):
+    return _comment(format_issue_pr_handoff_comment(
+        issue_number=56, pr_number=77, pr_url=_M936_URL,
+        pr_head_sha="6367c48dd193d56ea7b0baad25b19455e529f5ee", flow="issue-implementation",
+        plan_hash=None, expected_closing_issue_ids=(
+            ids if ids is not None else (() if kept_open else (56,))
+        ),
+        supersedes_hash=supersedes, primary_issue_kept_open=kept_open,
+    ))
+
+
+@pytest.mark.parametrize("kept_first", [False, True])
+def test_a_record_that_changes_the_kept_open_choice_never_supersedes(kept_first):
+    # Going from open to closing even looks like a proper superset: () < (56,).
+    first = _choice_handoff(kept_first)
+    second = _choice_handoff(
+        not kept_first, supersedes=_m936_contract_hash(() if kept_first else (56,))
+    )
+    with pytest.raises(AgentLoopError, match="disagree on whether it stays open"):
+        resolve_issue_pr_handoff_lineage([first, second], issue_number=56, repo="OWNER/REPO")
+
+
+def test_a_kept_open_record_widened_by_another_issue_is_the_latest():
+    lineage = resolve_issue_pr_handoff_lineage(
+        [_choice_handoff(True),
+         _choice_handoff(True, ids=(90,), supersedes=_m936_contract_hash(()))],
+        issue_number=56, repo="OWNER/REPO",
+    )
+    assert lineage.latest.expected_closing_issue_ids == (90,)
+    assert lineage.latest.primary_issue_kept_open is True
+
+
+def _authenticate_choice(tmp_path, *, handoff_kept, pr_kept):
+    contract = make_pr_contract(
+        repository="OWNER/REPO", pr_number=77, origin_flow="issue-implementation",
+        primary_issue_number=56, expected_closing_issue_ids=(90,) if pr_kept else (56, 90),
+        primary_issue_kept_open=pr_kept,
+    )
+    runner = FakeRunner(pr_payload={
+        "number": 77, "body": "Refs #56\n\nCloses #90", "url": _M936_URL, "comments": [{
+            "author": {"login": "bot"}, "createdAt": "2026-09-20T00:00:00Z",
+            "body": format_pr_contract_comment(contract),
+        }],
+    })
+    issue = IssueContext(
+        number=56, repo="OWNER/REPO", title="Issue", body="", url="",
+        comments=(_choice_handoff(handoff_kept, ids=(90,) if handoff_kept else (56, 90)),),
+    )
+    return authenticate_canonical_issue_pr(
+        runner, config=make_config(tmp_path), issue_number=56, issue_context=issue
+    )
+
+
+def test_kept_open_records_authenticate_only_when_both_sides_agree(tmp_path):
+    record = _authenticate_choice(tmp_path, handoff_kept=True, pr_kept=True).record
+    assert record.primary_issue_kept_open is True
+    for handoff_kept in (False, True):
+        with pytest.raises(AgentLoopError, match="diverge"):
+            _authenticate_choice(tmp_path, handoff_kept=handoff_kept, pr_kept=not handoff_kept)
+
+
+def _keep_open_candidates(tmp_path, prs, histories, **runner_kwargs):
+    from coding_review_agent_loop.issue_pr_handoff import find_open_pr_keeping_issue_open
+
+    runner = FakeRunner(
+        open_prs_payload=prs,
+        pr_commit_pages=[_commit_page(history) for history in histories for _read in range(2)],
+        **runner_kwargs,
+    )
+    return find_open_pr_keeping_issue_open(
+        runner, config=make_config(tmp_path, keep_open_issue_number=56, quiet=False),
+        issue_number=56, expected_scope=IssuePrProvenanceScope("OWNER/REPO", 56, "direct"),
+    )
+
+
+_OURS = "Change\n\nAgent-Issue-Provenance: v1 repo=owner/repo issue=56 flow=direct"
+_OTHER_FLOW = "Change\n\nAgent-Issue-Provenance: v1 repo=owner/repo issue=56 flow=approved plan=deadbeef01234567"
+
+
+def test_keep_open_candidates_are_selected_by_commit_provenance(tmp_path, capsys):
+    refs = [{"number": number, "body": "Refs #56"} for number in (71, 72, 73)]
+    unrelated = {"number": 70, "body": "Touches the same file as #57."}
+    found = _keep_open_candidates(
+        tmp_path, [unrelated, *refs], [["Change without a trailer"], [_OTHER_FLOW], [_OURS]]
+    )
+    assert found.pr_number == 73
+    log = capsys.readouterr().err
+    assert "#71" in log and "#72" in log and "skipping it" in log
+    assert _keep_open_candidates(tmp_path, refs[:1], [["No trailer"]]) is None
+
+
+def test_several_matching_keep_open_candidates_stop_the_run(tmp_path):
+    refs = [{"number": number, "body": "Refs #56"} for number in (71, 72)]
+    with pytest.raises(AgentLoopError, match=r"Multiple open PRs \(#71, #72\)"):
+        _keep_open_candidates(tmp_path, refs, [[_OURS], [_OURS]])
+
+
+def test_unreadable_keep_open_candidates_never_read_as_no_match(tmp_path):
+    refs = [{"number": 71, "body": "Refs #56"}]
+    with pytest.raises(AgentLoopError, match="commit provenance could not be read"):
+        _keep_open_candidates(tmp_path, refs, [], pr_commit_query_failures=["HTTP 502"] * 10)
+    with pytest.raises(AgentLoopError, match="malformed"):
+        _keep_open_candidates(tmp_path, [{"number": 71, "body": 5}], [])
+
+
+@pytest.mark.parametrize("kept_open", [False, True])
+def test_integration_merge_leaves_a_kept_open_issue_alone(tmp_path, monkeypatch, capsys, kept_open):
+    from types import SimpleNamespace
+
+    import coding_review_agent_loop.integration_close as integration_close
+    import coding_review_agent_loop.issue_pr_handoff as handoff_module
+
+    closes = []
+
+    def close(*_args, **kwargs):
+        closes.append(kwargs["pr_number"])
+        return "closed"
+
+    monkeypatch.setattr(integration_close, "close_child_after_integration_merge", close)
+    issue = IssueContext(
+        number=56, repo="OWNER/REPO", title="Issue", body="", url="", comments=()
+    )
+    config = make_config(
+        tmp_path, base="integration/work", keep_open_issue_number=56 if kept_open else None
+    )
+    if kept_open:
+        assert integration_close.require_child_closed_or_report(
+            FakeRunner(), config=config, issue_context=issue, pr_number=77
+        ) is True
+        monkeypatch.setattr(
+            handoff_module, "authenticate_canonical_issue_pr",
+            lambda *_a, **_k: SimpleNamespace(
+                pr_number=77, state="MERGED", record=_kept_open_metadata()
+            ),
+        )
+        assert integration_close.reconcile_merged_integration_child(
+            FakeRunner(), config=config, issue_number=56, issue_context=issue
+        ) is False
+        assert closes == []
+    else:
+        integration_close.require_child_closed_or_report(
+            FakeRunner(), config=config, issue_context=issue, pr_number=77
+        )
+        assert closes == [77]

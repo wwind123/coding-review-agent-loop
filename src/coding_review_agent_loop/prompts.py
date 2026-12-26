@@ -1167,13 +1167,55 @@ def _issue_human_requirements_prompt_context(
 def _expected_closing_issue_ids(
     issue_number: int, expected_closing_issue_ids: Sequence[int] | None
 ) -> tuple[int, ...]:
-    ids = tuple(sorted(set(expected_closing_issue_ids or (issue_number,))))
-    return ids or (issue_number,)
+    # An explicit empty set is a resolved contract that closes nothing (#2271).
+    if expected_closing_issue_ids is None:
+        return (issue_number,)
+    return tuple(sorted(set(expected_closing_issue_ids)))
+
+
+def _keep_issue_open_rule(issue_number: int) -> str:
+    """The one rule every coder turn gets when its PR must not close the issue."""
+    return (
+        f"Issue #{issue_number} must stay open after this pull request merges, because the pull "
+        f"request covers only part of it. The pull request body must include the non-closing "
+        f"reference `Refs #{issue_number}`. Do NOT use a closing keyword (any form of close, fix "
+        f"or resolve) for #{issue_number} in the pull request title, the pull request body, or "
+        "any commit message, because GitHub would then close the issue.\n"
+    )
+
+
+def _keep_issue_open_coder_reminder(config: AgentLoopConfig) -> str:
+    number = config.keep_open_issue_number
+    return "" if number is None else _keep_issue_open_rule(number)
+
+
+def _keep_issue_open_reviewer_note(config: AgentLoopConfig) -> str:
+    number = config.keep_open_issue_number
+    if number is None:
+        return ""
+    return (
+        f"\nThis PR intentionally leaves issue #{number} open: its body must say `Refs #{number}`, "
+        f"and the run stops on a closing keyword for #{number}. Do not ask for `Fixes #{number}`, "
+        "and do not report the missing closing reference as a finding.\n"
+    )
 
 
 def _issue_pr_reference_guidance(
-    issue_number: int, *, expected_closing_issue_ids: Sequence[int] | None = None
+    issue_number: int,
+    *,
+    expected_closing_issue_ids: Sequence[int] | None = None,
+    keep_issue_open: bool = False,
 ) -> str:
+    if keep_issue_open:
+        additions = ", ".join(
+            f"`Closes #{issue_id}`" for issue_id in sorted(set(expected_closing_issue_ids or ()))
+        )
+        return _keep_issue_open_rule(issue_number) + (
+            "In the pull request body, also include a separate GitHub closing phrase/reference "
+            f"pair for each additional issue this pull request completes: use {additions}. A "
+            "single keyword/reference pair must not be shared across multiple issues.\n"
+            if additions else ""
+        )
     expected_ids = _expected_closing_issue_ids(issue_number, expected_closing_issue_ids)
     if len(expected_ids) == 1:
         issue_id = expected_ids[0]
@@ -1294,10 +1336,12 @@ def build_issue_prompt(
         else _issue_pr_reference_guidance(
             issue_number,
             expected_closing_issue_ids=config.expected_closing_issue_ids,
+            keep_issue_open=config.keep_open_issue_number == issue_number,
         )
     )
     provenance_guidance = prompt_support._issue_pr_provenance_guidance(
-        IssuePrProvenanceScope(repository=config.repo, issue_number=issue_number, flow="direct")
+        IssuePrProvenanceScope(repository=config.repo, issue_number=issue_number, flow="direct"),
+        keep_issue_open=config.keep_open_issue_number == issue_number,
     )
     managed_creation_guidance = _managed_ci_creation_guidance(
         managed_ci_creation_intent, base=config.base
@@ -2562,6 +2606,7 @@ def build_issue_implementation_prompt(
         else _issue_pr_reference_guidance(
             issue_number,
             expected_closing_issue_ids=config.expected_closing_issue_ids,
+            keep_issue_open=config.keep_open_issue_number == issue_number,
         )
     )
     provenance_guidance = prompt_support._issue_pr_provenance_guidance(
@@ -2570,7 +2615,8 @@ def build_issue_implementation_prompt(
             issue_number=issue_number,
             flow="approved",
             approved_plan_hash=plan_context.plan_hash or approved_plan_hash(approved_plan),
-        )
+        ),
+        keep_issue_open=config.keep_open_issue_number == issue_number,
     )
     managed_creation_guidance = _managed_ci_creation_guidance(
         managed_ci_creation_intent, base=config.base
@@ -2669,7 +2715,7 @@ nothing new in the background. If a subagent or task group did not finish,
 inspect the checkout and complete that group's work yourself in the
 foreground. Then commit, push, and open the pull request if
 that is not already done, or continue exactly where you left off.
-{prompt_support._coder_test_reporting_guidance(structured=True)}{prompt_support._coder_local_test_scope_guidance(config, structured=True)}{prompt_support._coder_ci_wait_guidance()}{prompt_support._coder_managed_ci_dispatch_guidance(getattr(config, "coder_ci_dispatch_guard", False))}{prompt_support._coder_documentation_guidance()}{prompt_support._coder_github_body_file_guidance()}
+{_keep_issue_open_coder_reminder(config)}{prompt_support._coder_test_reporting_guidance(structured=True)}{prompt_support._coder_local_test_scope_guidance(config, structured=True)}{prompt_support._coder_ci_wait_guidance()}{prompt_support._coder_managed_ci_dispatch_guidance(getattr(config, "coder_ci_dispatch_guard", False))}{prompt_support._coder_documentation_guidance()}{prompt_support._coder_github_body_file_guidance()}
 {human_requirements_context.block}
 {prompt_support._architecture_context_block(config, protected_context=(human_requirements_context.block, format_approved_plan_context(approved_plan_context, max_chars=None)))}
 {_labeled_issue_context_block(parent_issue_context, label="Authoritative parent issue context")}
@@ -3517,7 +3563,9 @@ def build_review_prompt(
     released_disputes: Mapping[str, Sequence[str]] | None = None,
     human_checks_context: str = "",
 ) -> str:
-    coder_followup_context += screenshot_context + human_checks_context
+    coder_followup_context += (
+        screenshot_context + human_checks_context + _keep_issue_open_reviewer_note(config)
+    )
     from .capture_acceptance import evidence_prompt
     if evidence_scope is not None:
         sweep_context = ""
@@ -3780,7 +3828,7 @@ def build_followup_prompt(
 Address the review below in this local checkout. Pull/sync the PR branch if
 needed, implement fixes, run relevant tests, commit, and push to the same PR.
 Do not create a new PR.
-{_proactive_generalization_block(_HISTORY_PHASE_PR, generalization_guidance, finding_history)}{step_back_context}{prompt_support._coder_workdir_guidance(config)}
+{_keep_issue_open_coder_reminder(config)}{_proactive_generalization_block(_HISTORY_PHASE_PR, generalization_guidance, finding_history)}{step_back_context}{prompt_support._coder_workdir_guidance(config)}
 {prompt_support._scratch_file_guidance()}
 {prompt_support._coder_test_reporting_guidance(structured=True)}{prompt_support._coder_local_test_scope_guidance(config, structured=True)}{prompt_support._coder_ci_wait_guidance()}{prompt_support._coder_managed_ci_dispatch_guidance(getattr(config, "coder_ci_dispatch_guard", False))}{prompt_support._coder_documentation_guidance()}{prompt_support._coder_github_body_file_guidance()}
 {_labeled_issue_context_block(parent_issue_context, label="Authoritative parent issue context")}
@@ -3853,7 +3901,7 @@ def build_same_pr_followup_prompt(
 Address the follow-up items below in this local checkout. Pull/sync the PR
 branch if needed, implement fixes, run relevant tests, commit, and push to the
 same PR. Do not create a new PR.
-{prompt_support._coder_workdir_guidance(config)}
+{_keep_issue_open_coder_reminder(config)}{prompt_support._coder_workdir_guidance(config)}
 {_proactive_generalization_block(_HISTORY_PHASE_PR, generalization_guidance, finding_history)}{scope_framing}{prompt_support._scratch_file_guidance()}
 {prompt_support._coder_test_reporting_guidance(structured=True)}{prompt_support._coder_local_test_scope_guidance(config, structured=True)}{prompt_support._coder_ci_wait_guidance()}{prompt_support._coder_managed_ci_dispatch_guidance(getattr(config, "coder_ci_dispatch_guard", False))}{prompt_support._coder_documentation_guidance()}{prompt_support._coder_github_body_file_guidance()}
 {_labeled_issue_context_block(parent_issue_context, label="Authoritative parent issue context")}
@@ -3922,7 +3970,7 @@ open a new PR and do not force-push over commits that are not part of this \
 conflict resolution or the listed follow-up items below. Do not check CI status \
 or wait for CI runs in this round -- CI and reviews are re-evaluated automatically \
 against the new head after your push.
-{prompt_support._coder_workdir_guidance(config)}
+{_keep_issue_open_coder_reminder(config)}{prompt_support._coder_workdir_guidance(config)}
 {prompt_support._scratch_file_guidance()}
 {prompt_support._coder_test_reporting_guidance(structured=True)}{prompt_support._coder_local_test_scope_guidance(config, structured=True)}{prompt_support._coder_managed_ci_dispatch_guidance(getattr(config, "coder_ci_dispatch_guard", False))}{prompt_support._coder_documentation_guidance()}{prompt_support._coder_github_body_file_guidance()}
 {_labeled_issue_context_block(parent_issue_context, label="Authoritative parent issue context")}

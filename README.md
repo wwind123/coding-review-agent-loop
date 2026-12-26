@@ -569,6 +569,20 @@ or `--keep-approved-plan` to continue with the approved plan for an edit that
 does not change scope. A handed-off plan continues, with a note on the issue.
 See [edited issue after plan approval](docs/local_agent_loop.md#edited-issue-after-plan-approval-2138).
 
+### Implement only part of an issue
+
+When the plan covers only part of an issue, add `--keep-issue-open`:
+
+```bash
+agent-loop issue 56 --repo OWNER/REPO \
+  --plan-first --implement-after-approval --keep-issue-open
+```
+
+The PR then says `Refs #56` instead of `Fixes #56`, and the run stops if its body
+would close the issue. The choice is recorded with the PR, so later reruns keep it.
+Writing `Refs #56` in the plan text alone does nothing. See
+[Keeping the source issue open](docs/local_agent_loop.md#keeping-the-source-issue-open).
+
 ### Implement a task without an issue
 
 ```bash
