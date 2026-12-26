@@ -1374,6 +1374,20 @@ def build_parser() -> argparse.ArgumentParser:
         help="Explicitly widen a recovered expected-closing contract with a proper superset.",
     )
     issue.add_argument(
+        "--keep-issue-open",
+        action="store_true",
+        help=(
+            "The implementation PR only refers to this issue (`Refs #N`) and must not close "
+            "it, for example because the plan covers only part of the issue. The coder is told "
+            "so, a closing keyword for the issue in the PR body stops the run, and the choice "
+            "is recorded with the PR so later reruns keep it. Repeat the flag until the "
+            "issue-to-PR handoff is recorded. `Refs #N` in the plan text alone has no effect. "
+            "Refused with plan-only, decompose-only, implement-by-phase, --split-stage, "
+            "--materialize-split-issues, staged children and staged plans, and once a recorded "
+            "contract already closes the issue."
+        ),
+    )
+    issue.add_argument(
         "--plan-first",
         action="store_true",
         help=(
@@ -2968,6 +2982,42 @@ def _triage_backtest_command(args: argparse.Namespace) -> int:
         return 1
 
 
+def _validate_keep_issue_open(args: argparse.Namespace, plan_execution_mode: str) -> None:
+    """Refuse ``--keep-issue-open`` where it could not take effect (#2271)."""
+    if not getattr(args, "keep_issue_open", False):
+        return
+    number = args.issue_number
+    if number in (args.expected_closing_issue or ()):
+        raise AgentLoopError(
+            f"--keep-issue-open and --expected-closing-issue {number} contradict each other. "
+            f"Drop --expected-closing-issue {number} to keep issue #{number} open, or drop "
+            "--keep-issue-open to close it."
+        )
+    for option, given in (
+        ("--split-stage", getattr(args, "split_stage", None) is not None),
+        ("--materialize-split-issues", getattr(args, "materialize_split_issues", False)),
+    ):
+        if given:
+            raise AgentLoopError(
+                f"--keep-issue-open cannot be combined with {option}: the PR then implements a "
+                "child issue and the parent already stays open. Rerun without --keep-issue-open."
+            )
+    if not args.plan_first:
+        return
+    if plan_execution_mode == "plan-only":
+        raise AgentLoopError(
+            "--keep-issue-open has no effect on a plan-only run, which opens no PR and records "
+            "nothing about it. Rerun without it, and pass it to the implementation run "
+            "(--plan-first --implement-after-approval --keep-issue-open)."
+        )
+    if plan_execution_mode in {"decompose-only", "implement-by-phase"}:
+        raise AgentLoopError(
+            f"--keep-issue-open cannot be combined with --plan-execution-mode "
+            f"{plan_execution_mode}: staged delivery implements child issues and the parent "
+            "already stays open. Rerun without --keep-issue-open."
+        )
+
+
 def _validate_approved_plan_options(args: argparse.Namespace) -> None:
     """Refuse invalid approved-plan option combinations before any GitHub read.
 
@@ -3260,6 +3310,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "--split-stage cannot be combined with --plan-execution-mode auto; "
                     "automatic routing selects the reviewed topology after approval."
                 )
+            _validate_keep_issue_open(args, plan_execution_mode)
             config = AgentLoopConfig(
                 **{
                     **config.__dict__,

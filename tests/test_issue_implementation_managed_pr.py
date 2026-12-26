@@ -1,6 +1,9 @@
 """Issue-implementation tests: managed PR creation and requirement blocking (#1543, #2120)."""
 
+import json
+
 import coding_review_agent_loop.issue_recovery as issue_recovery
+import coding_review_agent_loop.managed_ci_authorization as managed_ci_authorization
 import coding_review_agent_loop.plan_execution as plan_execution
 import pytest
 
@@ -27,6 +30,7 @@ import coding_review_agent_loop.issue_loop as issue_loop
 import coding_review_agent_loop.pr_loop as pr_loop
 import coding_review_agent_loop.pr_loop_support as pr_loop_support
 import coding_review_agent_loop.response_validation as response_validation
+from coding_review_agent_loop.runner import CommandResult
 from agent_loop_helpers import patch_attr_in
 from issue_loop_test_helpers import FakeRunner, _managed_issue_handoff
 from agent_loop_helpers import (
@@ -622,3 +626,141 @@ def test_resume_reconcile_from_stored_round_one_record_reupserts_blocked_ack_ite
     assert [item.item_id for item in first] == [HUMAN_REQUIREMENTS_ACK_ITEM_ID]
     assert _BLOCKED_REASON_2120 in first[0].text
     assert again == first
+
+
+# --- --keep-issue-open with managed CI (#2271) -----------------------------------------
+
+
+class _ManagedDraftRunner(FakeRunner):
+    """Serve the REST opening tuple of managed draft #77 and its label event."""
+
+    def run(self, args, **kwargs):
+        cmd = [str(arg) for arg in args]
+        payload = None
+        if cmd[:3] == ["gh", "api", "repos/OWNER/REPO/pulls/77"]:
+            payload = {
+                "number": 77, "state": "open", "draft": True,
+                "labels": [{"name": "agent-loop-managed"}],
+                "user": {"login": "agent-loop", "id": 1},
+                "head": {
+                    "repo": {"full_name": "OWNER/REPO"},
+                    "sha": self.pr_payload["headRefOid"], "ref": self.pr_payload["headRefName"],
+                },
+                "base": {"ref": "main", "repo": {"full_name": "OWNER/REPO"}},
+                "body": self.pr_payload["body"],
+            }
+        elif cmd[:2] == ["gh", "api"] and "actions/variables/AGENT_LOOP_MANAGED_ACTOR" in cmd[-1]:
+            payload = {"name": "AGENT_LOOP_MANAGED_ACTOR", "value": "agent-loop"}
+        if payload is None:
+            return super().run(args, **kwargs)
+        self.commands.append((cmd, kwargs.get("cwd")))
+        return CommandResult(cmd, kwargs.get("cwd"), json.dumps(payload), "", 0)
+
+
+_KEEP_OPEN_NONCE = "keep-open-nonce"
+
+
+def _keep_open_managed(tmp_path, monkeypatch, *, references="Refs #56", coder=None, **config):
+    """Real opening-tuple authentication; only creation preflight and CI are stubbed."""
+    intent = ManagedCiCreationIntent(
+        branch="agent-loop/managed-56", trusted_actor="agent-loop",
+        protection_mode="voluntary", audit_nonce=_KEEP_OPEN_NONCE,
+    )
+    published = []
+    patch_attr_in(
+        monkeypatch, (issue_implementation, issue_loop),
+        "preflight_managed_ci_creation", lambda *_a, **_k: intent,
+    )
+
+    def publish(*_args, **kwargs):
+        published.append(kwargs["handoff"])
+        return kwargs["handoff"]
+
+    monkeypatch.setattr(issue_implementation, "publish_issue_created_authorization", publish)
+    monkeypatch.setattr(
+        managed_ci_authorization, "_active_managed_label_event",
+        lambda *_a, **_k: (101, "agent-loop", 1),
+    )
+    monkeypatch.setattr(
+        managed_ci_authorization, "_recover_issue_created_protection",
+        lambda *_a, **kwargs: kwargs["handoff"],
+    )
+    runner = _ManagedDraftRunner(
+        authenticated_actor=("agent-loop", 1),
+        claude_outputs=[coder or (
+            "Implemented the issue.\n<!-- AGENT_PR: 77 -->\n"
+            "<!-- AGENT_STATE: blocking -->\n-- Anthropic Claude"
+        )],
+        pr_payload={
+            "body": f"{references}\n\n{UNPROTECTED_OVERRIDE_TRAILER} nonce={_KEEP_OPEN_NONCE}",
+            "headRefName": "agent-loop/managed-56",
+        },
+    )
+    settings = dict(
+        managed_ci=True, managed_ci_trusted_actor="agent-loop",
+        allow_unprotected_managed_ci=True,
+    )
+    return runner, make_config(tmp_path, **{**settings, **config}), published, settings
+
+
+class _ReachedActivation(Exception):
+    pass
+
+
+def test_managed_keep_open_pr_is_created_and_resumed_from_the_recorded_contract(
+    tmp_path, monkeypatch
+):
+    from coding_review_agent_loop.cli import run_pr_loop
+
+    runner, config, published, settings = _keep_open_managed(
+        tmp_path, monkeypatch, keep_open_issue_number=56
+    )
+    activated = []
+
+    def activate(*_args, **kwargs):
+        activated.append(kwargs["config"].keep_open_issue_number)
+        raise _ReachedActivation
+
+    monkeypatch.setattr(pr_loop, "activate_managed_ci", activate)
+
+    # Creation: the `Refs #56` body authenticates and both records are written.
+    with pytest.raises(_ReachedActivation):
+        run_issue_loop(runner, issue_number=56, config=config)
+    assert [item.branch for item in published] == ["agent-loop/managed-56"]
+    bodies = [c["body"] for c in runner.pr_payload["comments"]]
+    assert sum("AGENT_PR_EXPECTED_CLOSING_ISSUES" in body for body in bodies) == 1
+    handoffs = [c for c in runner.issue_comments if "AGENT_ISSUE_PR_HANDOFF" in c["body"]]
+    assert len(handoffs) == 1 and "Issue #56 stays open." in handoffs[0]["body"]
+
+    # `agent-loop pr 77 --managed-ci` has no flag: the PR-side record supplies the choice
+    # before the managed handoff validates the body.
+    with pytest.raises(_ReachedActivation):
+        run_pr_loop(runner, pr_number=77, config=make_config(
+            tmp_path, managed_ci_pr_mode=True, **settings
+        ))
+    assert activated == [56, 56]
+
+    # The same resume refuses a body edited to close the issue.
+    runner.pr_payload["body"] = runner.pr_payload["body"].replace("Refs #56", "Fixes #56")
+    with pytest.raises(AgentLoopError, match="uses a closing keyword for issue #56"):
+        run_pr_loop(runner, pr_number=77, config=make_config(
+            tmp_path, managed_ci_pr_mode=True, **settings
+        ))
+    assert activated == [56, 56]
+
+
+def test_managed_keep_open_run_refuses_a_closing_body_before_any_write(tmp_path, monkeypatch):
+    runner, config, published, _settings = _keep_open_managed(
+        tmp_path, monkeypatch, references="Fixes #56", keep_open_issue_number=56
+    )
+    with pytest.raises(AgentLoopError, match="uses a closing keyword for issue #56"):
+        run_issue_loop(runner, issue_number=56, config=config)
+    assert published == [] and runner.comments == []
+
+
+def test_managed_run_without_the_flag_still_requires_one_closing_reference(tmp_path, monkeypatch):
+    runner, config, published, _settings = _keep_open_managed(tmp_path, monkeypatch)
+    with pytest.raises(AgentLoopError) as error:
+        run_issue_loop(runner, issue_number=56, config=config)
+    assert "closing reference" in str(error.value)
+    assert published == [] and runner.comments == []

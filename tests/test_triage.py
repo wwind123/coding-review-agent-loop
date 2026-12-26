@@ -869,6 +869,7 @@ def _resolved_pr(plan_hash):
         pr_number=77, source="canonical", evidence_summary="handoff",
         metadata=SimpleNamespace(
             flow="approved-plan-implementation", plan_hash=plan_hash, expected_closing_issue_ids=(56,),
+            primary_issue_kept_open=False,
         ),
     )
 

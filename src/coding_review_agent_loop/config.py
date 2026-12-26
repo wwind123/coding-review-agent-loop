@@ -531,6 +531,11 @@ class AgentLoopConfig:
     # Internal handoff bit: issue mode has already resolved CLI/plan additions
     # into the complete immutable contract before entering the PR loop.
     expected_closing_contract_resolved: bool = False
+    # The issue whose implementation PR must only refer to it (`Refs #N`), so
+    # that it stays open after the merge (#2271).  It is the issue number and
+    # not a boolean so that a config reused for another issue cannot apply it.
+    # Set by `issue N --keep-issue-open` or adopted from the recorded contract.
+    keep_open_issue_number: int | None = None
     # Origin for a contract created by the public direct/managed PR entry point.
     # Issue-origin handoffs select their own flow when a linked issue exists.
     pr_origin_flow: str = "direct-pr"
@@ -966,6 +971,10 @@ class AgentLoopConfig:
             field_name="expected_closing_issue_ids",
         )
         object.__setattr__(self, "expected_closing_issue_ids", normalized_expected)
+        normalize_issue_ids(
+            None if self.keep_open_issue_number is None else (self.keep_open_issue_number,),
+            field_name="keep_open_issue_number",
+        )
         if self.pr_origin_flow not in {"direct-pr", "managed-pr"}:
             raise AgentLoopError("pr_origin_flow must be 'direct-pr' or 'managed-pr'.")
         if self.base_provenance is not None and self.base_provenance not in BASE_PROVENANCE_VALUES:
@@ -2656,6 +2665,9 @@ def config_from_args(
         ),
         supersede_expected_closing_contract=getattr(
             args, "supersede_expected_closing_contract", False
+        ),
+        keep_open_issue_number=(
+            args.issue_number if getattr(args, "keep_issue_open", False) else None
         ),
         ci_queued_grace_seconds=getattr(args, "ci_queued_grace_seconds", 1200),
         mergeability_poll_attempts=getattr(args, "mergeability_poll_attempts", 3),

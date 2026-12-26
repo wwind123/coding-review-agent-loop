@@ -52,3 +52,5 @@ never rewritten or deleted. The detail doc describes the current design.
 - Source-managed creation publication filters existing audit candidates by the live actor's exact login and integer ID before body inspection, so foreign quotations cannot suppress creation. Trusted candidates still require full authentication and cannot be replaced on refusal (#1951).
 
 - Manual managed-CI qualification without `--auto-merge` leaves a non-adopted PR draft/labeled while advisory human checks remain effective at the qualified head, using the hold's waiver-aware projection; the read-back then requires a draft and the label, all guards and failure release are unchanged, and human-checks deduplication distinguishes draft wording so a same-head rerun posts it once. Adopted PRs and the auto-merge hold are unchanged (#2247).
+
+- An operator flag, not plan or PR prose, decides that an issue run's PR leaves its source issue open. The choice is an additive field in both existing version-1 records, written only when true, and never changes after it is recorded; existing contracts that close the issue are not narrowed (#2271).

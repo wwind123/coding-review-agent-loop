@@ -1012,7 +1012,9 @@ def test_staged_direct_child_rerun_after_interrupted_integration_close_finishes_
     patch_attr_in(monkeypatch, (execution_policy, issue_implementation, issue_recovery, plan_execution,), "resolve_canonical_pr_for_issue", forbidden)
     monkeypatch.setattr(
         handoff_module, "authenticate_canonical_issue_pr",
-        lambda *a, **k: SimpleNamespace(pr_number=7, state="MERGED"),
+        lambda *a, **k: SimpleNamespace(
+            pr_number=7, state="MERGED", record=SimpleNamespace(primary_issue_kept_open=False)
+        ),
     )
     runner = ScriptRunner(issue_state="open")
     config = make_config(tmp_path, managed_ci=True, managed_ci_trusted_actor="agent-loop", base="refactor/1181")

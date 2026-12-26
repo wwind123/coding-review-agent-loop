@@ -865,8 +865,14 @@ def _coder_github_body_file_guidance() -> str:
     )
 
 
-def _issue_pr_provenance_guidance(scope: IssuePrProvenanceScope) -> str:
+def _issue_pr_provenance_guidance(
+    scope: IssuePrProvenanceScope, *, keep_issue_open: bool = False
+) -> str:
     trailer = format_issue_pr_provenance(scope)
+    references = (
+        "the issue references required for the PR body"
+        if keep_issue_open else "all required closing references"
+    )
     return (
         "Commit provenance is an unauthenticated convention used only to reduce accidental "
         "adoption of an unrelated open PR; it is not an authentication boundary. Before creating "
@@ -874,7 +880,7 @@ def _issue_pr_provenance_guidance(scope: IssuePrProvenanceScope) -> str:
         f"exactly: `{trailer}`. Keep this trailer out of the PR body and all comments. Use an "
         "explicit PR body file when creating the PR; never use `gh pr create --fill`, because it "
         "can copy the trailer into the body. Keep using the explicit body file while preserving "
-        "all required closing references. Do not "
+        f"{references}. Do not "
         "rewrite or force-push solely to add the trailer "
         "after a canonical handoff exists."
         "\n"

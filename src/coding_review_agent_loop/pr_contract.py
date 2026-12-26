@@ -25,6 +25,10 @@ _VALID_ORIGINS = {
     "direct-pr",
     "managed-pr",
 }
+_ISSUE_ORIGINS = frozenset({"issue-implementation", "approved-plan-implementation"})
+# Optional version-1 field, written only when true (#2271), so every other
+# record keeps its exact canonical encoding.
+_KEPT_OPEN_KEY = "primary_issue_kept_open"
 
 
 @dataclass(frozen=True)
@@ -37,6 +41,23 @@ class PrExpectedClosingContract:
     expected_closing_issue_ids: tuple[int, ...]
     contract_hash: str
     supersedes_hash: str | None = None
+    # The PR only refers to its primary issue, which stays open after the merge.
+    # The closing IDs may then be empty, which is not the same as no record.
+    primary_issue_kept_open: bool = False
+
+
+def _validate_kept_open(
+    value: object, *, origin_flow: object, primary: int | None, ids: Sequence[int]
+) -> None:
+    prefix = f"Invalid {PR_EXPECTED_CLOSING_MARKER} payload: {_KEPT_OPEN_KEY}"
+    if value is not True:
+        raise AgentLoopError(f"{prefix} must be true when present.")
+    if origin_flow not in _ISSUE_ORIGINS or primary is None:
+        raise AgentLoopError(f"{prefix} requires an issue-origin flow and a primary issue.")
+    if primary in ids:
+        raise AgentLoopError(
+            f"{prefix} contradicts expected_closing_issue_ids, which close issue #{primary}."
+        )
 
 
 def _encode_payload(payload: dict[str, object]) -> str:
@@ -55,18 +76,19 @@ def _decode_payload(encoded: str) -> dict[str, object]:
 
 
 def encode_pr_contract(contract: PrExpectedClosingContract) -> str:
-    return _encode_payload(
-        {
-            "schema_version": contract.schema_version,
-            "repository": contract.repository,
-            "pr_number": contract.pr_number,
-            "origin_flow": contract.origin_flow,
-            "primary_issue_number": contract.primary_issue_number,
-            "expected_closing_issue_ids": list(contract.expected_closing_issue_ids),
-            "contract_hash": contract.contract_hash,
-            "supersedes_hash": contract.supersedes_hash,
-        }
-    )
+    payload: dict[str, object] = {
+        "schema_version": contract.schema_version,
+        "repository": contract.repository,
+        "pr_number": contract.pr_number,
+        "origin_flow": contract.origin_flow,
+        "primary_issue_number": contract.primary_issue_number,
+        "expected_closing_issue_ids": list(contract.expected_closing_issue_ids),
+        "contract_hash": contract.contract_hash,
+        "supersedes_hash": contract.supersedes_hash,
+    }
+    if contract.primary_issue_kept_open:
+        payload[_KEPT_OPEN_KEY] = True
+    return _encode_payload(payload)
 
 
 def decode_pr_contract(encoded: str) -> PrExpectedClosingContract:
@@ -81,7 +103,7 @@ def decode_pr_contract(encoded: str) -> PrExpectedClosingContract:
         "contract_hash",
         "supersedes_hash",
     }
-    if set(payload) != required:
+    if set(payload) - {_KEPT_OPEN_KEY} != required:
         raise AgentLoopError(
             f"Invalid {PR_EXPECTED_CLOSING_MARKER} payload: expected exactly "
             f"{', '.join(sorted(required))}."
@@ -116,6 +138,11 @@ def decode_pr_contract(encoded: str) -> PrExpectedClosingContract:
     assert ids is not None
     if not isinstance(digest, str) or digest != contract_hash(ids):
         raise AgentLoopError(f"Invalid {PR_EXPECTED_CLOSING_MARKER} payload: contract_hash is invalid.")
+    kept_open = _KEPT_OPEN_KEY in payload
+    if kept_open:
+        _validate_kept_open(
+            payload[_KEPT_OPEN_KEY], origin_flow=origin, primary=primary, ids=ids
+        )
     return PrExpectedClosingContract(
         schema_version=1,
         repository=repository,
@@ -125,6 +152,7 @@ def decode_pr_contract(encoded: str) -> PrExpectedClosingContract:
         expected_closing_issue_ids=ids,
         contract_hash=digest,
         supersedes_hash=supersedes,
+        primary_issue_kept_open=kept_open,
     )
 
 
@@ -136,6 +164,7 @@ def make_pr_contract(
     expected_closing_issue_ids: Sequence[int],
     primary_issue_number: int | None = None,
     supersedes_hash: str | None = None,
+    primary_issue_kept_open: bool = False,
 ) -> PrExpectedClosingContract:
     if origin_flow not in _VALID_ORIGINS:
         raise AgentLoopError(f"Invalid {PR_EXPECTED_CLOSING_MARKER} origin_flow.")
@@ -151,6 +180,11 @@ def make_pr_contract(
         raise AgentLoopError(f"Invalid {PR_EXPECTED_CLOSING_MARKER} repository.")
     ids = normalize_issue_ids(expected_closing_issue_ids, field_name="expected_closing_issue_ids")
     assert ids is not None
+    if primary_issue_kept_open:
+        _validate_kept_open(
+            primary_issue_kept_open,
+            origin_flow=origin_flow, primary=primary_issue_number, ids=ids,
+        )
     return PrExpectedClosingContract(
         schema_version=1,
         repository=repository,
@@ -160,6 +194,7 @@ def make_pr_contract(
         expected_closing_issue_ids=ids,
         contract_hash=contract_hash(ids),
         supersedes_hash=supersedes_hash,
+        primary_issue_kept_open=primary_issue_kept_open,
     )
 
 
@@ -170,6 +205,10 @@ def format_pr_contract_comment(contract: PrExpectedClosingContract) -> str:
     return "\n".join(
         [
             f"Expected closing issues for PR #{contract.pr_number}: {issue_text}.",
+            *(
+                [f"Issue #{contract.primary_issue_number} stays open."]
+                if contract.primary_issue_kept_open else []
+            ),
             "",
             f"Origin flow: {contract.origin_flow}",
             f"Contract hash: {contract.contract_hash}",
@@ -211,6 +250,8 @@ def find_latest_pr_contract(
             if found is not None and found != contract:
                 if (
                     contract.supersedes_hash == found.contract_hash
+                    # The hash covers closing IDs only, so compare the choice too.
+                    and contract.primary_issue_kept_open == found.primary_issue_kept_open
                     and set(found.expected_closing_issue_ids) < set(contract.expected_closing_issue_ids)
                 ):
                     found = contract

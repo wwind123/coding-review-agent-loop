@@ -632,6 +632,30 @@ attempts a merge. Open and closed-unmerged inputs and execution options are
 rejected. Dry-run writes nothing. Closed trackers retain their obligations and
 produce diagnostics, with publication attempted where possible.
 
+### Kept-open source issues
+
+An issue run started with `--keep-issue-open` records `primary_issue_kept_open` in
+both the PR-side closing contract and the issue-side handoff. The field is optional
+in schema version 1 and written only when true, so other records keep their exact
+encoding. The closing IDs then exclude the primary issue and may be empty, which is
+a resolved contract and not a missing one. Because the contract hash covers closing
+IDs only, record lineage, authentication and reconciliation compare the field
+separately; no supersession changes it in either direction.
+
+PR-loop entry adopts the choice from the PR-side record before any managed-CI
+recovery, since the managed opening tuple validates the PR body. For a kept-open
+issue that validation requires `Refs #N` and rejects any closing keyword for N in
+the raw body, instead of requiring one closing reference. The same body check runs
+in every review round and again in the shared merge step, before its final head read,
+so an edit made during the approving review cannot be merged. Recorded data and the
+explicit flag are the only inputs; PR prose never selects the choice. After a merge
+into a trusted integration base, child closure is skipped for a kept-open issue.
+
+Before a handoff exists, a rerun with the flag selects a `Refs`-only PR by commit
+provenance. An existing PR-side record is reused, with its supersession hash, and
+never posted twice. Unreadable listings or commit histories stop the run, because
+reading them as "no PR" would create a duplicate.
+
 ### Source-managed creation and restart authority
 
 `managed_ci_source_authorization.py` owns source-managed creation-root verification

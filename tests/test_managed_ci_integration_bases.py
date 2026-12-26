@@ -5,6 +5,8 @@ from coding_review_agent_loop import managed_ci_types as _managed_ci_types
 import json
 from pathlib import Path
 
+from types import SimpleNamespace
+
 import pytest
 
 import coding_review_agent_loop.managed_ci as managed_ci
@@ -496,6 +498,7 @@ def test_issue_resume_reconciles_a_merged_integration_pr_without_replaying_the_m
 
     class Auth:
         pr_number, state = 7, "MERGED"
+        record = SimpleNamespace(primary_issue_kept_open=False)
 
     monkeypatch.setattr(handoff, "authenticate_canonical_issue_pr", lambda *a, **k: Auth())
     runner = ScriptRunner(issue_state="open")

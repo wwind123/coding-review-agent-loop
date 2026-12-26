@@ -1655,3 +1655,215 @@ def test_restarted_one_shot_pr_shows_notes_from_every_round_of_the_plan_scope(tm
         resolve_plan_notes(fresh_comments, ("bot", 1), issue_number=56, plan_subject=subject),
     )
     assert render_prompt_section(fresh) in prompt
+
+
+# --- PRs of `issue N --keep-issue-open` runs (#2271) -----------------------------------
+
+
+def _keep_open_pr_runner(body, *, plan=None, ids=(), side="both"):
+    from coding_review_agent_loop.decomposition import approved_plan_hash
+    from coding_review_agent_loop.issue_pr_handoff import format_issue_pr_handoff_comment
+    from coding_review_agent_loop.panel_evidence import _plan_subject
+    from coding_review_agent_loop.pr_contract import format_pr_contract_comment, make_pr_contract
+
+    flow = "issue-implementation" if plan is None else "approved-plan-implementation"
+    issue_comments = [] if plan is None else [{
+        "author": {"login": "bot"}, "createdAt": "2026-05-22T00:00:00Z",
+        "body": _attach_round_metadata(plan, PostedRoundMetadata(
+            flow="plan", role="coder", agent="Claude", round_number=1,
+            subject=_plan_subject(plan), canonical_plan=plan, raw_structured_coder_response=plan,
+        )),
+    }]
+    issue_comments.append({
+        "author": {"login": "bot"}, "createdAt": "2026-05-23T00:00:00Z",
+        "body": format_issue_pr_handoff_comment(
+            issue_number=56, pr_number=77, pr_url="https://github.com/OWNER/REPO/pull/77",
+            pr_head_sha="6367c48dd193d56ea7b0baad25b19455e529f5ee", flow=flow,
+            plan_hash=None if plan is None else approved_plan_hash(plan),
+            expected_closing_issue_ids=ids, primary_issue_kept_open=True,
+        ),
+    })
+    contract = make_pr_contract(
+        repository="OWNER/REPO", pr_number=77, origin_flow=flow, primary_issue_number=56,
+        expected_closing_issue_ids=ids, primary_issue_kept_open=True,
+    )
+    return FakeRunner(
+        issue_comments=issue_comments,
+        pr_payload={"body": body, "comments": [] if side == "handoff" else [{
+            "author": {"login": "bot"}, "createdAt": "2026-05-23T00:00:00Z",
+            "body": format_pr_contract_comment(contract),
+        }]},
+        codex_outputs=[structured_pr_review(state="approved")],
+    )
+
+
+@pytest.mark.parametrize("plan", [None, "Approved plan.\n\n### Scope\n- Change one part."])
+def test_pr_resume_of_a_keep_open_run_continues_and_reports_the_open_issue(tmp_path, capsys, plan):
+    runner = _keep_open_pr_runner("Refs #56", plan=plan)
+
+    assert run_pr_loop(runner, pr_number=77, config=make_config(tmp_path)) == 0
+
+    prompt = next(cmd[-1] for cmd, _ in runner.commands if cmd[:2] == ["codex", "exec"])
+    assert "intentionally leaves issue #56 open" in prompt
+    assert "Issue #56 stays open: PR #77 only refers to it." in capsys.readouterr().out
+    assert not any("AGENT_PR_EXPECTED_CLOSING_ISSUES" in body for body in runner.comments)
+    assert not any(cmd[:3] == ["gh", "issue", "close"] for cmd, _ in runner.commands)
+
+
+@pytest.mark.parametrize("side", ["both", "handoff"])
+def test_pr_resume_stops_when_the_body_was_edited_to_close_the_issue(tmp_path, capsys, side):
+    runner = _keep_open_pr_runner("Refs #56\n\nFixes #56", side=side)
+
+    with pytest.raises(AgentLoopError, match="uses a closing keyword for issue #56.*`Refs #56`"):
+        run_pr_loop(runner, pr_number=77, config=make_config(tmp_path))
+
+    assert not any(cmd[:1] in (["claude"], ["codex"]) for cmd, _ in runner.commands)
+    assert "stays open" not in capsys.readouterr().out
+
+
+def test_pr_resume_with_only_the_handoff_refuses_new_closing_issues(tmp_path):
+    runner = _keep_open_pr_runner("Fixes #56", side="handoff")
+    with pytest.raises(AgentLoopError, match="has no PR-side expected-closing record"):
+        run_pr_loop(
+            runner, pr_number=77, config=make_config(tmp_path, expected_closing_issue_ids=(90,))
+        )
+    assert runner.comments == []
+
+
+def test_pr_resume_refuses_to_add_the_kept_open_issue_to_the_contract(tmp_path):
+    for supersede in (False, True):
+        runner = _keep_open_pr_runner("Refs #56")
+        with pytest.raises(AgentLoopError, match="Issue #56 is kept open"):
+            run_pr_loop(runner, pr_number=77, config=make_config(
+                tmp_path, expected_closing_issue_ids=(56,),
+                supersede_expected_closing_contract=supersede,
+            ))
+        assert runner.comments == []
+
+
+def test_pr_resume_can_widen_a_keep_open_contract_by_another_issue(tmp_path):
+    from coding_review_agent_loop.expected_closure import contract_hash
+    from coding_review_agent_loop.issue_pr_handoff import find_latest_issue_pr_handoff
+    from coding_review_agent_loop.pr_contract import find_latest_pr_contract
+
+    runner = _keep_open_pr_runner("Refs #56\n\nCloses #90")
+    assert run_pr_loop(runner, pr_number=77, config=make_config(
+        tmp_path, expected_closing_issue_ids=(90,), supersede_expected_closing_contract=True,
+    )) == 0
+    record = find_latest_pr_contract(
+        [SimpleNamespace(body=c["body"]) for c in runner.pr_payload["comments"]],
+        repository="OWNER/REPO", pr_number=77,
+    )
+    handoff = find_latest_issue_pr_handoff(
+        [SimpleNamespace(body=c["body"]) for c in runner.issue_comments],
+        issue_number=56, repo="OWNER/REPO",
+    )
+    for item in (record, handoff):
+        assert item.expected_closing_issue_ids == (90,)
+        assert item.primary_issue_kept_open is True
+        assert item.supersedes_hash == contract_hash(())
+
+
+def test_coder_followup_repeats_the_keep_open_rule(tmp_path):
+    runner = _keep_open_pr_runner("Refs #56")
+    runner.codex_outputs = [
+        structured_pr_review(state="blocking", blocking_items=["Fix the bug."]),
+        structured_pr_review(
+            state="approved",
+            prior_item_dispositions=[{"item_id": "item-1", "disposition": "resolved"}],
+        ),
+    ]
+    runner.claude_outputs = [structured_coder_followup(addressed_items=["item-1"])]
+    assert run_pr_loop(runner, pr_number=77, config=make_config(tmp_path)) == 0
+    prompt = next(cmd[-1] for cmd, _ in runner.commands if cmd[:2] == ["claude", "--print"])
+    assert "Issue #56 must stay open" in prompt
+
+
+def _edit_body_during_agent_turn(runner, agent, body):
+    """Change the live PR body once, while ``agent``'s first turn is running."""
+    original = runner._record_command
+    edited = []
+
+    def record(args, cwd, **kwargs):
+        if not edited and [str(arg) for arg in args[:2]] == agent:
+            edited.append(runner.pr_payload["body"])
+            runner.pr_payload["body"] = body
+        return original(args, cwd, **kwargs)
+
+    runner._record_command = record
+    return edited
+
+
+@pytest.mark.parametrize("keyword", ["Closes", "Fixes", "Resolves"])
+@pytest.mark.parametrize("editing_agent", [["codex", "exec"], ["claude", "--print"]])
+def test_keep_open_run_stops_at_the_next_round_after_the_body_gains_a_closing_keyword(
+    tmp_path, capsys, editing_agent, keyword
+):
+    """pr-body-edited: round 1 is reviewed on a valid body, which is then edited mid-run."""
+    runner = _keep_open_pr_runner("Refs #56")
+    runner.codex_outputs = [
+        structured_pr_review(state="blocking", blocking_items=["Fix the bug."]),
+        structured_pr_review(
+            state="approved",
+            prior_item_dispositions=[{"item_id": "item-1", "disposition": "resolved"}],
+        ),
+    ]
+    runner.claude_outputs = [structured_coder_followup(addressed_items=["item-1"])]
+    edited = _edit_body_during_agent_turn(
+        runner, editing_agent, f"Refs #56\n\n{keyword} #56"
+    )
+
+    with pytest.raises(AgentLoopError, match="uses a closing keyword for issue #56.*`Refs #56`"):
+        run_pr_loop(runner, pr_number=77, config=make_config(tmp_path, auto_merge=True))
+
+    assert edited == ["Refs #56"]
+    agents = [cmd[0] for cmd, _ in runner.commands if cmd[:2] in (
+        ["codex", "exec"], ["claude", "--print"]
+    )]
+    # Round 1 really ran; round 2 dispatched no reviewer and nothing was merged.
+    assert agents == ["codex", "claude"]
+    assert len(runner.codex_outputs) == 1
+    assert not any(cmd[:3] == ["gh", "pr", "merge"] for cmd, _ in runner.commands)
+    assert "stays open" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("source", ["ordinary", "managed exact-head", "ordinary recovery"])
+@pytest.mark.parametrize("kept_open", [None, 56])
+def test_shared_merge_step_rechecks_the_body_only_for_a_kept_open_issue(tmp_path, source, kept_open):
+    """Every merge path ends in this step; ordinary runs gain no extra body read."""
+    from coding_review_agent_loop.pr_loop_support import (
+        ExactHeadCiProof, _merge_with_exact_head_proof,
+    )
+
+    runner = FakeRunner(pr_payload={"body": "Fixes #56"})
+    config = make_config(tmp_path, keep_open_issue_number=kept_open)
+    proof = ExactHeadCiProof(head_sha=runner.pr_payload["headRefOid"], source=source)
+
+    def merge():
+        _merge_with_exact_head_proof(runner, config=config, pr_number=77, proof=proof)
+
+    def ran(fragment):
+        return [cmd for cmd, _ in runner.commands if fragment in " ".join(cmd)]
+
+    if kept_open is None:
+        merge()
+        assert len(ran("gh pr merge")) == 1 and not ran("--json body,url")
+        return
+    with pytest.raises(AgentLoopError, match="uses a closing keyword for issue #56"):
+        merge()
+    assert not ran("gh pr merge")
+    runner.pr_payload["body"] = "Refs #56"
+    merge()
+    assert len(ran("gh pr merge")) == 1
+
+
+def test_keep_open_run_does_not_merge_a_body_edited_during_the_approving_review(tmp_path, capsys):
+    runner = _keep_open_pr_runner("Refs #56")
+    edited = _edit_body_during_agent_turn(runner, ["codex", "exec"], "Fixes #56")
+
+    with pytest.raises(AgentLoopError, match="uses a closing keyword for issue #56"):
+        run_pr_loop(runner, pr_number=77, config=make_config(tmp_path, auto_merge=True))
+
+    assert edited == ["Refs #56"]
+    assert not any(cmd[:3] == ["gh", "pr", "merge"] for cmd, _ in runner.commands)
+    assert "stays open" not in capsys.readouterr().out

@@ -6456,6 +6456,59 @@ may appear in ordinary coder or reviewer prose, but only an exactly well-formed
 canonical marker is trusted; such a forged marker aborts before the first
 durable write.
 
+#### Keeping the source issue open
+
+`agent-loop issue N --keep-issue-open` is for a run whose plan covers only part
+of issue N. The PR only refers to the issue, so the issue stays open after the
+merge:
+
+- The coder is told to write `Refs #N` and to use no closing keyword for N in the
+  PR title, the PR body or any commit message. Reviewers are told not to ask for
+  `Fixes #N`.
+- The run stops when the PR body has any closing keyword for N, even in a code
+  sample or an HTML comment, or has no `Refs #N`. This is checked at startup, in
+  every review round and right before an automatic merge. Fix the PR description and
+  rerun the same command; no second PR is needed.
+- Only the PR body is checked. GitHub also closes an issue for a closing keyword
+  in a commit message that reaches the default branch, so check the squash or
+  merge message if you write one by hand.
+- `--expected-closing-issue M` and the plan's `additional_closing_issue_ids`
+  still work for other issues. The recorded set may then be empty or `#M`.
+- On success the run prints that issue N stays open. A merge into a trusted
+  integration base does not close it either.
+
+The flag is the only way to ask for this: `Refs #N` in the plan text has no
+effect. The choice is saved in both the issue-side and the PR-side record, so
+later `agent-loop issue N` and `agent-loop pr P` runs apply it without the flag.
+**Repeat the flag until the issue-to-PR handoff is recorded.** If a run stops
+after the PR is created but before that, a rerun with the flag finds the PR by its
+commit provenance trailer and continues it; without the flag, a `Refs`-only PR is
+not recognized and another PR may be created. Repeat `--expected-closing-issue`
+as well.
+
+The recorded choice cannot be changed, not even with
+`--supersede-expected-closing-contract`:
+
+- If the recorded contract already closes N, `--keep-issue-open` is refused.
+  Either close that PR unmerged and start a fresh attempt with the flag (only
+  `agent-loop issue N` without `--plan-first` supports this), or merge it and
+  reopen the issue by hand. A fresh attempt is a new contract, so pass the flag
+  again there if you want it.
+- If N is recorded as kept open, declaring N as an expected closing issue is
+  refused. If the PR turns out to finish the issue, close it by hand.
+
+`--keep-issue-open` is refused with a plan-only `--plan-first` run, with
+`decompose-only` and `implement-by-phase`, with `--split-stage` and
+`--materialize-split-issues`, for a staged child issue, and when the approved
+plan resolves to staged delivery. In staged delivery the parent already stays
+open. A plan-only run records nothing about the PR, so pass the flag to the run
+that implements the plan.
+
+After the kept-open PR merges, `agent-loop issue N` still stops because the
+recorded PR is merged, as for any other merged handoff. Track the remaining work
+in a new issue. Older releases reject the new records, so do not resume such a PR
+with a version that lacks this flag.
+
 If `--repo` is omitted, the tool runs `gh repo view` from the current working
 directory, or from `--codex-dir` when that flag is provided, and uses the
 detected `OWNER/REPO`. Pass `--repo` explicitly when running outside the target

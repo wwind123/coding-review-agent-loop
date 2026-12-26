@@ -124,6 +124,7 @@ from .errors import (
 )
 from .expected_closure import (
     reject_parent_from_contract,
+    adopt_recorded_keep_open,
     resolve_direct_contract,
     resolve_issue_contract,
 )
@@ -716,6 +717,7 @@ def run_pr_loop(
     runner._screenshot_coverage_usage = usage_context
     from . import review_images_coverage_run as screenshot_coverage
     managed_ci = None
+    closing_contract = None
     ordinary_recovery: OrdinaryRecoveryCapability | None = None
     ordinary_recovery_selected = False
     managed_ci_qualified = False
@@ -840,6 +842,18 @@ def run_pr_loop(
                 pr_number=pr_number,
                 cwd=bootstrap_cwd,
             )
+        recorded_pr_contract = find_latest_pr_contract(
+            initial_pr_context.comments,
+            repository=config.repo,
+            pr_number=pr_number,
+        )
+        if recorded_pr_contract is not None:
+            # Before any managed-CI recovery, which validates the PR body (#2271).
+            config = dataclasses_replace(config, keep_open_issue_number=adopt_recorded_keep_open(
+                config.keep_open_issue_number,
+                recorded_primary=recorded_pr_contract.primary_issue_number,
+                recorded_keep_open=recorded_pr_contract.primary_issue_kept_open,
+            ))
         issue_context_refreshed = False
         parent_issue_context_refreshed = False
         # A caller-provided issue snapshot may predate plan approval. Refresh
@@ -1197,11 +1211,6 @@ def run_pr_loop(
                     source_branch=source_branch, source_sha=source_sha,
                     managed_branch=managed_branch, override_nonce=override_nonce,
                 )
-        recorded_pr_contract = find_latest_pr_contract(
-            initial_pr_context.comments,
-            repository=config.repo,
-            pr_number=pr_number,
-        )
         # A caller-provided issue snapshot may predate plan approval. Refresh
         # it before deriving requirements or handoff provenance.  The managed-CI
         # recovery block above already refreshed whatever it read, so these
@@ -1247,8 +1256,14 @@ def run_pr_loop(
             if (
                 recorded_pr_contract is not None
                 and issue_scope_handoff is not None
-                and tuple(recorded_pr_contract.expected_closing_issue_ids)
-                != tuple(issue_scope_handoff.expected_closing_issue_ids)
+                and (
+                    tuple(recorded_pr_contract.expected_closing_issue_ids),
+                    recorded_pr_contract.primary_issue_kept_open,
+                )
+                != (
+                    tuple(issue_scope_handoff.expected_closing_issue_ids),
+                    issue_scope_handoff.primary_issue_kept_open,
+                )
             ):
                 raise AgentLoopError(
                     "Authenticated issue-side and PR-side expected closing contracts diverge; "
@@ -1268,6 +1283,13 @@ def run_pr_loop(
                     )
                 ),
                 supersede=config.supersede_expected_closing_contract,
+                keep_open=config.keep_open_issue_number == issue_context.number,
+                recovered_keep_open=(
+                    issue_scope_handoff.primary_issue_kept_open
+                    if issue_scope_handoff is not None
+                    else recorded_pr_contract is not None
+                    and recorded_pr_contract.primary_issue_kept_open
+                ),
             )
             reject_parent_from_contract(
                 closing_contract,
@@ -1281,6 +1303,9 @@ def run_pr_loop(
                 config,
                 expected_closing_issue_ids=closing_contract.issue_ids,
                 expected_closing_contract_resolved=True,
+                keep_open_issue_number=(
+                    issue_context.number if closing_contract.keep_open else None
+                ),
             )
         if config.expected_closing_contract_resolved:
             assert config.expected_closing_issue_ids is not None
@@ -1307,6 +1332,7 @@ def run_pr_loop(
                     if recorded_pr_contract is not None
                     else None
                 ),
+                primary_issue_kept_open=config.keep_open_issue_number is not None,
             )
             if recorded_pr_contract is not None and tuple(
                 recorded_pr_contract.expected_closing_issue_ids
@@ -1315,6 +1341,7 @@ def run_pr_loop(
                     explicit=closing_contract.expected_closing_issue_ids,
                     recovered=recorded_pr_contract.expected_closing_issue_ids,
                     supersede=config.supersede_expected_closing_contract,
+                    keep_open_issue=config.keep_open_issue_number,
                 )
                 assert closing_contract is not None
                 closing_contract = make_pr_contract(
@@ -1324,6 +1351,7 @@ def run_pr_loop(
                     primary_issue_number=recorded_pr_contract.primary_issue_number,
                     expected_closing_issue_ids=closing_contract.issue_ids,
                     supersedes_hash=closing_contract.supersedes_hash,
+                    primary_issue_kept_open=config.keep_open_issue_number is not None,
                 )
         else:
             resolved_contract = resolve_direct_contract(
@@ -1334,6 +1362,7 @@ def run_pr_loop(
                     else None
                 ),
                 supersede=config.supersede_expected_closing_contract,
+                keep_open_issue=config.keep_open_issue_number,
             )
             closing_contract = (
                 None
@@ -1363,6 +1392,7 @@ def run_pr_loop(
                         == tuple(recorded_pr_contract.expected_closing_issue_ids)
                         else resolved_contract.supersedes_hash
                     ),
+                    primary_issue_kept_open=config.keep_open_issue_number is not None,
                 )
             )
         legacy_closing_validation_only = (
@@ -1383,7 +1413,7 @@ def run_pr_loop(
                     f"PR #{pr_number}: no PR-side expected-closing record found; retaining legacy "
                     "handoff recovery without persisting a contract from prose",
                 )
-            else:
+            elif config.keep_open_issue_number is None:
                 # Preserve the ordinary legacy issue-resume compatibility
                 # path: a pre-contract Refs-only PR is not retroactively
                 # upgraded into an affirmative closing contract.
@@ -1506,6 +1536,26 @@ def run_pr_loop(
                 ):
                     raise AgentLoopError(
                         "Issue-side and PR-side handoff provenance disagree on primary issue or flow."
+                    )
+                if recorded_pr_contract is not None and (
+                    recorded_pr_contract.primary_issue_kept_open != issue_handoff.primary_issue_kept_open
+                ):
+                    raise AgentLoopError(
+                        "Issue-side and PR-side records disagree on whether the issue stays open."
+                    )
+                if recorded_pr_contract is None and issue_handoff.primary_issue_kept_open:
+                    # Only the issue-side record is left: enforce its choice (#2271).
+                    if contract_needs_persisting:
+                        raise AgentLoopError(
+                            f"PR #{pr_number} has no PR-side expected-closing record, but its handoff keeps "
+                            f"issue #{issue_handoff.issue_number} open. Rerun without --expected-closing-issue."
+                        )
+                    config = dataclasses_replace(config, keep_open_issue_number=issue_handoff.issue_number)
+                    closing_contract = make_pr_contract(
+                        repository=config.repo, pr_number=pr_number, origin_flow=issue_handoff.flow,
+                        primary_issue_number=issue_handoff.issue_number,
+                        expected_closing_issue_ids=issue_handoff.expected_closing_issue_ids,
+                        supersedes_hash=issue_handoff.supersedes_hash, primary_issue_kept_open=True,
                     )
                 if issue_handoff.flow == "approved-plan-implementation":
                     if not issue_handoff.plan_hash:
@@ -2182,6 +2232,7 @@ def run_pr_loop(
                     plan_hash=issue_handoff_to_update.plan_hash,
                     expected_closing_issue_ids=closing_contract.expected_closing_issue_ids,
                     supersedes_hash=closing_contract.supersedes_hash,
+                    primary_issue_kept_open=closing_contract.primary_issue_kept_open,
                     # A closing-ID superset keeps the plan, so it keeps the
                     # plan's approval-time verdict (or its legacy absence).
                     plan_growth_verdict=(
@@ -9859,6 +9910,8 @@ def run_pr_loop(
                 active_exception.add_note(str(cleanup_failure))
             else:
                 raise cleanup_failure
+        elif active_exception is None and closing_contract is not None and config.keep_open_issue_number is not None:
+            print(f"Issue #{config.keep_open_issue_number} stays open: PR #{pr_number} only refers to it.")
 
 
 from .pr_loop_plumbing import _ManagedRerunContinue, MANAGED_PUBLISHED_FAILURE_RECOVERY

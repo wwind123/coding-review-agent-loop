@@ -251,6 +251,13 @@ def run_issue_loop(
         ):
             return 0
         staged_parent_issue = _infer_staged_parent_issue(issue_context)
+        if config.keep_open_issue_number == issue_number and staged_parent_issue is not None:
+            raise AgentLoopError(
+                f"--keep-issue-open cannot be used for issue #{issue_number}: it is a staged "
+                f"child of issue #{staged_parent_issue}, and a stage is complete only when its "
+                f"child issue closes. The parent #{staged_parent_issue} already stays open. "
+                "Rerun without --keep-issue-open."
+            )
         parent_issue_context = (
             get_issue_context(runner, config=config, issue_number=staged_parent_issue)
             if staged_parent_issue is not None
@@ -453,12 +460,14 @@ def run_issue_loop(
             plan_additions=None,
             recovered=None,
             supersede=config.supersede_expected_closing_contract,
+            keep_open=config.keep_open_issue_number == issue_number,
         )
         reject_parent_from_contract(closing_contract, parent_issue=staged_parent_issue)
         config = dataclasses_replace(
             config,
             expected_closing_issue_ids=closing_contract.issue_ids,
             expected_closing_contract_resolved=True,
+            keep_open_issue_number=issue_number if closing_contract.keep_open else None,
         )
 
         # The first issue snapshot was used for validation and provenance; the
@@ -710,6 +719,7 @@ def run_issue_loop(
                 origin_flow="issue-implementation",
                 primary_issue_number=issue_number,
                 expected_closing_issue_ids=closing_contract.issue_ids,
+                primary_issue_kept_open=closing_contract.keep_open,
             )
             post_trusted_pr_contract_record(
                 runner,
@@ -730,6 +740,7 @@ def run_issue_loop(
                 flow="issue-implementation",
                 plan_hash=None,
                 expected_closing_issue_ids=closing_contract.issue_ids,
+                primary_issue_kept_open=closing_contract.keep_open,
             )
             implementation_result, _initial_derived_risk_evidence = _derive_authenticated_risk_evidence_for_coder(
                 implementation_result,

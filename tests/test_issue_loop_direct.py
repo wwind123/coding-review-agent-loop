@@ -564,3 +564,150 @@ def test_managed_fresh_attempt_proceeds_once_reserved_branch_is_deleted(tmp_path
     assert _coder_turns(runner)
     assert at_branch_read == [0]
     assert at_coder == [1]
+
+
+# --- --keep-issue-open (#2271) ---------------------------------------------------------
+
+
+def _pr_contracts(runner):
+    from coding_review_agent_loop.pr_contract import PR_EXPECTED_CLOSING_MARKER_RE, decode_pr_contract
+
+    return [
+        decode_pr_contract(match.group(1))
+        for comment in runner.pr_payload["comments"]
+        for match in PR_EXPECTED_CLOSING_MARKER_RE.finditer(comment["body"])
+    ]
+
+
+def _latest_handoff(runner):
+    from types import SimpleNamespace
+
+    from coding_review_agent_loop.issue_pr_handoff import find_latest_issue_pr_handoff
+
+    return find_latest_issue_pr_handoff(
+        [SimpleNamespace(body=c["body"]) for c in runner.issue_comments],
+        issue_number=56, repo="OWNER/REPO",
+    )
+
+
+def _keep_open_direct_runner(body):
+    return FakeRunner(
+        claude_outputs=["Created PR.\n<!-- AGENT_PR: 77 -->\n<!-- AGENT_STATE: blocking -->"],
+        codex_outputs=["LGTM.\n<!-- AGENT_STATE: approved -->\n-- OpenAI Codex"],
+        pr_payload={"body": body},
+    )
+
+
+@pytest.mark.parametrize("body,additions", [("Refs #56", None), ("Refs #56\n\nCloses #90", (90,))])
+def test_direct_keep_open_run_accepts_refs_and_records_the_choice(tmp_path, capsys, body, additions):
+    runner = _keep_open_direct_runner(body)
+    config = make_config(
+        tmp_path, keep_open_issue_number=56, expected_closing_issue_ids=additions
+    )
+
+    assert run_issue_loop(runner, issue_number=56, config=config) == 0
+
+    expected = additions or ()
+    contracts, handoff = _pr_contracts(runner), _latest_handoff(runner)
+    assert [(c.expected_closing_issue_ids, c.primary_issue_kept_open) for c in contracts] == [
+        (expected, True)
+    ]
+    assert (handoff.expected_closing_issue_ids, handoff.primary_issue_kept_open) == (expected, True)
+    coder = next(cmd[-1] for cmd, _cwd in runner.commands if cmd[:2] == ["claude", "--print"])
+    assert "Issue #56 must stay open" in coder and "`Refs #56`" in coder
+    assert "closing phrase targeting issue #56" not in coder
+    reviewer = next(cmd[-1] for cmd, _cwd in runner.commands if cmd[:2] == ["codex", "exec"])
+    assert "intentionally leaves issue #56 open" in reviewer
+    assert not any(cmd[:3] == ["gh", "issue", "close"] for cmd, _cwd in runner.commands)
+    assert "Issue #56 stays open: PR #77 only refers to it." in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("body", ["Fixes #56", "Refs #56\n\nresolves #56", "Part of the work."])
+def test_direct_keep_open_run_refuses_a_closing_or_missing_reference(tmp_path, body):
+    runner = _keep_open_direct_runner(body)
+
+    with pytest.raises(AgentLoopError, match=r"`Refs #56`.*do not create another PR"):
+        run_issue_loop(
+            runner, issue_number=56, config=make_config(tmp_path, keep_open_issue_number=56)
+        )
+
+    assert len(_coder_turns(runner)) == 1
+    assert _pr_contracts(runner) == [] and _latest_handoff(runner) is None
+    assert not any(cmd[:2] == ["codex", "exec"] for cmd, _cwd in runner.commands)
+
+
+@pytest.mark.parametrize("argv,problem", [
+    (["--expected-closing-issue", "56"], "contradict each other"),
+    (["--plan-first"], "no effect on a plan-only run"),
+    (["--plan-first", "--plan-execution-mode", "decompose-only"], "decompose-only"),
+    (["--plan-first", "--plan-execution-mode", "implement-by-phase"], "implement-by-phase"),
+    (["--plan-first", "--implement-after-approval", "--materialize-split-issues"],
+     "--materialize-split-issues"),
+    (["--plan-first", "--implement-after-approval", "--split-stage", "1"], "--split-stage"),
+])
+def test_keep_open_refuses_unsupported_cli_combinations(monkeypatch, capsys, tmp_path, argv, problem):
+    import coding_review_agent_loop.cli as cli
+
+    monkeypatch.setattr(
+        cli, "run_issue_loop", lambda *a, **k: pytest.fail("the run must not start")
+    )
+    status = cli.main([
+        "issue", "56", "--repo", "OWNER/REPO", "--claude-dir", str(tmp_path),
+        "--codex-dir", str(tmp_path), "--keep-issue-open", *argv,
+    ])
+    assert status != 0
+    error = capsys.readouterr().err
+    assert problem in error and "--keep-issue-open" in error
+
+
+def test_keep_open_flag_maps_to_the_issue_number_and_exists_only_for_issue_runs():
+    from coding_review_agent_loop.cli import build_parser
+
+    parser = build_parser()
+    assert parser.parse_args(["issue", "56", "--keep-issue-open"]).keep_issue_open is True
+    assert parser.parse_args(["issue", "56"]).keep_issue_open is False
+    with pytest.raises(SystemExit):
+        parser.parse_args(["pr", "77", "--keep-issue-open"])
+
+
+def test_keep_open_refuses_a_staged_child_before_any_agent(tmp_path):
+    runner = FakeRunner(
+        issue_payload={"body": "Child phase issue for parent #55: staged implementation."}
+    )
+    with pytest.raises(AgentLoopError, match="staged child of issue #55"):
+        run_issue_loop(
+            runner, issue_number=56, config=make_config(tmp_path, keep_open_issue_number=56)
+        )
+    assert runner.comments == [] and not _coder_turns(runner)
+
+
+def test_keep_open_refuses_a_plan_resolved_as_staged_and_creates_no_child(tmp_path):
+    from agent_loop_helpers import structured_plan_state
+
+    runner = FakeRunner(
+        claude_outputs=[structured_plan_state(summary="Add schema helpers.")],
+        codex_outputs=["Plan looks sound.\n<!-- AGENT_PLAN_STATE: approved -->\n-- OpenAI Codex"],
+    )
+    config = make_config(
+        tmp_path, plan_execution_mode="implement-by-phase", keep_open_issue_number=56
+    )
+    with pytest.raises(AgentLoopError, match="resolves to staged delivery.*No child issue was created"):
+        run_issue_loop(runner, issue_number=56, config=config, plan_first=True)
+    assert runner.issues == []
+    assert len(_coder_turns(runner)) == 1
+
+
+def test_recovery_commands_keep_the_flag_for_issue_reruns_only(tmp_path):
+    import shlex
+
+    from coding_review_agent_loop.cli import build_parser
+    from coding_review_agent_loop.managed_ci_recovery_commands import _render_recovery_command
+
+    config = make_config(tmp_path, invocation_argv=(
+        "agent-loop", "issue", "56", "--repo", "OWNER/REPO", "--keep-issue-open",
+    ))
+    issue = _render_recovery_command(config, target="issue", identifier=56, managed_ci=False)
+    assert build_parser().parse_args(shlex.split(issue)[1:]).keep_issue_open is True
+    pr = _render_recovery_command(config, target="pr", identifier=77, managed_ci=False)
+    assert "--keep-issue-open" not in pr
+    build_parser().parse_args(shlex.split(pr)[1:])

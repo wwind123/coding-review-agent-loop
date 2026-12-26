@@ -17,6 +17,7 @@ from .errors import AgentLoopError
 from .github import (
     PullRequestMetadata,
     parse_strong_issue_reference_evidence,
+    validate_kept_open_issue_body,
     post_verified_trusted_pr_protocol_comment,
 )
 from .logging import log
@@ -367,8 +368,13 @@ def _issue_created_tuple(
     )
     if expected_nonce is None and record is not None:
         raise AgentLoopError("Strict managed-CI issue handoff must not contain an override record.")
-    linked = parse_strong_issue_reference_evidence(body, repo=config.repo, issue_number=issue_number)
-    if len(linked) != 1:
+    if config.keep_open_issue_number == issue_number:
+        validate_kept_open_issue_body(
+            body, repo=config.repo, pr_number=pr_number, issue_number=issue_number
+        )
+    elif len(parse_strong_issue_reference_evidence(
+        body, repo=config.repo, issue_number=issue_number
+    )) != 1:
         raise AgentLoopError("Managed-CI issue handoff requires one canonical closing reference to its issue.")
     who = managed_ci_api._api_json(runner, config, "user", quiet=True)
     actor_login = who.get("login") if isinstance(who.get("login"), str) else None

@@ -16,14 +16,18 @@ import hashlib
 import json
 import re
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal
 from urllib.parse import urlparse
 
 from .config import AgentLoopConfig
 from .errors import AgentLoopError
-from .expected_closure import contract_hash, normalize_issue_ids
-from .issue_pr_provenance import IssuePrProvenanceScope
+from .expected_closure import ExpectedClosingContract, contract_hash, normalize_issue_ids
+from .issue_pr_provenance import (
+    IssuePrProvenanceScope,
+    compare_issue_pr_provenance,
+    parse_issue_pr_provenance_messages,
+)
 from .github import (
     IssueContext,
     OpenPrClosingMatch,
@@ -31,9 +35,13 @@ from .github import (
     find_open_pr_closing_issue,
     get_pr_state,
     get_pr_review_context,
+    list_open_pr_bodies,
+    parse_non_closing_issue_reference_evidence,
     post_issue_comment,
     post_trusted_issue_comment,
+    read_pull_request_commit_metadata,
 )
+from .logging import log
 from .plan_growth import PlanGrowthApprovalVerdict
 from .pr_contract import PrExpectedClosingContract, find_latest_pr_contract
 from .runner import Runner
@@ -49,6 +57,21 @@ AGENT_ISSUE_PR_HANDOFF_RE = re.compile(
 
 
 _UNSET_FALLBACK_SCOPE = object()
+
+
+def _require_primary_issue_choice(
+    issue_number: int, expected_ids: Sequence[int], *, kept_open: bool
+) -> None:
+    """The closing IDs retain the issue exactly when it is not kept open."""
+    if kept_open and issue_number in expected_ids:
+        raise AgentLoopError(
+            f"Issue handoff contract closes issue #{issue_number} although it is recorded as "
+            "kept open."
+        )
+    if not kept_open and issue_number not in expected_ids:
+        raise AgentLoopError(
+            f"Issue handoff contract must retain primary issue #{issue_number}."
+        )
 
 
 @dataclass(frozen=True)
@@ -68,29 +91,33 @@ class IssuePrHandoffMetadata:
     # record predates it; handoff-backed resume accepts such a record as
     # legacy by definition.  Only approved-plan records carry one.
     plan_growth_verdict: PlanGrowthApprovalVerdict | None = None
+    # The PR only refers to its issue, which stays open after the merge
+    # (#2271).  Only then may the closing IDs omit the issue or be empty.
+    primary_issue_kept_open: bool = False
 
     def __post_init__(self) -> None:
         # Handoff records are issue-origin records, so the primary issue is
-        # always part of their contract. Preserve compatibility with callers
-        # that construct the pre-contract dataclass without the new fields.
+        # part of their contract unless the record explicitly keeps it open.
+        # Preserve compatibility with callers that construct the pre-contract
+        # dataclass without the new fields.
         if (
-            not self.expected_closing_issue_ids
+            not self.primary_issue_kept_open
+            and not self.expected_closing_issue_ids
             and isinstance(self.issue_number, int)
             and not isinstance(self.issue_number, bool)
             and self.issue_number > 0
         ):
             object.__setattr__(self, "expected_closing_issue_ids", (self.issue_number,))
-        if not self.expected_closing_issue_ids:
+        if not self.expected_closing_issue_ids and not self.primary_issue_kept_open:
             return
         normalized = normalize_issue_ids(
             self.expected_closing_issue_ids,
             field_name="expected_closing_issue_ids",
         )
         assert normalized is not None
-        if self.issue_number not in normalized:
-            raise AgentLoopError(
-                f"Issue handoff contract must retain primary issue #{self.issue_number}."
-            )
+        _require_primary_issue_choice(
+            self.issue_number, normalized, kept_open=self.primary_issue_kept_open
+        )
         object.__setattr__(self, "expected_closing_issue_ids", normalized)
         if self.contract_hash is None:
             object.__setattr__(self, "contract_hash", contract_hash(normalized))
@@ -154,6 +181,8 @@ def _encode_issue_pr_handoff_metadata(metadata: IssuePrHandoffMetadata) -> str:
     # canonical encoding.
     if metadata.plan_growth_verdict is not None:
         payload["plan_growth_verdict"] = metadata.plan_growth_verdict.to_payload()
+    if metadata.primary_issue_kept_open:
+        payload["primary_issue_kept_open"] = True
     return _encode_json_payload(payload)
 
 
@@ -213,7 +242,18 @@ def _decode_issue_pr_handoff_metadata(encoded: str) -> IssuePrHandoffMetadata:
             "Invalid AGENT_ISSUE_PR_HANDOFF payload: `plan_hash` must be absent for "
             "issue-implementation flow."
         )
+    kept_open = "primary_issue_kept_open" in payload
+    if kept_open and payload["primary_issue_kept_open"] is not True:
+        raise AgentLoopError(
+            "Invalid AGENT_ISSUE_PR_HANDOFF payload: `primary_issue_kept_open` must be true "
+            "when present."
+        )
     raw_expected = payload.get("expected_closing_issue_ids")
+    if kept_open and raw_expected is None:
+        raise AgentLoopError(
+            "Invalid AGENT_ISSUE_PR_HANDOFF payload: `primary_issue_kept_open` requires "
+            "expected_closing_issue_ids."
+        )
     legacy_contract = raw_expected is None and payload.get("contract_hash") is None
     if raw_expected is None:
         expected_ids = (issue_number,)
@@ -222,7 +262,12 @@ def _decode_issue_pr_handoff_metadata(encoded: str) -> IssuePrHandoffMetadata:
             raw_expected, field_name="AGENT_ISSUE_PR_HANDOFF.expected_closing_issue_ids"
         )
         assert expected_ids is not None
-        if issue_number not in expected_ids:
+        if kept_open and issue_number in expected_ids:
+            raise AgentLoopError(
+                "Invalid AGENT_ISSUE_PR_HANDOFF payload: `primary_issue_kept_open` contradicts "
+                f"expected closing IDs that include issue #{issue_number}."
+            )
+        if not kept_open and issue_number not in expected_ids:
             raise AgentLoopError(
                 "Invalid AGENT_ISSUE_PR_HANDOFF payload: expected closing IDs must retain "
                 f"the primary issue #{issue_number}."
@@ -269,6 +314,7 @@ def _decode_issue_pr_handoff_metadata(encoded: str) -> IssuePrHandoffMetadata:
         supersedes_hash=supersedes_hash if isinstance(supersedes_hash, str) else None,
         legacy_contract=legacy_contract,
         plan_growth_verdict=plan_growth_verdict,
+        primary_issue_kept_open=kept_open,
     )
 
 
@@ -372,6 +418,13 @@ def resolve_issue_pr_handoff_lineage(
                 continue
             _validate_issue_pr_handoff_url(metadata.pr_url, repo=repo, pr_number=metadata.pr_number)
             if found is not None and found.pr_number == metadata.pr_number and found != metadata:
+                if metadata.primary_issue_kept_open != found.primary_issue_kept_open:
+                    # The contract hash covers closing IDs only, so a changed
+                    # choice is never a valid supersession of either kind.
+                    raise AgentLoopError(
+                        "Divergent AGENT_ISSUE_PR_HANDOFF records were found for "
+                        f"issue #{issue_number}: they disagree on whether it stays open."
+                    )
                 if metadata.supersedes_hash == found.contract_hash and set(
                     found.expected_closing_issue_ids
                 ) < set(metadata.expected_closing_issue_ids):
@@ -515,6 +568,7 @@ def authenticate_canonical_issue_pr(
             or pr_contract.origin_flow != closing_base.flow
             or pr_contract.contract_hash != closing_base.contract_hash
             or pr_contract.supersedes_hash != closing_base.supersedes_hash
+            or pr_contract.primary_issue_kept_open != closing_base.primary_issue_kept_open
         ):
             raise AgentLoopError(
                 "issue-side and PR-side expected closing contract metadata diverge: "
@@ -593,12 +647,150 @@ def _resolve_legacy_closing_reference(
         issue_number=issue_number,
         expected_scope=expected_fallback_scope,
     )
+    if (
+        legacy_match is None
+        and config.keep_open_issue_number == issue_number
+        and isinstance(expected_fallback_scope, IssuePrProvenanceScope)
+    ):
+        legacy_match = find_open_pr_keeping_issue_open(
+            runner,
+            config=config,
+            issue_number=issue_number,
+            expected_scope=expected_fallback_scope,
+        )
     if legacy_match is None:
         return None
     return ResolvedIssuePr(
         pr_number=legacy_match.pr_number,
         source="legacy-closing-reference",
         evidence=legacy_match,
+    )
+
+
+def find_open_pr_keeping_issue_open(
+    runner: Runner,
+    *,
+    config: AgentLoopConfig,
+    issue_number: int,
+    expected_scope: IssuePrProvenanceScope,
+) -> OpenPrClosingMatch | None:
+    """Find the one open ``Refs #N`` PR that this issue's implementation created.
+
+    Covers a ``--keep-issue-open`` run interrupted between PR creation and the
+    handoff record (#2271).  ``Refs`` is weak evidence, so commit provenance
+    selects the PR: a candidate without the expected trailer is skipped, while
+    an unreadable listing or commit history stops the run, because treating it
+    as "no match" would create a duplicate PR.
+    """
+    matches: list[OpenPrClosingMatch] = []
+    for item in list_open_pr_bodies(runner, config=config, strict=True):
+        body = item["body"]
+        evidence = parse_non_closing_issue_reference_evidence(
+            body if isinstance(body, str) else None,
+            repo=config.repo,
+            issue_number=issue_number,
+        )
+        if not evidence:
+            continue
+        number = int(item["number"])
+        try:
+            commits = read_pull_request_commit_metadata(
+                runner, config=config, pr_number=number
+            )
+        except AgentLoopError as exc:
+            raise AgentLoopError(
+                f"Open PR #{number} refers to issue #{issue_number}, but its commit provenance "
+                f"could not be read: {exc} Rerun the same command once GitHub is readable, or "
+                f"resume PR #{number} with `agent-loop pr {number}`."
+            ) from exc
+        try:
+            compare_issue_pr_provenance(
+                parse_issue_pr_provenance_messages(commit.message for commit in commits),
+                expected=expected_scope,
+            )
+        except AgentLoopError as exc:
+            log(
+                config,
+                f"Issue #{issue_number}: open PR #{number} refers to the issue but is not its "
+                f"recorded implementation; skipping it ({exc})",
+            )
+            continue
+        matches.append(OpenPrClosingMatch(number, evidence))
+    if len(matches) > 1:
+        numbers = ", ".join(f"#{match.pr_number}" for match in matches)
+        raise AgentLoopError(
+            f"Multiple open PRs ({numbers}) refer to issue #{issue_number} and carry its "
+            "implementation provenance; cannot automatically determine which to resume. Close "
+            "the duplicate PR(s), then rerun the same command."
+        )
+    return matches[0] if matches else None
+
+
+@dataclass(frozen=True)
+class RecoveredClosingContract:
+    """What is recorded about closing issues for a PR that a rerun found."""
+
+    issue_ids: tuple[int, ...] | None
+    keep_open: bool = False
+    # Set only for a PR found without a handoff whose PR-side record exists.
+    pr_record: PrExpectedClosingContract | None = None
+
+    def reuses_pr_record(self, contract: ExpectedClosingContract) -> bool:
+        """The PR-side record already states ``contract``; never post it twice."""
+        return (
+            self.pr_record is not None
+            and self.pr_record.expected_closing_issue_ids == contract.issue_ids
+            and self.pr_record.primary_issue_kept_open == contract.keep_open
+        )
+
+    def settle(self, contract: ExpectedClosingContract) -> ExpectedClosingContract:
+        """Keep the recorded supersession hash when the record is reused.
+
+        The resolver returns no hash for an equal contract, and a handoff
+        without it would not authenticate against the PR-side record.
+        """
+        if self.pr_record is None or not self.reuses_pr_record(contract):
+            return contract
+        return replace(contract, supersedes_hash=self.pr_record.supersedes_hash)
+
+
+def recover_closing_contract(
+    runner: Runner,
+    *,
+    config: AgentLoopConfig,
+    issue_number: int,
+    resolved: ResolvedIssuePr | None,
+    flow: str,
+) -> RecoveredClosingContract:
+    """Return the recorded closing contract of the PR an issue rerun resumes."""
+    if resolved is None:
+        return RecoveredClosingContract(None)
+    if resolved.metadata is not None:
+        return RecoveredClosingContract(
+            resolved.metadata.expected_closing_issue_ids,
+            keep_open=resolved.metadata.primary_issue_kept_open,
+        )
+    if config.keep_open_issue_number != issue_number:
+        return RecoveredClosingContract((issue_number,))
+    # With --keep-issue-open a PR found without a handoff has no assumed
+    # contract: use its PR-side record, or resolve a fresh contract.
+    pr_context = get_pr_review_context(runner, config=config, pr_number=resolved.pr_number)
+    record = find_latest_pr_contract(
+        pr_context.comments, repository=config.repo, pr_number=resolved.pr_number
+    )
+    if record is None:
+        return RecoveredClosingContract(None)
+    if record.primary_issue_number != issue_number or record.origin_flow != flow:
+        raise AgentLoopError(
+            f"PR #{resolved.pr_number} records an expected closing contract for issue "
+            f"#{record.primary_issue_number} (flow {record.origin_flow}), not for issue "
+            f"#{issue_number} (flow {flow}). No durable metadata changed; review it with "
+            f"`agent-loop pr {resolved.pr_number}`."
+        )
+    return RecoveredClosingContract(
+        record.expected_closing_issue_ids,
+        keep_open=record.primary_issue_kept_open,
+        pr_record=record,
     )
 
 
@@ -724,16 +916,17 @@ def format_issue_pr_handoff_comment(
     expected_closing_issue_ids: Sequence[int] | None = None,
     supersedes_hash: str | None = None,
     plan_growth_verdict: PlanGrowthApprovalVerdict | None = None,
+    primary_issue_kept_open: bool = False,
 ) -> str:
     expected_ids = normalize_issue_ids(
-        expected_closing_issue_ids or (issue_number,),
+        (expected_closing_issue_ids or ()) if primary_issue_kept_open
+        else (expected_closing_issue_ids or (issue_number,)),
         field_name="expected_closing_issue_ids",
     )
     assert expected_ids is not None
-    if issue_number not in expected_ids:
-        raise AgentLoopError(
-            f"Issue handoff contract must retain primary issue #{issue_number}."
-        )
+    _require_primary_issue_choice(
+        issue_number, expected_ids, kept_open=primary_issue_kept_open
+    )
     metadata = IssuePrHandoffMetadata(
         schema_version=SCHEMA_VERSION,
         issue_number=issue_number,
@@ -746,6 +939,7 @@ def format_issue_pr_handoff_comment(
         contract_hash=contract_hash(expected_ids),
         supersedes_hash=supersedes_hash,
         plan_growth_verdict=plan_growth_verdict,
+        primary_issue_kept_open=primary_issue_kept_open,
     )
     encoded_metadata = _encode_issue_pr_handoff_metadata(metadata)
     if _encode_issue_pr_handoff_metadata(_decode_issue_pr_handoff_metadata(encoded_metadata)) != encoded_metadata:
@@ -766,6 +960,8 @@ def format_issue_pr_handoff_comment(
         + (", ".join(f"#{item}" for item in expected_ids) or "(none)")
         + "."
     )
+    if primary_issue_kept_open:
+        lines.append(f"Issue #{issue_number} stays open.")
     lines.extend(
         [
             "",
@@ -792,6 +988,7 @@ def post_issue_pr_handoff_comment(
     expected_closing_issue_ids: Sequence[int] | None = None,
     supersedes_hash: str | None = None,
     plan_growth_verdict: PlanGrowthApprovalVerdict | None = None,
+    primary_issue_kept_open: bool = False,
 ) -> None:
     post_trusted_issue_comment(
         runner,
@@ -808,6 +1005,7 @@ def post_issue_pr_handoff_comment(
                 expected_closing_issue_ids=expected_closing_issue_ids,
                 supersedes_hash=supersedes_hash,
                 plan_growth_verdict=plan_growth_verdict,
+                primary_issue_kept_open=primary_issue_kept_open,
             ),
             expected_tokens=("AGENT_ISSUE_PR_HANDOFF",),
         ),

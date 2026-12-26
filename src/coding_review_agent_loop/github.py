@@ -47,6 +47,9 @@ from .github_issue_references import (
     parse_raw_strong_issue_reference_evidence,
     parse_non_closing_issue_reference_evidence,
     parse_linked_issue_numbers,
+    missing_expected_closing_issue_ids,
+    unexpected_closing_issue_ids,
+    validate_kept_open_issue_body,
 )
 from .github_transport import TransportConfigError, is_graphql_refusal, transport_mode
 from .github_changed_paths import ChangedPath, PullRequestChangedPaths, get_pr_changed_paths
@@ -674,6 +677,11 @@ def validate_pr_references_issue(
     if config.dry_run:
         return
     body = _get_pr_body(runner, config=config, pr_number=pr_number) if body is None else body
+    if config.keep_open_issue_number == issue_number:
+        validate_kept_open_issue_body(
+            body, repo=config.repo, pr_number=pr_number, issue_number=issue_number
+        )
+        return
     strong_evidence = parse_strong_issue_reference_evidence(
         body, repo=config.repo, issue_number=issue_number
     )
@@ -690,40 +698,6 @@ def validate_pr_references_issue(
         f"`agent-loop pr {pr_number}` to continue the review. Bare `#{issue_number}`, `Refs`, "
         "issue URLs used as context, and branch names are not implementation evidence."
     )
-
-
-def missing_expected_closing_issue_ids(
-    body: str | None,
-    *,
-    repo: str,
-    expected_issue_ids: Sequence[int],
-) -> tuple[int, ...]:
-    """Return expected IDs without their own affirmative closing pair."""
-    observed = {
-        evidence.issue_number
-        for evidence in parse_issue_reference_evidence(
-            body, repo=repo, include_non_closing=False, affirmative=True
-        )
-        if evidence.closing and evidence.target_repo.casefold() == repo.casefold()
-    }
-    return tuple(sorted(set(expected_issue_ids) - observed))
-
-
-def unexpected_closing_issue_ids(
-    body: str | None,
-    *,
-    repo: str,
-    expected_issue_ids: Sequence[int],
-) -> tuple[int, ...]:
-    """Return same-repository closing IDs outside the durable contract."""
-    observed = {
-        evidence.issue_number
-        for evidence in parse_issue_reference_evidence(
-            body, repo=repo, include_non_closing=False, affirmative=True
-        )
-        if evidence.closing and evidence.target_repo.casefold() == repo.casefold()
-    }
-    return tuple(sorted(observed - set(expected_issue_ids)))
 
 
 def validate_pr_expected_closing_issues(
@@ -744,6 +718,11 @@ def validate_pr_expected_closing_issues(
     if config.dry_run:
         return ()
     current_body = _get_pr_body(runner, config=config, pr_number=pr_number) if body is None else body
+    if config.keep_open_issue_number is not None:
+        validate_kept_open_issue_body(
+            current_body, repo=config.repo, pr_number=pr_number,
+            issue_number=config.keep_open_issue_number,
+        )
     missing = missing_expected_closing_issue_ids(
         current_body, repo=config.repo, expected_issue_ids=expected_issue_ids
     )
@@ -847,6 +826,69 @@ _UNSET_PROVENANCE_SCOPE = object()
 _OPEN_PR_LISTING_LIMIT = 100000
 
 
+def list_open_pr_bodies(
+    runner: Runner, *, config: AgentLoopConfig, strict: bool
+) -> list[dict[str, object]]:
+    """List every open PR as ``{number, body}``; ``strict`` raises when unreadable."""
+    result = run_gh_read(
+        runner,
+        [
+            config.gh_cmd,
+            "pr",
+            "list",
+            "--repo",
+            config.repo,
+            "--state",
+            "open",
+            "--json",
+            "number,body",
+            # `gh pr list` follows GitHub pagination up to this explicit limit.
+            # The former 100-item cap could silently miss the only candidate.
+            "--limit",
+            str(_OPEN_PR_LISTING_LIMIT),
+        ],
+        cwd=active_workdir(config),
+    )
+    raw = result.stdout.strip()
+
+    def unreadable(reason: str) -> AgentLoopError:
+        return AgentLoopError(f"the open pull request listing is {reason}")
+
+    if not raw:
+        if strict:
+            raise unreadable("empty")
+        return []
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError:
+        if strict:
+            raise unreadable("not valid JSON")
+        return []
+    if not isinstance(payload, list):
+        if strict:
+            raise unreadable("not a JSON list")
+        return []
+    if strict and len(payload) >= _OPEN_PR_LISTING_LIMIT:
+        raise unreadable("possibly truncated")
+    items: list[dict[str, object]] = []
+    for item in payload:
+        if strict and (
+            not isinstance(item, dict)
+            or "number" not in item
+            or "body" not in item
+            or isinstance(item["number"], bool)
+            or not isinstance(item["number"], int)
+            or not isinstance(item["body"], (str, type(None)))
+        ):
+            # Both requested fields must be present: an entry without its
+            # body cannot be checked for closing evidence (#2010).
+            raise unreadable("malformed (an entry lacks an integer number or a text body)")
+        if not isinstance(item, dict):
+            continue
+        items.append(item)
+    return items
+
+
 def find_open_pr_closing_issue(
     runner: Runner,
     *,
@@ -875,61 +917,8 @@ def find_open_pr_closing_issue(
         expected_scope = IssuePrProvenanceScope(
             repository=config.repo, issue_number=issue_number, flow="direct"
         )
-    result = run_gh_read(
-        runner,
-        [
-            config.gh_cmd,
-            "pr",
-            "list",
-            "--repo",
-            config.repo,
-            "--state",
-            "open",
-            "--json",
-            "number,body",
-            # `gh pr list` follows GitHub pagination up to this explicit limit.
-            # The former 100-item cap could silently miss the only candidate.
-            "--limit",
-            str(_OPEN_PR_LISTING_LIMIT),
-        ],
-        cwd=active_workdir(config),
-    )
-    raw = result.stdout.strip()
-
-    def unreadable(reason: str) -> AgentLoopError:
-        return AgentLoopError(f"the open pull request listing is {reason}")
-
-    if not raw:
-        if strict:
-            raise unreadable("empty")
-        return None
-    try:
-        payload = json.loads(raw)
-    except json.JSONDecodeError:
-        if strict:
-            raise unreadable("not valid JSON")
-        return None
-    if not isinstance(payload, list):
-        if strict:
-            raise unreadable("not a JSON list")
-        return None
-    if strict and len(payload) >= _OPEN_PR_LISTING_LIMIT:
-        raise unreadable("possibly truncated")
     matches: list[OpenPrClosingMatch] = []
-    for item in payload:
-        if strict and (
-            not isinstance(item, dict)
-            or "number" not in item
-            or "body" not in item
-            or isinstance(item["number"], bool)
-            or not isinstance(item["number"], int)
-            or not isinstance(item["body"], (str, type(None)))
-        ):
-            # Both requested fields must be present: an entry without its
-            # body cannot be checked for closing evidence (#2010).
-            raise unreadable("malformed (an entry lacks an integer number or a text body)")
-        if not isinstance(item, dict):
-            continue
+    for item in list_open_pr_bodies(runner, config=config, strict=strict):
         body = _optional_str(item.get("body")) or ""
         evidence = parse_strong_issue_reference_evidence(
             body, repo=config.repo, issue_number=issue_number
