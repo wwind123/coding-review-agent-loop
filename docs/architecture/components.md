@@ -290,7 +290,10 @@ live failures first, then settles labels, then judges restored failures. The
 settle step withdraws `different` from a pass that cleared a failure this way,
 unless a still-open live failure refused it on environment or per-test grounds,
 because the cross-restart rule compares no environments and relies on that
-label. Matrix validation in `response_validation.py` selects only from the
+label. It then puts `different` on every live pass that a still-open
+parent-observed failure refused for an observed environment difference, even
+when the pass equals its nearest earlier row (#2269). An unknown comparison or a
+failure cleared in the same reconcile adds no label. Matrix validation in `response_validation.py` selects only from the
 current turn, but `apply_clearing_verdicts` takes a clearing pass's label from
 a reconcile that also includes the live rows of earlier turns. Those rows are
 never selectable and are frozen before a semantic correction. The [CLI guide](../local_agent_loop.md#failures-caused-by-a-missing-environment-variable)

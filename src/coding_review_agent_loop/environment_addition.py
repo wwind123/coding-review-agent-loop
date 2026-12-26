@@ -218,3 +218,11 @@ def refused_on_environment_or_tests(reason: str | None) -> bool:
     return reason is not None and (
         reason in ADDITION_REASONS or reason.startswith("environment identity is ")
     )
+
+
+def refused_on_observed_difference(reason: str | None) -> bool:
+    """Whether a rejection proves that the two environments differ (#2269).
+
+    An unknown comparison is excluded: it observed no difference.
+    """
+    return reason == REASON_ENVIRONMENT_DIFFERENT or reason in ADDITION_REASONS

@@ -511,6 +511,68 @@ def test_restart_never_clears_a_failure_the_live_rule_refused(variant):
     assert later.authoritative_failures == ()
 
 
+def _assert_refused_repeat_survives_restart(first_environment, repeated, reason):
+    """F, then two passes in one other environment that never ran F's test (#2269)."""
+    live = _reconcile(
+        _row("f", "failed", 0, first_environment),
+        _row("p1", "passed", 1, repeated, ("b",)), _row("p2", "passed", 2, repeated, ("b",)),
+    )
+    _assert_open(live, "f", reason)
+    for receipt in ("p1", "p2"):
+        row = _by_receipt(live)[receipt]
+        assert row.environment_state == "different"
+        assert row.caveats.count(ENVIRONMENT_DIFFERS_CAVEAT) == 1
+    restored = _restore(live)
+    evidence = _reconcile(*restored, registry=EnvironmentIdentityRegistry())
+    assert evidence.authoritative_failures == ("f",)
+    assert _by_receipt(evidence)["f"].superseded_by is None
+    # The label is what refuses it: P2 alone is refused as well.
+    alone = _reconcile(*(row for row in restored if row.receipt_id != "p1"))
+    assert alone.authoritative_failures == ("f",)
+
+
+def test_restart_refuses_a_repeated_pass_that_added_a_variable():
+    _assert_refused_repeat_survives_restart(BASE, {**BASE, "SKIP_IT": "1"}, REASON_FAILED_TESTS_NOT_PROVEN)
+
+
+@pytest.mark.parametrize("repeated", [{**BASE, "OLD": "2"}, BASE], ids=["changed", "removed"])
+def test_restart_refuses_a_repeated_pass_that_changed_or_removed_a_variable(repeated):
+    _assert_refused_repeat_survives_restart({**BASE, "OLD": "1"}, repeated, DIFFERENT)
+
+
+def test_restart_refuses_a_pass_that_only_matches_a_nearer_failure():
+    live = _reconcile(
+        _row("f1", "failed", 0, {**BASE, "OLD": "1"}), _row("f2", "failed", 1, BASE), _row("p", "passed", 2, BASE),
+    )
+    _assert_open(live, "f1", DIFFERENT)
+    assert _by_receipt(live)["f2"].superseded_by == "p"
+    assert _by_receipt(live)["p"].caveats.count(ENVIRONMENT_DIFFERS_CAVEAT) == 1
+    restored = _restore(live)
+    # The label also stops the pass from clearing f2 again, so both need a new one.
+    assert _reconcile(*restored).authoritative_failures == ("f1", "f2")
+    assert _reconcile(*restored, _row("p3", "passed", 3, BASE)).authoritative_failures == ()
+
+
+def test_a_failure_cleared_later_in_the_same_reconcile_labels_no_refused_pass():
+    skipping = {**BASE, "SKIP_IT": "1"}
+    evidence = _reconcile(
+        _row("f", "failed", 0, BASE), _row("p1", "passed", 1, skipping, ("b",)),
+        _row("p2", "passed", 2, skipping, ("b",)), _row("p3", "passed", 3, BASE),
+    )
+    rows = _by_receipt(evidence)
+    assert rows["f"].superseded_by == "p3" and evidence.authoritative_failures == ()
+    assert rows["p2"].environment_state == "equivalent"
+    assert ENVIRONMENT_DIFFERS_CAVEAT not in rows["p2"].caveats
+
+
+def test_an_unknown_environment_comparison_claims_no_difference():
+    (restored,) = _restore(_reconcile(_row("p", "passed", 1, WITH_VAR)))
+    evidence = _reconcile(_row("f", "failed", 0, BASE), restored)
+    _assert_open(evidence, "f", "environment identity is unknown")
+    row = _by_receipt(evidence)["p"]
+    assert row.environment_state != "different" and ENVIRONMENT_DIFFERS_CAVEAT not in row.caveats
+
+
 @pytest.mark.parametrize("with_refused", [False, True])
 @pytest.mark.parametrize("restored_first", [True, False])
 def test_restored_and_live_failures_are_cleared_by_one_pass(with_refused, restored_first):
