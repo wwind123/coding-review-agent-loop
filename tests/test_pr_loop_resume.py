@@ -1777,3 +1777,93 @@ def test_coder_followup_repeats_the_keep_open_rule(tmp_path):
     assert run_pr_loop(runner, pr_number=77, config=make_config(tmp_path)) == 0
     prompt = next(cmd[-1] for cmd, _ in runner.commands if cmd[:2] == ["claude", "--print"])
     assert "Issue #56 must stay open" in prompt
+
+
+def _edit_body_during_agent_turn(runner, agent, body):
+    """Change the live PR body once, while ``agent``'s first turn is running."""
+    original = runner._record_command
+    edited = []
+
+    def record(args, cwd, **kwargs):
+        if not edited and [str(arg) for arg in args[:2]] == agent:
+            edited.append(runner.pr_payload["body"])
+            runner.pr_payload["body"] = body
+        return original(args, cwd, **kwargs)
+
+    runner._record_command = record
+    return edited
+
+
+@pytest.mark.parametrize("keyword", ["Closes", "Fixes", "Resolves"])
+@pytest.mark.parametrize("editing_agent", [["codex", "exec"], ["claude", "--print"]])
+def test_keep_open_run_stops_at_the_next_round_after_the_body_gains_a_closing_keyword(
+    tmp_path, capsys, editing_agent, keyword
+):
+    """pr-body-edited: round 1 is reviewed on a valid body, which is then edited mid-run."""
+    runner = _keep_open_pr_runner("Refs #56")
+    runner.codex_outputs = [
+        structured_pr_review(state="blocking", blocking_items=["Fix the bug."]),
+        structured_pr_review(
+            state="approved",
+            prior_item_dispositions=[{"item_id": "item-1", "disposition": "resolved"}],
+        ),
+    ]
+    runner.claude_outputs = [structured_coder_followup(addressed_items=["item-1"])]
+    edited = _edit_body_during_agent_turn(
+        runner, editing_agent, f"Refs #56\n\n{keyword} #56"
+    )
+
+    with pytest.raises(AgentLoopError, match="uses a closing keyword for issue #56.*`Refs #56`"):
+        run_pr_loop(runner, pr_number=77, config=make_config(tmp_path, auto_merge=True))
+
+    assert edited == ["Refs #56"]
+    agents = [cmd[0] for cmd, _ in runner.commands if cmd[:2] in (
+        ["codex", "exec"], ["claude", "--print"]
+    )]
+    # Round 1 really ran; round 2 dispatched no reviewer and nothing was merged.
+    assert agents == ["codex", "claude"]
+    assert len(runner.codex_outputs) == 1
+    assert not any(cmd[:3] == ["gh", "pr", "merge"] for cmd, _ in runner.commands)
+    assert "stays open" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("source", ["ordinary", "managed exact-head", "ordinary recovery"])
+@pytest.mark.parametrize("kept_open", [None, 56])
+def test_shared_merge_step_rechecks_the_body_only_for_a_kept_open_issue(tmp_path, source, kept_open):
+    """Every merge path ends in this step; ordinary runs gain no extra body read."""
+    from coding_review_agent_loop.pr_loop_support import (
+        ExactHeadCiProof, _merge_with_exact_head_proof,
+    )
+
+    runner = FakeRunner(pr_payload={"body": "Fixes #56"})
+    config = make_config(tmp_path, keep_open_issue_number=kept_open)
+    proof = ExactHeadCiProof(head_sha=runner.pr_payload["headRefOid"], source=source)
+
+    def merge():
+        _merge_with_exact_head_proof(runner, config=config, pr_number=77, proof=proof)
+
+    def ran(fragment):
+        return [cmd for cmd, _ in runner.commands if fragment in " ".join(cmd)]
+
+    if kept_open is None:
+        merge()
+        assert len(ran("gh pr merge")) == 1 and not ran("--json body,url")
+        return
+    with pytest.raises(AgentLoopError, match="uses a closing keyword for issue #56"):
+        merge()
+    assert not ran("gh pr merge")
+    runner.pr_payload["body"] = "Refs #56"
+    merge()
+    assert len(ran("gh pr merge")) == 1
+
+
+def test_keep_open_run_does_not_merge_a_body_edited_during_the_approving_review(tmp_path, capsys):
+    runner = _keep_open_pr_runner("Refs #56")
+    edited = _edit_body_during_agent_turn(runner, ["codex", "exec"], "Fixes #56")
+
+    with pytest.raises(AgentLoopError, match="uses a closing keyword for issue #56"):
+        run_pr_loop(runner, pr_number=77, config=make_config(tmp_path, auto_merge=True))
+
+    assert edited == ["Refs #56"]
+    assert not any(cmd[:3] == ["gh", "pr", "merge"] for cmd, _ in runner.commands)
+    assert "stays open" not in capsys.readouterr().out

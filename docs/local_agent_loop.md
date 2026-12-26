@@ -6466,7 +6466,8 @@ merge:
   PR title, the PR body or any commit message. Reviewers are told not to ask for
   `Fixes #N`.
 - The run stops when the PR body has any closing keyword for N, even in a code
-  sample or an HTML comment, or has no `Refs #N`. Fix the PR description and
+  sample or an HTML comment, or has no `Refs #N`. This is checked at startup, in
+  every review round and right before an automatic merge. Fix the PR description and
   rerun the same command; no second PR is needed.
 - Only the PR body is checked. GitHub also closes an issue for a closing keyword
   in a commit message that reaches the default branch, so check the squash or

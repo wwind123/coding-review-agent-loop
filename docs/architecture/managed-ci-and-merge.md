@@ -645,7 +645,9 @@ separately; no supersession changes it in either direction.
 PR-loop entry adopts the choice from the PR-side record before any managed-CI
 recovery, since the managed opening tuple validates the PR body. For a kept-open
 issue that validation requires `Refs #N` and rejects any closing keyword for N in
-the raw body, instead of requiring one closing reference. Recorded data and the
+the raw body, instead of requiring one closing reference. The same body check runs
+in every review round and again in the shared merge step, before its final head read,
+so an edit made during the approving review cannot be merged. Recorded data and the
 explicit flag are the only inputs; PR prose never selects the choice. After a merge
 into a trusted integration base, child closure is skipped for a kept-open issue.
 
