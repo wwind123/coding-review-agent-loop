@@ -41,6 +41,7 @@ from .environment_addition import (
     _environment_difference_names,
     judge_different_environment,
     refused_on_environment_or_tests,
+    refused_on_observed_difference,
 )
 from .errors import AgentLoopError
 from .protocol_markers import sanitize_historical_text
@@ -2107,11 +2108,17 @@ def reconcile_test_observations(
     # cleared them, then restored failures, which judge a pass by its label.
     cleared_by_addition: set[int] = set()
     environment_refusals: dict[int, list[int]] = {}
+    observed_differences: list[tuple[int, int]] = []
     for restored_phase in (False, True):
         if restored_phase:
             clearing_passes = _settle_clearing_pass_labels(
                 rows, {index: environment_refusals.get(index, ()) for index in cleared_by_addition}
             )
+            # Issue #2269: a pass can match its nearest earlier row and still
+            # differ from an open failure; only the label survives a restart.
+            for later_index, failure_index in observed_differences:
+                if not rows[failure_index].superseded_by:
+                    rows[later_index] = _with_divergence_label(rows[later_index], True)
         for failure_index, failure in enumerate(rows):
             if (
                 failure.restored is not restored_phase
@@ -2155,6 +2162,8 @@ def reconcile_test_observations(
                     break
                 if not failure.restored and refused_on_environment_or_tests(reason):
                     environment_refusals.setdefault(later_index, []).append(failure_index)
+                    if failure.provenance == "parent-observed" and refused_on_observed_difference(reason):
+                        observed_differences.append((later_index, failure_index))
                 # Issue #1999: every reason family is kept (structured, bounded
                 # and separate from the generic caveats); the allow/deny
                 # decision above is unchanged.

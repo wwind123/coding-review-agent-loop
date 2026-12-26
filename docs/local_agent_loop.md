@@ -2584,9 +2584,11 @@ not, as `failure superseded by receipt <id>; environment variable(s) added:
 <names>`. Values are never recorded. The clearing pass loses its
 `effective target environment differs` label, so it stays usable as matrix
 evidence and after a restart, unless a live failure that is still open refused
-it on environment or per-test grounds. After a restart the environments and
-digests are gone, so the cross-restart rule below decides and shows its own
-caveat.
+it on environment or per-test grounds. More generally, any live pass that a
+still-open live failure refused because its environment differs carries this
+label, even when the pass repeats the environment of an earlier run. After a
+restart the environments and digests are gone, so the cross-restart rule below
+decides, refuses every labelled pass, and shows its own caveat.
 
 Known limits:
 
@@ -2596,9 +2598,6 @@ Known limits:
   When both runs use the same fixture, the rule applies normally.
 - A test body that returns early because a variable is set is reported by pytest
   as passed and cannot be detected. The recorded names let reviewers judge that.
-- A pass repeated in the same environment as an earlier refused pass is compared
-  with that pass, so it carries no divergence label and the cross-restart rule
-  can accept it. This gap predates the rule.
 - Matrix evidence only accepts runs of the current coder turn and compares
   environments within that turn. Whether a clearing pass keeps its label is
   still decided from every live run of the process, so the failure may come from
