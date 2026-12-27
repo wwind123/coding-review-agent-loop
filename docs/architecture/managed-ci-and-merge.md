@@ -646,10 +646,16 @@ PR-loop entry adopts the choice from the PR-side record before any managed-CI
 recovery, since the managed opening tuple validates the PR body. For a kept-open
 issue that validation requires `Refs #N` and rejects any closing keyword for N in
 the raw body, instead of requiring one closing reference. The same body check runs
-in every review round and again in the shared merge step, before its final head read,
-so an edit made during the approving review cannot be merged. Recorded data and the
-explicit flag are the only inputs; PR prose never selects the choice. After a merge
-into a trusted integration base, child closure is skipped for a kept-open issue.
+in every review round. Recorded data and the explicit flag are the only inputs; PR
+prose never selects the choice. After a merge into a trusted integration base, child
+closure is skipped for a kept-open issue.
+
+The shared merge step re-reads the PR body before its final head read and checks the
+whole resolved closing contract: the kept-open rule and a closing reference for every
+expected issue. PR-loop startup puts the final contract IDs in the run config for this
+step, or clears them when no contract is active, in which case the step reads no body.
+An edit made during the approving review that breaks the contract therefore stops the
+merge. Closing references added for issues outside the contract are not checked here.
 
 Before a handoff exists, a rerun with the flag selects a `Refs`-only PR by commit
 provenance. An existing PR-side record is reused, with its supersession hash, and

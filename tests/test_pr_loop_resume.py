@@ -18,6 +18,7 @@ from coding_review_agent_loop.comment_rendering import (
 )
 from coding_review_agent_loop.github import (
     IssueComment,
+    IssueContext,
     PullRequestCheck,
 )
 from coding_review_agent_loop.qualification_checkpoint import (
@@ -1827,16 +1828,39 @@ def test_keep_open_run_stops_at_the_next_round_after_the_body_gains_a_closing_ke
     assert "stays open" not in capsys.readouterr().out
 
 
+_MISSING_56 = r"missing affirmative closing references for expected issue\(s\): #56\."
+_MISSING_90 = r"missing affirmative closing references for expected issue\(s\): #90\."
+_CLOSES_KEPT_OPEN = "uses a closing keyword for issue #56"
+
+
 @pytest.mark.parametrize("source", ["ordinary", "managed exact-head", "ordinary recovery"])
-@pytest.mark.parametrize("kept_open", [None, 56])
-def test_shared_merge_step_rechecks_the_body_only_for_a_kept_open_issue(tmp_path, source, kept_open):
-    """Every merge path ends in this step; ordinary runs gain no extra body read."""
+@pytest.mark.parametrize("expected, kept_open, bad_body, error, good_body", [
+    pytest.param((56,), None, "Refs #56", _MISSING_56, "Fixes #56", id="source-issue"),
+    pytest.param(
+        (56, 90), None, "Fixes #56", _MISSING_90, "Fixes #56\n\nCloses #90", id="one-of-two",
+    ),
+    pytest.param(
+        (90,), 56, "Refs #56", _MISSING_90, "Refs #56\n\nCloses #90", id="kept-open-and-addition",
+    ),
+    pytest.param(
+        (90,), 56, "Fixes #56\n\nCloses #90", _CLOSES_KEPT_OPEN, "Refs #56\n\nCloses #90",
+        id="kept-open-closed-with-addition",
+    ),
+    pytest.param((), 56, "Fixes #56", _CLOSES_KEPT_OPEN, "Refs #56", id="kept-open-empty-set"),
+    pytest.param(None, None, None, None, "No issue reference.", id="no-contract"),
+])
+def test_shared_merge_step_rechecks_the_body_against_the_closing_contract(
+    tmp_path, source, expected, kept_open, bad_body, error, good_body
+):
+    """Every merge path ends in this step; runs without a contract gain no extra body read."""
     from coding_review_agent_loop.pr_loop_support import (
         ExactHeadCiProof, _merge_with_exact_head_proof,
     )
 
-    runner = FakeRunner(pr_payload={"body": "Fixes #56"})
-    config = make_config(tmp_path, keep_open_issue_number=kept_open)
+    runner = FakeRunner(pr_payload={"body": good_body if bad_body is None else bad_body})
+    config = make_config(
+        tmp_path, expected_closing_issue_ids=expected, keep_open_issue_number=kept_open
+    )
     proof = ExactHeadCiProof(head_sha=runner.pr_payload["headRefOid"], source=source)
 
     def merge():
@@ -1845,16 +1869,77 @@ def test_shared_merge_step_rechecks_the_body_only_for_a_kept_open_issue(tmp_path
     def ran(fragment):
         return [cmd for cmd, _ in runner.commands if fragment in " ".join(cmd)]
 
-    if kept_open is None:
+    if error is None:
         merge()
         assert len(ran("gh pr merge")) == 1 and not ran("--json body,url")
         return
-    with pytest.raises(AgentLoopError, match="uses a closing keyword for issue #56"):
+    with pytest.raises(AgentLoopError, match=error):
         merge()
     assert not ran("gh pr merge")
-    runner.pr_payload["body"] = "Refs #56"
+    runner.pr_payload["body"] = good_body
     merge()
     assert len(ran("gh pr merge")) == 1
+
+
+def test_recorded_contract_does_not_merge_a_body_edited_during_the_approving_review(tmp_path):
+    """The contract is known only from the PR-side record; the resume passes no closing flag."""
+    from coding_review_agent_loop.pr_contract import format_pr_contract_comment, make_pr_contract
+
+    contract = make_pr_contract(
+        repository="OWNER/REPO", pr_number=77, origin_flow="direct-pr",
+        primary_issue_number=None, expected_closing_issue_ids=(56,),
+    )
+    runner = FakeRunner(
+        pr_payload={"body": "Fixes #56", "comments": [{
+            "author": {"login": "bot"}, "createdAt": "2026-05-23T00:00:00Z",
+            "body": format_pr_contract_comment(contract),
+        }]},
+        codex_outputs=[structured_pr_review(state="approved")],
+    )
+    edited = _edit_body_during_agent_turn(runner, ["codex", "exec"], "Refs #56")
+
+    with pytest.raises(AgentLoopError, match=_MISSING_56):
+        run_pr_loop(runner, pr_number=77, config=make_config(tmp_path, auto_merge=True))
+
+    assert edited == ["Fixes #56"]
+    assert not any(cmd[:3] == ["gh", "pr", "merge"] for cmd, _ in runner.commands)
+    assert not any("AGENT_PR_EXPECTED_CLOSING_ISSUES" in body for body in runner.comments)
+
+
+def test_keep_open_run_does_not_merge_when_an_additional_closing_reference_is_removed(
+    tmp_path, capsys
+):
+    runner = _keep_open_pr_runner("Refs #56\n\nCloses #90", ids=(90,))
+    edited = _edit_body_during_agent_turn(runner, ["codex", "exec"], "Refs #56")
+
+    with pytest.raises(AgentLoopError, match=_MISSING_90):
+        run_pr_loop(runner, pr_number=77, config=make_config(tmp_path, auto_merge=True))
+
+    assert edited == ["Refs #56\n\nCloses #90"]
+    assert not any(cmd[:3] == ["gh", "pr", "merge"] for cmd, _ in runner.commands)
+    assert "stays open" not in capsys.readouterr().out
+
+
+def test_legacy_refs_only_issue_resume_still_merges_without_a_closing_reference(tmp_path):
+    """No PR-side record exists, so startup clears the contract that the config carries."""
+    runner = FakeRunner(
+        pr_payload={"body": "Refs #56"},
+        codex_outputs=[structured_pr_review(state="approved")],
+    )
+    config = make_config(
+        tmp_path, auto_merge=True, expected_closing_issue_ids=(56,),
+        expected_closing_contract_resolved=True,
+    )
+    issue = IssueContext(
+        number=56, repo="OWNER/REPO", title="Issue", body="Body", url=None, comments=()
+    )
+
+    assert run_pr_loop(runner, pr_number=77, config=config, issue_context=issue) == 0
+
+    commands = [" ".join(cmd) for cmd, _ in runner.commands]
+    assert sum(cmd.startswith("gh pr merge") for cmd in commands) == 1
+    assert not any("--json body,url" in cmd for cmd in commands)
+    assert not any("AGENT_PR_EXPECTED_CLOSING_ISSUES" in body for body in runner.comments)
 
 
 def test_keep_open_run_does_not_merge_a_body_edited_during_the_approving_review(tmp_path, capsys):
