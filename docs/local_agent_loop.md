@@ -6473,7 +6473,9 @@ merge:
   in a commit message that reaches the default branch, so check the squash or
   merge message if you write one by hand.
 - `--expected-closing-issue M` and the plan's `additional_closing_issue_ids`
-  still work for other issues. The recorded set may then be empty or `#M`.
+  still work for other issues. The recorded set may then be empty or `#M`. The PR
+  body must keep a closing reference for each of them; this is checked at the same
+  times, including right before an automatic merge.
 - On success the run prints that issue N stays open. A merge into a trusted
   integration base does not close it either.
 

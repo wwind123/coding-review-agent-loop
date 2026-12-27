@@ -2188,6 +2188,14 @@ def run_pr_loop(
             managed_ci = activation
         log(config, f"Validating PR #{pr_number}")
         validate_open_pr(runner, config=config, pr_number=pr_number)
+        # The shared merge step re-checks the body against the final contract. It may differ
+        # from the incoming config: recorded only, or cleared for a legacy Refs-only PR (#2275).
+        config = dataclasses_replace(
+            config,
+            expected_closing_issue_ids=(
+                None if closing_contract is None else closing_contract.expected_closing_issue_ids
+            ),
+        )
         if closing_contract is not None:
             validate_pr_expected_closing_issues(
                 runner,

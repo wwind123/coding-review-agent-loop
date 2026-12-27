@@ -56,7 +56,7 @@ from .errors import (
 )
 from .github_retry import describe_gh_failure
 from .github import (
-    validate_pr_references_issue,
+    validate_pr_expected_closing_issues,
     _classify_check_status,
     IssueContext,
     PullRequestMetadata,
@@ -319,8 +319,8 @@ def _merge_with_exact_head_proof(
                                                 head_sha=proof.head_sha, base_ref=proof.base_ref)
         except ValueError as exc:
             raise AgentLoopError(str(exc)) from exc
-    if (kept_open := config.keep_open_issue_number) is not None:  # the body may have changed since review (#2271)
-        validate_pr_references_issue(runner, config=config, pr_number=pr_number, issue_number=kept_open)
+    if (expected := config.expected_closing_issue_ids) is not None or config.keep_open_issue_number is not None:  # #2275
+        validate_pr_expected_closing_issues(runner, config=config, pr_number=pr_number, expected_issue_ids=expected or ())
     live_head = get_pr_head_sha(runner, config, pr_number)
     if live_head != proof.head_sha:
         live_head = get_observed_pr_review_context(
