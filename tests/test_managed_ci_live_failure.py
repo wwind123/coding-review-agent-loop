@@ -391,6 +391,12 @@ def test_real_restart_conflicted_failure_reaches_conflict_coder(tmp_path, monkey
     before = copy.deepcopy(runner.intent_comments[1])
     _capture_activation(monkeypatch)
     calls = _stop_at_agent(monkeypatch, runner)
+    boards = []
+    real_checks = pr_loop.get_pr_checks
+    def record_board(*args, **kwargs):
+        boards.append(real_checks(*args, **kwargs))
+        return boards[-1]
+    monkeypatch.setattr(pr_loop, 'get_pr_checks', record_board)
     prompts = []
     stop = runner._run_with_log_locked
     def capture_prompt(args, **kwargs):
@@ -403,6 +409,11 @@ def test_real_restart_conflicted_failure_reaches_conflict_coder(tmp_path, monkey
     assert len(calls) == 1 and calls[0][0] == 'claude'
     assert len(prompts) == 1
     assert 'merge conflict with its base branch `main`' in prompts[0]
+    # The managed view hides the final managed context from the one snapshot (#2278).
+    assert len(boards) == 1
+    if baseline != 'active':
+        assert _managed_ci_status.FINAL_CONTEXT in [check.name for check in boards[0].failing]
+    assert 'CI failures already reported on the pre-merge head' not in prompts[0]
     assert runner.dispatch_count == 0
     assert not any('rerun' in cmd or 'cancel' in cmd or cmd[:3] == ['gh', 'pr', 'merge']
                    for cmd, _ in runner.commands)

@@ -9261,13 +9261,20 @@ being relevant the moment the base advances.
   `--mergeability-poll-interval-seconds` apart (default 5), before settling as
   `unknown`.
 - **What happens on a confirmed conflict.** Reviewers are skipped for that
-  round, no GitHub PR checks are fetched, and no CI wait or `gh pr merge` is
-  attempted. The coder is dispatched with a dedicated prompt naming the
-  observed base branch and head SHA, instructed to sync the branch, merge
+  round, and no CI wait or `gh pr merge` is attempted. The coder is
+  dispatched with a dedicated prompt naming the observed base branch and head SHA, instructed to sync the branch, merge
   `origin/<base>`, resolve every conflict, run relevant tests, commit, and
   push to the same PR — never opening a new PR, never waiting on CI, and
   never force-pushing over unrelated work. Any other genuinely unresolved
   reviewer items are carried into the same round.
+- **CI failures already reported on the conflicted head.** The loop reads the
+  checks once, just before the conflict prompt, and adds any completed failures
+  (name, status and link) to it, marked as observed on the pre-merge head and
+  possibly out of date. The coder looks at them after resolving the conflict and
+  fixes those that still apply. This is context only: it creates no blocking
+  item or PR comment, and CI on the pushed head still decides. Pending, missing
+  and infrastructure-stalled checks are left out. If the read fails, the loop
+  logs it and continues the conflict round without the context.
 - **After a resolution push.** The next round re-probes mergeability from
   scratch; once GitHub reports `mergeable` (or `unknown`), the synthetic
   conflict item clears itself and normal reviewer/CI flow resumes against the

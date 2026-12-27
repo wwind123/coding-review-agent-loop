@@ -255,6 +255,8 @@ from .checks import (
     _pending_ci_stop_message,
     approved_stop_draft_notice,
     ci_watch_passed_summary,
+    completed_failure_snapshot,
+    conflict_round_ci_failure_context,
     manual_qualification_merge_guidance,
     final_context_state_line,
     _pr_check_blocking_review,
@@ -3055,8 +3057,8 @@ def run_pr_loop(
                 (*round_history_references, *signed_evidence_references_state)
             )
 
-        def stop_time_checks(head_sha: str) -> PullRequestChecks | None:
-            """The current-head board an evidence-only no-progress stop reads (#2215)."""
+        def stop_time_checks(head_sha: str | None) -> PullRequestChecks | None:
+            """The current-head board for an evidence-only stop (#2215) or a conflict prompt (#2278)."""
             if pr_metadata.head_sha != head_sha:
                 return None
             checks = get_pr_checks(runner, config=config, metadata=pr_metadata)
@@ -8892,7 +8894,7 @@ def run_pr_loop(
             # below; on paths where that decision is not evaluated (the final
             # allowed round, a merge-conflict round) it stops here instead.
             # Re-rendered at raise time against the then-current ledger and board
-            # (#2215); a conflicted branch never reads checks (#606).
+            # (#2215); this stop reads no checks while conflicted (#606).
             deferred_non_convergence = step_back_decision.deferred_stop
             conflicted = any(item.item_id == MERGE_CONFLICT_ITEM_ID for item in unresolved_items)
             if deferred_non_convergence is not None and (round_number == allowed_rounds or conflicted):
@@ -8969,27 +8971,19 @@ def run_pr_loop(
             # freshest check board before starting the round and, when it is
             # wholly infrastructure-blocked, prepend the stall context so the
             # coder fixes only the genuine items and returns a bounded terminal
-            # response instead of chasing the stalled check. Skipped entirely
-            # while conflicted (#606): a conflicted branch must not generate any
-            # check-run, commit-status, or branch-protection API calls.
+            # response instead of chasing the stalled check. Skipped while
+            # conflicted (#606): neither this block nor the decisions below read
+            # checks then. The conflict prompt takes its own context-only
+            # snapshot (#2278), which must never be assigned to ``pr_checks``.
             if pr_checks is None and not has_merge_conflict_item:
                 pr_checks = get_pr_checks(runner, config=config, metadata=pr_metadata)
                 if managed_ci_active(pr_metadata):
                     pr_checks = intermediate_managed_checks(pr_checks)
             if pr_checks is not None and not has_merge_conflict_item:
-                stalled = {(check.kind, check.name) for check in pr_checks.infrastructure_stalls}
-                failures = tuple(
-                    check for check in pr_checks.failing
-                    if (check.kind, check.name) not in stalled
-                )
                 # This is a single post-review snapshot, not a CI wait. Only
                 # observed failures become work; missing/pending checks do not.
-                if failures:
-                    failure_snapshot = dataclasses_replace(
-                        pr_checks, state="failing", failing=failures,
-                        pending=(), missing_required=(), infrastructure_stalls=(),
-                        required_checks=(), branch_protection_note=None,
-                    )
+                failure_snapshot = completed_failure_snapshot(pr_checks)
+                if failure_snapshot is not None:
                     details = _pr_check_details(failure_snapshot)
                     details.append(f"Reviewed head: {pr_metadata.head_sha}")
                     text = _pr_check_blocking_review(pr_number, "failing", details) + (
@@ -9021,7 +9015,8 @@ def run_pr_loop(
                 stop_if_census_only(pr_checks, round_number=round_number, head_sha=pr_metadata.head_sha, items=unresolved_items)
             # Evidence-only stall (#1324): decided after the check snapshot and
             # CI reconciliation above, before any coder invocation.  Not
-            # evaluated on the merge-conflict path, which makes no check calls.
+            # evaluated on the merge-conflict path, whose only check read is the
+            # later context-only prompt snapshot (#2278).
             try:
                 evidence_stall_outcome = (
                     None
@@ -9144,6 +9139,9 @@ def run_pr_loop(
                     if latest_mergeability is not None
                     else "mergeable=unknown, mergeStateStatus=unknown"
                 )
+                conflict_ci_context = conflict_round_ci_failure_context(
+                    config, round_number=round_number, head_sha=pr_metadata.head_sha, read_checks=stop_time_checks,
+                )
                 followup_prompt = build_merge_conflict_prompt(
                     pr_number,
                     round_number,
@@ -9159,6 +9157,7 @@ def run_pr_loop(
                     approved_plan_context=approved_plan_context,
                     parent_issue_context=parent_issue_context,
                     classifiable_item_ids=tuple(item.item_id for item in coder_followup_items),
+                    ci_failure_context=conflict_ci_context,
                 )
                 log(config, f"Round {round_number}: {coder_name} resolving merge conflict")
             elif same_pr_items and not blocking_items:

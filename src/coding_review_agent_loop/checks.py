@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from .checkout_verification import gate_window
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from dataclasses import replace as dataclasses_replace
 import shlex
 
 from .ci_health import CiInfrastructureStall, PullRequestCheck, partition_exclusion_notes
@@ -486,6 +487,61 @@ def _pr_check_details(pr_checks: PullRequestChecks) -> list[str]:
     if not details:
         details.append("No individual check names were available from the GitHub API.")
     return details
+
+
+def completed_failure_snapshot(checks: PullRequestChecks) -> PullRequestChecks | None:
+    """The board narrowed to completed, non-stalled failures; ``None`` when there are none.
+
+    Pending, missing and infrastructure-stalled checks are never coder work.
+    """
+    stalled = {(check.kind, check.name) for check in checks.infrastructure_stalls}
+    failures = tuple(check for check in checks.failing if (check.kind, check.name) not in stalled)
+    if not failures:
+        return None
+    return dataclasses_replace(
+        checks, state="failing", failing=failures,
+        pending=(), missing_required=(), infrastructure_stalls=(),
+        required_checks=(), branch_protection_note=None,
+    )
+
+
+def conflict_round_ci_failure_context(
+    config: AgentLoopConfig,
+    *,
+    round_number: int,
+    head_sha: str | None,
+    read_checks: Callable[[str | None], PullRequestChecks | None],
+) -> str:
+    """Already-completed failures on a conflicted head, as prompt context only (#2278).
+
+    One read, never a wait. The caller must not feed the result into the ledger
+    or any stop decision. A failed read is logged and yields no context.
+    """
+    prefix = f"Round {round_number}: merge-conflict CI snapshot"
+    try:
+        checks = read_checks(head_sha)
+    except Exception as exc:  # The conflict round must go on without the context.
+        log(config, f"{prefix} failed; continuing without CI context: {exc}")
+        return ""
+    if checks is None:
+        log(config, f"{prefix} has no board for the current head; continuing without CI context")
+        return ""
+    if checks.check_query_status != "ok":
+        reasons = "; ".join(checks.check_query_errors) or "no reason reported"
+        log(config, f"{prefix} was {checks.check_query_status}: {reasons}")
+    failures = completed_failure_snapshot(checks)
+    if failures is None:
+        return ""
+    log(config, f"Round {round_number}: including available CI failures as context in the merge-conflict round")
+    details = "\n".join(f"- {detail}" for detail in _pr_check_details(failures))
+    return (
+        f"CI failures already reported on the pre-merge head `{head_sha}` (context only):\n\n"
+        f"{details}\n\n"
+        "These failures were observed before the base branch was merged, so they may be out of "
+        "date: the merge may fix or change them. After resolving the conflict, look at them and "
+        "fix those that still apply in the same push. This section is not a reviewer item: do "
+        "not list it in `addressed_items`, `remaining_items` or `disputed_items`."
+    )
 
 
 # Render-side headline templates, shared with history_export's recognizer.

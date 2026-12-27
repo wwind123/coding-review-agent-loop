@@ -371,9 +371,14 @@ item lines only when all of these hold:
   returns `None` and never counts as clean.
 
 The board is read only after the ledger qualifies, through a reader the loop
-passes in. The reader applies the managed-CI view, and a conflicted branch
-never reads checks (#606). The section lists each unsatisfied row with its
-canonical status and the head-bound coder record's latest diagnostic code and
+passes in. The reader applies the managed-CI view, and this stop reads no
+checks while the branch is conflicted (#606). A merge-conflict round takes
+exactly one check snapshot, later and through the same reader, when
+`checks.conflict_round_ci_failure_context` builds the coder prompt (#2278):
+completed failures on the pre-merge head become possibly outdated prompt
+context, never an obligation or an input to a stop, stall or step-back
+decision, and a failed read is logged and skipped. The evidence-only section
+lists each unsatisfied row with its canonical status and the head-bound coder record's latest diagnostic code and
 message, then a likely-environment-cause line from that record's unsuperseded
 receipts and tool identity. A deferred stop is re-rendered when it is raised
 (`PrStepBackDecision.raise_deferred_stop`), against the reconciled ledger and

@@ -3952,6 +3952,7 @@ def build_merge_conflict_prompt(
     parent_issue_context: IssueContext | None = None,
     architecture_context: ArchitectureSnapshot | ArchitecturePair | None = None,
     classifiable_item_ids: Sequence[str] | None = None,
+    ci_failure_context: str = "",
 ) -> str:
     config = prompt_support._with_architecture_context(config, architecture_context)
     reviewer_name = prompt_support.format_agent_list(reviewers(config))
@@ -3959,6 +3960,7 @@ def build_merge_conflict_prompt(
     human_requirements_context = prompt_support._coder_requirements_context(
         config, human_requirements, human_requirements_context
     )
+    ci_failure_block = f"\n{ci_failure_context}\n\n" if ci_failure_context else ""
     head_description = f"`{head_sha}`" if head_sha else "the current PR head"
     return f"""GitHub reports that pull request #{pr_number} in {config.repo} has a merge conflict \
 with its base branch `{base_branch}` ({merge_state_detail}) at {head_description}.
@@ -3967,10 +3969,10 @@ Resolve this conflict in this local checkout before any further review or merge 
 can happen. Pull/sync the PR branch, merge `origin/{base_branch}` into it, resolve \
 every conflict, run relevant tests, commit, and push to the same PR branch. Do not \
 open a new PR and do not force-push over commits that are not part of this \
-conflict resolution or the listed follow-up items below. Do not check CI status \
-or wait for CI runs in this round -- CI and reviews are re-evaluated automatically \
-against the new head after your push.
-{_keep_issue_open_coder_reminder(config)}{prompt_support._coder_workdir_guidance(config)}
+conflict resolution or the listed follow-up items below. Do not wait for or poll \
+CI in this round -- CI and reviews are re-evaluated automatically against the new \
+head after your push. You may read the logs of failed checks listed in this prompt.
+{ci_failure_block}{_keep_issue_open_coder_reminder(config)}{prompt_support._coder_workdir_guidance(config)}
 {prompt_support._scratch_file_guidance()}
 {prompt_support._coder_test_reporting_guidance(structured=True)}{prompt_support._coder_local_test_scope_guidance(config, structured=True)}{prompt_support._coder_managed_ci_dispatch_guidance(getattr(config, "coder_ci_dispatch_guard", False))}{prompt_support._coder_documentation_guidance()}{prompt_support._coder_github_body_file_guidance()}
 {_labeled_issue_context_block(parent_issue_context, label="Authoritative parent issue context")}
