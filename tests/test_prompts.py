@@ -678,12 +678,30 @@ def test_build_merge_conflict_prompt_content(tmp_path):
     assert "merge `origin/release-2`" in prompt
     assert "push to the same PR branch" in prompt
     assert "Do not open a new PR" in prompt
-    assert "Do not check CI status or wait for CI runs" in prompt
+    assert "Do not wait for or poll CI in this round" in prompt
+    assert "re-evaluated automatically against the new head after your push" in prompt
+    assert "You may read the logs of failed checks listed in this prompt." in prompt
+    assert "Do not check CI status" not in prompt
     assert "run relevant tests" in prompt
     assert "[item-1]" in prompt
     assert '"kind": "coder_followup"' in prompt
     assert "This is round 2." in prompt
     assert "<!-- AGENT_STATE: blocking -->" in prompt
+
+
+def test_build_merge_conflict_prompt_renders_ci_failure_context_only_when_given(tmp_path):
+    def build(**kwargs):
+        return build_merge_conflict_prompt(
+            77, 2, "[item-1]", make_config(tmp_path), base_branch="main", head_sha="deadbeef",
+            merge_state_detail="mergeable=CONFLICTING", **kwargs,
+        )
+
+    without = build()
+    block = "CI failures: unit-tests (failure)"
+    prompt = build(ci_failure_context=block)
+    assert build(ci_failure_context="") == without
+    assert prompt.replace(f"\n{block}\n\n", "", 1) == without
+    assert prompt.index("push to the same PR branch") < prompt.index(block) < prompt.index("[item-1]")
 
 
 def test_build_merge_conflict_prompt_head_sha_optional(tmp_path):

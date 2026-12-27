@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 
 import pytest
@@ -341,13 +342,27 @@ def test_final_allowed_round_takes_the_existing_round_limit_exit(tmp_path):
 
 
 def test_stall_helper_is_not_called_on_the_merge_conflict_path(tmp_path, monkeypatch):
-    """`stall-precedence`: a conflicted round makes no check calls and skips the helper."""
+    """`stall-precedence`: a conflicted round skips the stall and census helpers.
+
+    Its only check read is the context-only prompt snapshot (#2278)."""
     import coding_review_agent_loop.pr_loop as pr_loop_module
 
     def _unexpected(*args, **kwargs):
         raise AssertionError("stall decision must not run on the merge-conflict path")
 
     monkeypatch.setattr(pr_loop_module, "_pr_evidence_stall_decision", _unexpected)
+    monkeypatch.setattr(pr_loop_module, "census_only_stop_decision", _unexpected)
+    old_head = "6367c48dd193d56ea7b0baad25b19455e529f5ee"
+    real_checks = pr_loop_module.get_pr_checks
+
+    def _checks(runner, *, config, metadata, **kwargs):
+        board = real_checks(runner, config=config, metadata=metadata, **kwargs)
+        if metadata.head_sha != old_head:
+            return board
+        failed = dataclasses.replace(board.passing[0], name="unit-tests", status="failure")
+        return dataclasses.replace(board, state="failing", failing=(failed,), passing=())
+
+    monkeypatch.setattr(pr_loop_module, "get_pr_checks", _checks)
     runner = FakeRunner(
         claude_outputs=["Resolved the conflict.\n<!-- AGENT_STATE: blocking -->\n-- Anthropic Claude"],
         codex_outputs=[_review(resolved=[])],
@@ -358,17 +373,16 @@ def test_stall_helper_is_not_called_on_the_merge_conflict_path(tmp_path, monkeyp
     assert run_pr_loop(
         runner, pr_number=77, config=_config(tmp_path), approved_plan_context=_plan_context("row-a")
     ) == 0
-    # The conflicted round made no check-run, commit-status, or branch-protection call
-    # before its conflict-resolution coder turn.
+    # The conflicted round read one check board before its conflict-resolution coder
+    # turn, and the failure on it reached only the prompt.
     commands = [cmd for cmd, _cwd in runner.commands]
     first_coder = next(i for i, cmd in enumerate(commands) if cmd[:1] == ["claude"])
     check_calls = [
         cmd for cmd in commands[:first_coder]
-        if cmd[:2] == ["gh", "api"] and any(
-            marker in part for part in cmd for marker in ("/check-runs", "/status", "/protection", "/rules/")
-        )
+        if cmd[:2] == ["gh", "api"] and cmd[2].endswith(("/check-runs", "/status"))
     ]
-    assert check_calls == []
+    assert [cmd[2].rsplit("/", 1)[1] for cmd in check_calls] == ["check-runs", "status"]
+    assert "unit-tests (failure)" in "\n".join(commands[first_coder])
 
 
 def test_no_applicable_matrix_never_calls_the_helper_history_fetch(tmp_path):

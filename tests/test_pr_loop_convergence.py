@@ -2241,7 +2241,7 @@ def test_a_section_failure_never_suppresses_the_stop_2215(tmp_path, monkeypatch)
 
 
 def test_a_deferred_stop_on_the_merge_conflict_path_makes_no_check_call_2215(tmp_path, monkeypatch):
-    """#606: the final-round/merge-conflict raise site never reads checks while conflicted."""
+    """#606: the merge-conflict raise site reads no checks, and precedes the prompt snapshot (#2278)."""
     from coding_review_agent_loop.protocol import UnresolvedReviewItem
     from coding_review_agent_loop.unresolved_items import MERGE_CONFLICT_ITEM_ID
 
@@ -2263,7 +2263,7 @@ def test_a_deferred_stop_on_the_merge_conflict_path_makes_no_check_call_2215(tmp
         return decision
 
     def checks(*args, **kwargs):
-        assert not state["deferred"], "no check call while the branch is conflicted"
+        assert not state["deferred"], "a deferred stop on a conflicted branch must not read checks"
         return real_checks(*args, **kwargs)
 
     monkeypatch.setattr(pr_loop, "_pr_dispatch_convergence", convergence)
