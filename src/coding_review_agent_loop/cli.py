@@ -2299,6 +2299,13 @@ def _announce_worktree_dependency_hint(result) -> None:
     print(f"agent-loop: {advisory or WORKTREE_DEPENDENCY_REMEDY}", file=sys.stderr, flush=True)
 
 
+def _announce_environment_difference(result) -> None:
+    """Name the variables that differ from an earlier run, never values (#2280)."""
+    line = str(getattr(result, "environment_difference", "") or "")
+    if line:
+        print(f"agent-loop: {line}", file=sys.stderr, flush=True)
+
+
 def _announce_no_test_reason(result) -> None:
     """Print why a broker refusal ran no test, next to its receipt line (#1653).
 
@@ -2448,6 +2455,7 @@ def _run_rerun_tests(args: argparse.Namespace, broker, *, rerun_of: str, chosen,
         print(f"agent-loop test execution_ref: {result.execution_ref}", file=sys.stderr, flush=True)
     if result.receipt_id:
         print(f"agent-loop test observation receipt: {result.receipt_id}", file=sys.stderr, flush=True)
+    _announce_environment_difference(result)
     _announce_no_test_reason(result)
     if result.rerun_of:
         print(
@@ -2541,6 +2549,7 @@ def _run_fixture_tests(
         print(f"agent-loop test execution_ref: {result.execution_ref}", file=sys.stderr, flush=True)
     if result.receipt_id:
         print(f"agent-loop test observation receipt: {result.receipt_id}", file=sys.stderr, flush=True)
+    _announce_environment_difference(result)
     _announce_no_test_reason(result)
     _announce_uncitable_receipt(result, raw_inner)
     _announce_worktree_dependency_hint(result)
@@ -2731,6 +2740,7 @@ def _run_tests_command(args: argparse.Namespace) -> int:
                     file=sys.stderr,
                     flush=True,
                 )
+                _announce_environment_difference(broker_result)
                 _announce_no_test_reason(broker_result)
                 _announce_uncitable_receipt(broker_result, raw_inner)
                 if not _broker_frame_is_pre_collection(broker_result):

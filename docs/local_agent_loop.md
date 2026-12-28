@@ -2578,6 +2578,21 @@ are unavailable for one of the runs`. That is always the case for:
   still ran (under pytest-xdist or `--continue-on-collection-errors`), because
   nothing shows that the uncollected part ran later.
 
+When a run's environment differs from an earlier live run of the same command,
+`run-tests` (also with `--fixture` or `--rerun`) names the variables on stderr
+after the receipt line (issue #2280):
+
+```text
+agent-loop: environment differs from earlier run <receipt> of the same command; variable name(s): A, B; values are never shown
+```
+
+The orchestrator prints the same line once in its own stderr. At most 16 names
+are listed; further names, and names that are not plain identifiers, are only
+counted. Values are never shown. The names are not added to PR comments, round
+metadata or reviewer prompts, and a new orchestrator process cannot name
+variables from runs of an earlier one. The line is a diagnostic: it changes no
+verdict. Use it to decide whether to unset the variable and repeat the command.
+
 The failed receipt keeps its `failed` outcome and carries `superseded by a run
 with added environment variable(s): NAME, ...`. PR comments list it, cited or
 not, as `failure superseded by receipt <id>; environment variable(s) added:
@@ -3359,7 +3374,13 @@ evidence. The required level is classified from the row's free-text
 `helper`), otherwise unclassified (completeness and path checks only). The
 deficiency codes, in matrix-row order, are `missing-row`, `ambiguous` (claimed
 and gapped), `missing-test-reference`, `missing-assertion-claim`,
-`nonexistent-test-path`, `missing-level`, and `under-level`. A declared gap
+`nonexistent-test-path`, `no-test-file-path`, `missing-level`, and
+`under-level`. Every `test_locations` entry and every `path::name` identifier
+must name a committed file. An identifier without `::` may be a bare test title,
+as `node --test` and Playwright use, so it is never reported as a missing file.
+A claim with only such identifiers gets `no-test-file-path`, unless one of them
+is itself the path of a committed file: add the test file to `test_locations`
+(issue #2280). A declared gap
 satisfies its row. Every probe for one assessment is pinned to one resolved
 commit SHA via `git ls-tree` and accepts only regular-file blobs (mode 100644 or
 100755); directories, symlinks, gitlinks, and uncommitted files do not exist.

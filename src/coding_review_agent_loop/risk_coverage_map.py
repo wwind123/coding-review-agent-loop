@@ -6,7 +6,8 @@ explicit gap (``risk_test_matrix_coverage_gaps``).  This module only verifies
 completeness and well-formedness:
 
 * every enforceable row is claimed or declared as a gap,
-* every cited test path is a regular file in one pinned committed tree, and
+* every cited test path is a regular file in one pinned committed tree (a bare
+  test title is not a path, but a claim must cite at least one path), and
 * each declared ``test_level`` meets the row's classified required level.
 
 It never runs tests and never judges whether a cited test really exercises its
@@ -34,6 +35,7 @@ CODE_AMBIGUOUS = "ambiguous"
 CODE_MISSING_TEST_REFERENCE = "missing-test-reference"
 CODE_MISSING_ASSERTION_CLAIM = "missing-assertion-claim"
 CODE_NONEXISTENT_TEST_PATH = "nonexistent-test-path"
+CODE_NO_TEST_FILE_PATH = "no-test-file-path"
 CODE_MISSING_LEVEL = "missing-level"
 CODE_UNDER_LEVEL = "under-level"
 
@@ -323,12 +325,15 @@ def check_coverage_map(
         if not references:
             add(CODE_MISSING_TEST_REFERENCE, "no test_identifiers or test_locations cited")
         else:
+            # Issue #2280: an identifier without ``::`` may be a bare test title
+            # (``node --test``, Playwright), so it is never a missing file.
+            path_references = (
+                *((item, True) for item in identifiers if "::" in item),
+                *((item, False) for item in locations),
+            )
             bad_paths: list[str] = []
             seen: set[str] = set()
-            for reference, is_identifier in (
-                *((item, True) for item in identifiers),
-                *((item, False) for item in locations),
-            ):
+            for reference, is_identifier in path_references:
                 path = normalize_test_path(reference, identifier=is_identifier)
                 key = path if path is not None else f"\x00{reference}"
                 if key in seen:
@@ -338,6 +343,14 @@ def check_coverage_map(
                     bad_paths.append(path if path is not None else str(reference))
             if bad_paths and tree.available:
                 add(CODE_NONEXISTENT_TEST_PATH, "not a committed regular file: " + ", ".join(bad_paths))
+            if not path_references and tree.available:
+                # A pytest identifier may be a plain file path without ``::``.
+                plain_paths = (normalize_test_path(item, identifier=True) for item in identifiers)
+                if not any(path is not None and tree.is_regular_file(path) for path in plain_paths):
+                    add(
+                        CODE_NO_TEST_FILE_PATH,
+                        "no test file path was cited (add the file to test_locations): " + ", ".join(identifiers),
+                    )
         if not str(getattr(claim, "workflow_path_claim", "") or "").strip() or not tuple(
             getattr(claim, "outcome_assertions", ()) or ()
         ):

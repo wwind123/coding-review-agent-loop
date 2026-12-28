@@ -419,3 +419,45 @@ def test_resume_restores_a_genuine_section_only_for_a_clean_stored_response():
     # Missing, unparseable or non-object stored responses cannot establish origin.
     for unverifiable in (None, "", "not json", "[1, 2]"):
         assert extract_coverage_map_section(body, coder_response=unverifiable, **kwargs) is None
+
+
+TITLES = ("loads the page", "shows › the total")
+
+
+@pytest.mark.parametrize("identifiers, locations, expected", [
+    (TITLES, ("tests/test_a.py",), None),
+    (TITLES, ("tests/gone.py",), ("nonexistent-test-path", "not a committed regular file: tests/gone.py")),
+    (TITLES, ("tests/test_a.py", "tests/gone.py"),
+     ("nonexistent-test-path", "not a committed regular file: tests/gone.py")),
+    (TITLES, (), ("no-test-file-path",
+                  "no test file path was cited (add the file to test_locations): loads the page, shows › the total")),
+    (("tests/gone.py",), (), ("no-test-file-path",
+                              "no test file path was cited (add the file to test_locations): tests/gone.py")),
+    (("missing.py::test_x",), (), ("nonexistent-test-path", "not a committed regular file: missing.py")),
+    (("missing.py::test_x",), ("tests/test_a.py",),
+     ("nonexistent-test-path", "not a committed regular file: missing.py")),
+    (("tests/test_a.py",), (), None),
+    (("a title", "tests/test_a.py"), (), None),
+    (("a title", "tests/test_a.py::test_a"), (), None),
+], ids=[
+    "titles-location", "titles-missing-location", "titles-mixed-locations", "titles-only", "bare-missing-path",
+    "missing-path-identifier", "missing-path-identifier-with-location", "plain-path", "title-and-plain-path",
+    "title-and-path-identifier",
+])
+def test_bare_test_titles_are_not_missing_files_2280(repo, identifiers, locations, expected):
+    claims = [_claim("r", test_identifiers=identifiers, test_locations=locations)]
+    tree = CommittedTree.resolve(repo, "HEAD")
+    assessment = check_coverage_map(
+        _matrix(_row("r")), enforceable_row_ids=["r"], claims=claims, gaps=[], tree=tree,
+    )
+    assert [(item.code, item.detail) for item in assessment.deficiencies] == ([expected] if expected else [])
+    assert assessment.status == ("incomplete" if expected else "complete")
+    if locations:
+        # A title beside a cited path is never looked up as a file.
+        assert not set(TITLES) & set(tree._memo)
+    if expected:
+        assert f"r: {expected[0]}" in render_coverage_map(assessment)
+    unavailable = check_coverage_map(
+        _matrix(_row("r")), enforceable_row_ids=["r"], claims=claims, gaps=[], tree=CommittedTree(repo, None),
+    )
+    assert unavailable.deficiencies == () and unavailable.status == "unverified"

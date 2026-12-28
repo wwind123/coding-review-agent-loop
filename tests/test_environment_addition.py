@@ -18,10 +18,13 @@ from types import SimpleNamespace
 import pytest
 
 from agent_loop_helpers import structured_coder_followup
+from coding_review_agent_loop import local_test_evidence as evidence_module
 from coding_review_agent_loop import response_validation
 from coding_review_agent_loop.comment_rendering import _render_test_observation_citations
 from coding_review_agent_loop.environment_addition import (
     ADDED_ENVIRONMENT_CAVEAT_PREFIX,
+    MAX_DIFFERENCE_LINE_BYTES,
+    MAX_DIFFERENCE_NAMES,
     MAX_OUTCOME_DIGESTS,
     MAX_OUTCOME_REPORT_BYTES,
     REASON_FAILED_TESTS_NOT_PROVEN,
@@ -29,6 +32,8 @@ from coding_review_agent_loop.environment_addition import (
     TestOutcomes,
     added_environment_caveat,
     added_variable_names,
+    decode_environment_difference,
+    describe_environment_difference,
     names_from_caveats,
     read_test_outcomes,
 )
@@ -39,6 +44,7 @@ from coding_review_agent_loop.local_test_evidence import (
     REASON_FIXTURE_DIFFERS,
     REASON_SCOPE_DIFFERS,
     REASON_TREE_CHANGED,
+    EnvironmentIdentity,
     EnvironmentIdentityRegistry,
     EvidenceScope,
     FixtureRecord,
@@ -728,3 +734,175 @@ def test_broker_collection_error_beside_a_failed_test_is_never_cleared(tmp_path)
         evidence = broker.evidence()
     assert (failure.returncode, passing.returncode) == (1, 0), failure.output_tail
     _assert_open(evidence, failure.receipt_id, REASON_TEST_RESULTS_UNAVAILABLE)
+
+
+# --- Naming the variables that differ (issue #2280) ------------------------------
+
+
+def _line(current, earlier, receipt="earlier"):
+    return describe_environment_difference(
+        canonical_environment_bytes(current), canonical_environment_bytes(earlier), receipt, safe_text=_safe_text,
+    )
+
+
+def test_difference_line_names_added_changed_and_removed_variables_without_values():
+    line = _line({"ADDED": "value-1", "CHANGED": "value-2", "SAME": "s"}, {"CHANGED": "value-3", "GONE": "value-4", "SAME": "s"})
+    assert line == (
+        "environment differs from earlier run earlier of the same command; "
+        "variable name(s): ADDED, CHANGED, GONE; values are never shown"
+    )
+
+
+@pytest.mark.parametrize("names, shown, hidden", [
+    ([f"NAME_{i:03d}" for i in range(100)], [f"NAME_{i:03d}" for i in range(MAX_DIFFERENCE_NAMES)], 84),
+    # A name that does not fit is counted and does not hide a later one.
+    (["A" * 8193, "Z"], ["Z"], 1),
+    (["ODD NAME", "BASH_FUNC_x%%", "\u96ea", "OK", "TRICK\nLINE"], ["OK"], 4),
+    (["odd-name"], [], 1),
+])
+def test_difference_line_is_bounded_and_only_counts_odd_names(names, shown, hidden):
+    line = _line({name: "secret" for name in names}, {})
+    assert f"variable name(s): {', '.join(shown) or 'none can be shown'} (+{hidden} more not shown);" in line
+    assert len(line.encode("utf-8")) <= MAX_DIFFERENCE_LINE_BYTES
+    assert "secret" not in line and "\n" not in line and _safe_text(line, MAX_DIFFERENCE_LINE_BYTES) == line
+
+
+def test_difference_line_stays_within_the_byte_bound_for_long_names():
+    names = [f"{letter * 200}" for letter in "ABCDEFGH"]
+    line = _line({name: "x" for name in names}, {})
+    assert len(line.encode("utf-8")) <= MAX_DIFFERENCE_LINE_BYTES
+    assert 0 < sum(name in line for name in names) < len(names)
+
+
+@pytest.mark.parametrize("raw", [b"\x00", b"\x00\x00\x00\x09abc", b"\x00\x00\x00\x01\xff\x00\x00\x00\x00"])
+def test_difference_line_survives_malformed_bytes(raw):
+    good = canonical_environment_bytes({"A": "secret"})
+    for pair in ((raw, good), (good, raw)):
+        line = describe_environment_difference(*pair, "earlier", safe_text=_safe_text)
+        assert "the variable names are unavailable" in line and "secret" not in line
+
+
+def test_difference_line_from_an_older_or_odd_broker_is_ignored():
+    assert decode_environment_difference({}, safe_text=_safe_text) == ""
+    assert decode_environment_difference({"environment_difference": ["X"]}, safe_text=_safe_text) == ""
+    long = decode_environment_difference({"environment_difference": "x\x1b[31m" * 5000}, safe_text=_safe_text)
+    assert "\x1b" not in long and len(long.encode("utf-8")) <= MAX_DIFFERENCE_LINE_BYTES
+
+
+def test_reconcile_names_the_row_that_set_each_label_and_none_when_equivalent():
+    rows = [_row("one", "passed", 0, {**BASE, "VAR": "1"}), _row("two", "passed", 1, {**BASE, "VAR": "2"}),
+            _row("three", "passed", 2, {**BASE, "VAR": "2"})]
+    evidence = _reconcile(*rows)
+    assert [(later, earlier) for later, earlier, _line in evidence.environment_differences] == [("two", "one")]
+    assert [row.environment_state for row in evidence.observations] == ["not-compared", "different", "equivalent"]
+
+
+def test_reconcile_names_nothing_for_a_pass_whose_label_was_withdrawn():
+    evidence = _reconcile(_row("f", "failed", 0, BASE), _row("p", "passed", 1, WITH_VAR))
+    _assert_cleared(evidence, "f", "p")
+    assert evidence.environment_differences == ()
+
+
+VALUES = ("private-value-one-2280", "private-value-two-2280")
+SIMPLE = {"test_sample.py": "def test_plain():\n    pass\n"}
+
+
+@needs_linux
+def test_broker_result_names_one_changed_variable_and_no_value_leaves_the_process(tmp_path, capfd):
+    with _Broker(tmp_path, SIMPLE) as broker:
+        first, second = (broker.run(DIFFERING_NAME=value) for value in VALUES)
+        evidence = broker.evidence()
+        journal, catalog = broker.server.journal, broker.server.live_execution_catalog()
+    assert (first.outcome, second.outcome) == ("passed", "passed"), second.output_tail
+    assert first.environment_difference == ""
+    line = second.environment_difference
+    assert "variable name(s): DIFFERING_NAME;" in line and first.receipt_id in line
+    assert [row.environment_state for row in evidence.observations] == ["not-compared", "different"]
+    captured = capfd.readouterr()
+    outputs = {
+        "evidence": json.dumps(evidence.to_dict()), "round": bounded_evidence_for_round(evidence),
+        "projections": json.dumps([row.live_projection() for row in journal]), "catalog": json.dumps(catalog),
+        "repr": repr((journal, evidence, first, second)), "captured": captured.out + captured.err,
+    }
+    for name, text in outputs.items():
+        assert "DIFFERING_NAME" not in text, name
+        assert not any(value in text for value in VALUES), name
+    assert not any(value in line for value in VALUES)
+
+
+@needs_linux
+def test_broker_result_is_silent_for_equivalent_environments(tmp_path):
+    with _Broker(tmp_path, SIMPLE) as broker:
+        results = [broker.run(VAR="same", CODEX_TOOL_CALL_ID=call) for call in ("a", "a", "b")]
+        evidence = broker.evidence()
+    assert [item.environment_difference for item in results] == ["", "", ""]
+    assert [row.environment_state for row in evidence.observations] == ["not-compared", "equivalent", "equivalent"]
+    assert evidence.environment_differences == ()
+
+
+@needs_linux
+def test_broker_result_names_a_difference_against_an_earlier_coder_turn(tmp_path, capfd):
+    from coding_review_agent_loop.containment import default_policy
+    from coding_review_agent_loop.runner import Runner
+
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / "test_sample.py").write_text(SIMPLE["test_sample.py"], encoding="utf-8")
+    _git(root, "init", "-q")
+    _git(root, "add", "-A")
+    _git(root, "-c", "user.name=T", "-c", "user.email=t@example.invalid", "commit", "-qm", "initial")
+    runner = Runner(containment_policy=default_policy(mode="off", cache_dir=tmp_path / ".runtime"))
+    results = []
+    for value in VALUES:
+        broker, turn_id = runner._start_test_broker(cwd=root, role="coder", env=None)
+        assert broker is not None
+        try:
+            results.append(BrokerClient({
+                "PATH": os.environ.get("PATH", ""), "PYTHONDONTWRITEBYTECODE": "1",
+                "AGENT_LOOP_TEST_WORKER_HOST_SHARING": "off", **broker.environment,
+                "AGENT_LOOP_INVOCATION_ID": turn_id, "DIFFERING_NAME": value,
+            }).run(
+                [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"], timeout_seconds=60, cwd=root,
+            ))
+            catalog = broker.live_execution_catalog()
+        finally:
+            runner._finish_test_broker(broker, turn_id)
+    first, second = results
+    assert (first.outcome, second.outcome) == ("passed", "passed"), second.output_tail
+    assert first.environment_difference == ""
+    assert "variable name(s): DIFFERING_NAME;" in second.environment_difference
+    assert first.receipt_id in second.environment_difference
+    # The earlier row only explains the label; it is never selectable here.
+    assert len(catalog) == 1 and first.receipt_id not in json.dumps(catalog)
+    assert [row.receipt_id for row in runner.current_test_turn_observations()] == [second.receipt_id]
+    # The run log explains the same pair as the coder's result.
+    capfd.readouterr()
+    rendered = runner.render_local_test_evidence(cwd=root)
+    log = capfd.readouterr().err
+    assert second.environment_difference in log and second.receipt_id in log
+    assert "DIFFERING_NAME" not in rendered
+    assert not any(value in text for value in VALUES for text in (log, rendered, second.environment_difference))
+
+
+@needs_linux
+@pytest.mark.parametrize("problem", ["malformed", "raises"])
+def test_broker_run_is_unaffected_when_names_cannot_be_computed(tmp_path, monkeypatch, problem):
+    with _Broker(tmp_path, SIMPLE) as broker:
+        first = broker.run(DIFFERING_NAME=VALUES[0])
+        if problem == "malformed":
+            (row,) = broker.server._journal
+            broker.server._journal[0] = replace(
+                row, environment_identity=EnvironmentIdentity(row.environment_identity.process_token, b"\x00"),
+            )
+        with monkeypatch.context() as patched:
+            if problem == "raises":
+                def fail(*_args, **_kwargs):
+                    raise RuntimeError("synthetic diagnostic failure")
+
+                patched.setattr(evidence_module, "reconcile_test_observations", fail)
+            second = broker.run(DIFFERING_NAME=VALUES[1])
+        evidence = broker.evidence()
+    assert (second.outcome, second.returncode) == ("passed", 0), second.output_tail
+    assert ("names are unavailable" in second.environment_difference) is (problem == "malformed")
+    assert [row.receipt_id for row in evidence.observations] == [first.receipt_id, second.receipt_id]
+    assert evidence.observations[1].environment_state == "different"

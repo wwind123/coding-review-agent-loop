@@ -192,25 +192,34 @@ and patch targets of the facade outside that file and its guard helper. The tabl
 decomposition into independently deployed services. Shared data types live
 alongside their owning modules rather than in one central model package.
 
-### Private environment mismatch snapshot
+### Names of differing environment variables (#2280)
 
-`EnvironmentIdentity.compare` retains a private, memory-only tuple of the names
-whose canonical entries differ, including additions, removals and original-case
-spelling changes. Only the receiver is updated (registry `left`, helper
-`current`); the argument is never mutated. A synchronized holder, excluded from
-repr and dataclass equality, replaces its snapshot only after a successfully
-decoded `different` comparison. Equivalent, unknown, missing-operand,
-cross-process and diagnostic-decode-failure comparisons leave it untouched.
-Concurrent replacements and snapshot reads serialize; the last replacement wins.
+`EnvironmentIdentity.compare` returns only a verdict and stores nothing.
+`reconcile_test_observations` remembers which earlier row caused each
+`different` label: the nearest earlier comparable row, otherwise the still-open
+failure that refused the pass. For rows still labelled `different` at the end it
+fills the live-only `LocalTestEvidence.environment_differences` with
+`(receipt, earlier receipt, line)`, so the reported names always explain the
+label. No branch reads that field to decide a verdict.
 
-The snapshot keeps the sorted prefix of at most 64 complete names and 8192
-UTF-8 bytes, without values, value digests or partner identities. It describes
-the latest successfully decoded mismatch, not a complete per-partner history.
-Its private in-process accessor is for trusted debugging and tests only. The
-holder lives only as long as the live identity: observation projections, broker
-frames and catalogs, journals, bounded evidence, logs and prompts never carry
-it, and restart reconstruction cannot recover it. Verdicts, exclusions and
-failure supersession authority remain unchanged.
+`describe_environment_difference` in `environment_addition.py` is a pure
+formatter over the two canonical byte strings. It lists at most 16 names in at
+most 1024 bytes and never a value; names that are not plain identifiers are only
+counted, and malformed bytes give a line without names.
+
+The line has two consumers, both local stderr:
+
+- The broker reconciles the finished run with the journal and with the live rows
+  of earlier turns (`prior_observations`, which never enter the journal or the
+  selectable catalog) and sends the line as the optional
+  `environment_difference` result field. `run-tests` prints it. Any error omits
+  the field and leaves the run unchanged.
+- `Runner.render_local_test_evidence` prints it to the orchestrator's stderr,
+  once per pair of receipts.
+
+Observation projections, catalogs, journals, bounded evidence, round metadata,
+prompts and public comments never carry these names, and a restart cannot
+recover them. Verdicts, exclusions and supersession authority are unchanged.
 
 ## Exact reruns and supersession diagnostics (#1999)
 

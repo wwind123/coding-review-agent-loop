@@ -6104,6 +6104,40 @@ def test_fixture_cli_launch_failed_after_clean_phases_exits_one(tmp_path, monkey
     assert all("fixture.py" not in json.dumps(item) for item in health)
 
 
+@pytest.mark.parametrize("line", ["", "environment differs from earlier run r0; variable name(s): SOME_NAME"])
+@pytest.mark.parametrize("path", ["plain", "fixture", "rerun"])
+def test_run_tests_prints_the_environment_difference_on_every_broker_path_2280(
+    tmp_path, monkeypatch, capsys, path, line
+):
+    import coding_review_agent_loop.cli as cli_module
+    from coding_review_agent_loop.local_test_evidence import BrokerRunResult
+
+    clean = fx_evidence.FixtureRecord(
+        path="fixture.py", digest="100755:" + "a" * 40, setup_status=0, teardown_status=0, cleanup="confirmed",
+    ).to_dict()
+
+    class Broker:
+        def run(self, *args, **kwargs):
+            return BrokerRunResult(
+                receipt_id="r1", execution_ref="e", outcome="passed", returncode=0, elapsed_seconds=1.0,
+                wrapper_bootstrap="verified", inner_exec="started", suite_start="verified",
+                fixture=clean if path == "fixture" else None, rerun_of="r0" if path == "rerun" else None,
+                environment_difference=line,
+            )
+
+    monkeypatch.setattr(cli_module, "broker_client_from_environment", lambda: Broker())
+    monkeypatch.chdir(tmp_path)
+    inner = ["--", sys.executable, "-m", "pytest"]
+    tail = {"plain": inner, "fixture": ["--fixture", "fixture.py", *inner], "rerun": ["--rerun", "r0"]}[path]
+    assert main(["run-tests", "--timeout-seconds", "60", "--memory-dir", str(tmp_path / "memory"), *tail]) == 0
+    captured = capsys.readouterr()
+    assert captured.err.count("environment differs") == (1 if line else 0)
+    if line:
+        assert f"agent-loop: {line}\n" in captured.err
+        assert captured.err.index("observation receipt: r1") < captured.err.index(line)
+    assert "SOME_NAME" not in captured.out
+
+
 def test_fixture_cli_rejects_preflight_and_an_empty_inner_command(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
     assert main(["run-tests", "--preflight", "--fixture", "fixture.py"]) == 2
