@@ -2057,6 +2057,11 @@ def _run_1388_acknowledgement_round(tmp_path, monkeypatch, *, recorded_history):
                 state="blocking", summary="Fix.", blocking_items=["Fix the bug."],
                 human_requirements_resolved=True,
             ),
+            # Unmarked, also when asked again in the same turn (#2281).
+            structured_pr_review(
+                state="approved", summary="Fixed.",
+                prior_item_dispositions=[{"item_id": "item-1", "disposition": "resolved"}],
+            ),
             structured_pr_review(
                 state="approved", summary="Fixed.",
                 prior_item_dispositions=[{"item_id": "item-1", "disposition": "resolved"}],
@@ -2075,7 +2080,7 @@ def _run_1388_acknowledgement_round(tmp_path, monkeypatch, *, recorded_history):
         claude_outputs=[ack_markdown, ack_markdown, resolved_claim],
     )
     runner.codex_outputs = [
-        _with_code_classification(output, (first,) if index < 2 else (first, second))
+        _with_code_classification(output, (first,) if index < 3 else (first, second))
         for index, output in enumerate(runner.codex_outputs)
     ]
     runner.pr_payload["headRefName"] = "feature/x"

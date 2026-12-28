@@ -165,6 +165,42 @@ def release_revalidation(evidence_boundary, resumed_round):
     )
 
 
+def missing_acknowledgement_reviewers(
+    records: Sequence[PostedRoundRecord], round_number: int
+) -> tuple[int, tuple[str, ...]] | None:
+    """The round and reviewers whose approvals lacked the marker (#2281), or ``None``.
+
+    Read from posted records only, so a live next round and a restart agree:
+    the latest acknowledgement-failure summary of this or the previous round,
+    and the reviewers whose latest review before it in that round is an
+    unmarked approval.  A later marked or blocking review drops the reviewer.
+    """
+    from .review_scope import is_complete_code_review
+    from .round_state import _is_acknowledgement_failure_boundary
+
+    boundary = next((
+        record for record in reversed(records)
+        if _is_acknowledgement_failure_boundary(record.metadata)
+        and record.metadata.round_number in {round_number - 1, round_number}
+    ), None)
+    if boundary is None:
+        return None
+    failed_round = boundary.metadata.round_number
+    unmarked: dict[str, bool] = {}
+    for record in records:
+        metadata = record.metadata
+        if not is_complete_code_review(metadata):
+            continue
+        missing = metadata.state == "approved" and not human_requirements_resolved(record.body)
+        if record.index < boundary.index:
+            if metadata.round_number == failed_round:
+                unmarked[metadata.agent] = missing
+        elif not missing:
+            unmarked.pop(metadata.agent, None)
+    names = tuple(name for name, missing in unmarked.items() if missing)
+    return (failed_round, names) if names else None
+
+
 def recovery_skips_reviewers(current_resume, broken_freeze_head, checkpoint):
     """Re-evaluate recovery after checkpoint identity validation, before launch."""
     from .unresolved_items import _is_evidence_obligation

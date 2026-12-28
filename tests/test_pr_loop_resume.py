@@ -1179,10 +1179,11 @@ def test_ack_legacy_resume_board_clearance_without_coder_ack(tmp_path, monkeypat
         )],
         pr_payload=ack_pr_payload(history), advance_pr_head_on_coder_followup=False,
     )
+    # An unmarked approval is asked once more in the same turn (#2281).
     runner.gemini_outputs = [
         _with_code_classification(output, _parse_pr_human_requirements(runner.pr_payload))
         for output in runner.gemini_outputs
-    ]
+    ] * (1 if complete_board else 2)
     config = make_config(tmp_path, reviewer=("codex", "gemini"), max_rounds=2)
     with pytest.raises(AgentLoopError, match="blocking issues after round 2"):
         run_pr_loop(runner, pr_number=77, config=config)
@@ -1352,7 +1353,8 @@ def _classification_failed_round(tmp_path, *, codex_state="approved", codex_bloc
     published = _evidence_review(state=codex_state, blocking=list(codex_blocking))
     bad = _classified_review([_association(rid, "mixed", leftover="Fix retries.") for rid in rids],
                              state=codex_state, blocking=list(codex_blocking))
-    runner.codex_outputs = [published, bad, bad]
+    # An unmarked approval is asked once more before publication (#2281).
+    runner.codex_outputs = [published] * (2 if codex_state == "approved" else 1) + [bad, bad]
     runner.gemini_outputs = [_classified_review([_association(rid, "code") for rid in rids],
                                                 reviewer="Google Gemini", hr=True)]
     with pytest.raises(AgentLoopError, match="the reviewer did not supply requirement_evidence"):

@@ -751,7 +751,7 @@ def _ack_pr_resume_run(tmp_path, monkeypatch, *, acknowledged, parallel):
     )
     from pr_loop_test_helpers import _with_code_classification
     review = _with_code_classification(review, [requirement])
-    runner = FakeRunner(codex_outputs=[review] * 3)
+    runner = FakeRunner(codex_outputs=[review] * 4)
     config = make_config(
         tmp_path, reviewer="codex", max_rounds=1, review_parallel=parallel,
         agent_max_retries=0, agent_retry_backoff_seconds=0,
@@ -837,7 +837,8 @@ def test_resumed_unacknowledged_classified_pr_review_is_never_resumed_by_classif
     # stale source.
     run = _ack_pr_resume_run(tmp_path, monkeypatch, acknowledged=False, parallel=parallel)
     if not parallel:
-        assert run.reinvoked == 1
+        # One re-run plus its single acknowledgement question (#2281).
+        assert run.reinvoked == 2
         return
     assert run.reinvoked == 0
     assert "round 2" in str(run.outcome)  # the --max-rounds stop after the closure names round 2

@@ -82,7 +82,8 @@ def test_pr_loop_reinjects_blocking_item_when_human_requirement_marker_missing(t
             "reviews": [],
         },
     )
-    runner.codex_outputs[0] = _code_requirement_review(runner.pr_payload)
+    # Unmarked, also when asked again in the same turn (#2281).
+    runner.codex_outputs[:1] = [_code_requirement_review(runner.pr_payload)] * 2
     config = make_config(
         tmp_path,
         auto_merge=True,
@@ -140,7 +141,8 @@ def test_pr_loop_recovers_when_second_reviewer_includes_human_requirement_marker
         ],
         pr_payload=pr_payload,
     )
-    runner.codex_outputs[0] = _code_requirement_review(runner.pr_payload)
+    # Unmarked, also when asked again in the same turn (#2281).
+    runner.codex_outputs[:1] = [_code_requirement_review(runner.pr_payload)] * 2
     config = make_config(tmp_path, max_rounds=2)
 
     assert run_pr_loop(runner, pr_number=77, config=config) == 0
@@ -955,7 +957,7 @@ def test_ack_exhausted_repair_upserts_dedicated_durable_item_and_coder_clears(tm
     requirement_id = _parse_pr_human_requirements(ack_pr_payload())[0].requirement_id
     runner = FakeRunner(
         pr_payload=ack_pr_payload(),
-        codex_outputs=[_code_requirement_review(), _code_requirement_review(), _code_requirement_review(human_requirements_resolved=True)],
+        codex_outputs=[*[_code_requirement_review()] * 4, _code_requirement_review(human_requirements_resolved=True)],
         claude_outputs=[structured_coder_followup(human_requirement_ids=[requirement_id])] * 2,
     )
     clears = []
@@ -983,7 +985,7 @@ def test_ack_resume_coder_clearance_then_fresh_missing_reviewer_reraises(tmp_pat
     from acknowledgement_helpers import ack_resume_history
     runner = FakeRunner(
         pr_payload=ack_pr_payload(ack_resume_history(promoted=True, coder_ack=True, unrelated=False)),
-        gemini_outputs=[_code_requirement_review(reviewer="Google Gemini")],
+        gemini_outputs=[_code_requirement_review(reviewer="Google Gemini")] * 2,
     )
     with pytest.raises(AgentLoopError, match="blocking issues after round 2"):
         run_pr_loop(runner, pr_number=77, config=make_config(tmp_path, reviewer=("codex", "gemini"), max_rounds=2))
@@ -1007,7 +1009,7 @@ def test_ack_failure_boundary_resumes_round_ledger_and_numbering(tmp_path, monke
                durable_record(prior, round_number=round_number)]
     runner = FakeRunner(pr_payload=ack_pr_payload(history), codex_outputs=[_code_requirement_review(
         prior_item_dispositions=[{"item_id": "item-7", "disposition": "future", "note": "Keep deferred."}],
-    )])
+    )] * 2)
     with pytest.raises(AgentLoopError, match=f"blocking issues after round {round_number}"):
         run_pr_loop(runner, pr_number=77, config=make_config(tmp_path, max_rounds=round_number))
     comments = [IssueComment(author="bot", created_at=None, body=c["body"])
@@ -1029,8 +1031,8 @@ def test_ack_failure_parallel_restart_reruns_board_and_clears(tmp_path, monkeypa
     """The reopened pass can read old publications and still launch a fresh board."""
     runner = FakeRunner(
         pr_payload=ack_pr_payload(),
-        codex_outputs=[_code_requirement_review(human_requirements_resolved=False)],
-        gemini_outputs=[_code_requirement_review(reviewer="Google Gemini")],
+        codex_outputs=[_code_requirement_review(human_requirements_resolved=False)] * 2,
+        gemini_outputs=[_code_requirement_review(reviewer="Google Gemini")] * 2,
     )
     config = make_config(
         tmp_path, reviewer=("codex", "gemini"), review_parallel=True,
@@ -1199,7 +1201,7 @@ def test_unsettled_signed_routing_stops_before_coder(tmp_path, capsys, mode, fau
     runner.pr_payload["comments"].append(_signed("A human must accept the policy. Also fix retries.", 1))
     rid = _parse_pr_human_requirements(runner.pr_payload)[0].requirement_id
     if fault == "absent":
-        runner.codex_outputs = [_evidence_review(), _evidence_review()]
+        runner.codex_outputs = [_evidence_review()] * 3
         reviewers = "codex"
     else:
         # Publish the requester's pending human evidence before another seat
@@ -1208,7 +1210,7 @@ def test_unsettled_signed_routing_stops_before_coder(tmp_path, capsys, mode, fau
         second = _association(rid, "code")
         runner.codex_outputs = [_classified_review([first], evidence=[_EVIDENCE_TEXT], state="approved")]
         disagreeing = _classified_review([second], reviewer="Google Gemini", state="approved")
-        runner.gemini_outputs = [disagreeing, disagreeing]
+        runner.gemini_outputs = [disagreeing] * 3
         reviewers = ("codex", "gemini")
     config = make_config(tmp_path, pr_review_context_mode=mode, reviewer=reviewers, review_parallel=False)
     with pytest.raises(HumanDecisionRequiredError, match="classification remained"):
@@ -1529,7 +1531,7 @@ def test_live_coder_ack_placement_ledger_is_placement_independent(tmp_path, monk
     )
     runner = FakeRunner(
         pr_payload=ack_pr_payload(),
-        codex_outputs=[_code_requirement_review(), _code_requirement_review(), _code_requirement_review(human_requirements_resolved=True)],
+        codex_outputs=[*[_code_requirement_review()] * 4, _code_requirement_review(human_requirements_resolved=True)],
         claude_outputs=[coder_output] * 2,
     )
     after_coder = []
@@ -1599,7 +1601,7 @@ def test_valid_ack_forced_into_synthesis_keeps_the_ack_open_in_loop_and_resume(t
     valid_ack = structured_coder_followup(human_requirement_ids=[requirement_id])
     runner = FakeRunner(
         pr_payload=ack_pr_payload(),
-        codex_outputs=[_code_requirement_review()],  # round 1 opens the obligation; then interrupted
+        codex_outputs=[_code_requirement_review()] * 2,  # round 1 (asked twice) opens the obligation; then interrupted
         claude_outputs=[valid_ack],
     )
     real_fits = budget.round_comment_fits
@@ -1722,7 +1724,7 @@ def test_unresolved_code_role_requirement_still_requires_marker(tmp_path, varian
     if variant == "code-plus-human-only":
         entries.insert(0, _association(requirements[0].requirement_id, "human-only", request=_EVIDENCE_TEXT))
         evidence = [_EVIDENCE_TEXT]
-    runner.codex_outputs = [_classified_review(entries, state="approved", evidence=evidence)]
+    runner.codex_outputs = [_classified_review(entries, state="approved", evidence=evidence)] * 2
     config = make_config(tmp_path, auto_merge=True, max_rounds=1)
     with pytest.raises(AgentLoopError, match="blocking issues after round 1") as error:
         run_pr_loop(runner, pr_number=77, config=config)
@@ -1823,7 +1825,7 @@ def test_advisory_mode_keeps_whole_set_acknowledgement_obligation(tmp_path):
     runner.pr_payload["comments"].append(_signed(_HUMAN_ONLY_TEXT, 1))
     rid = _parse_pr_human_requirements(runner.pr_payload)[0].requirement_id
     runner.codex_outputs = [_classified_review([_association(rid, "human-only", request=_EVIDENCE_TEXT)],
-        state="approved", evidence=[_EVIDENCE_TEXT])]
+        state="approved", evidence=[_EVIDENCE_TEXT])] * 2
     config = make_config(tmp_path, pr_human_evidence="advisory", max_rounds=1)
     with pytest.raises(AgentLoopError, match="blocking issues after round 1"):
         run_pr_loop(runner, pr_number=77, config=config)

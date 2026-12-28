@@ -1602,12 +1602,13 @@ def test_staged_unacknowledged_human_requirement_remains_blocking_after_panel_se
     patch_attr_in(monkeypatch, (pr_loop_support, pr_loop, issue_implementation, issue_loop, issue_recovery, plan_execution,), "get_observed_pr_review_context", context_with_requirement)
     runner = FakeRunner(
         codex_outputs=[_staged_review(reviewer="OpenAI Codex", resolved=True)],
-        # Gemini approves without acknowledging the signed requirement.
-        gemini_outputs=[_staged_review(reviewer="Google Gemini")],
+        # Gemini approves without acknowledging the signed requirement, also
+        # when asked again in the same turn (#2281).
+        gemini_outputs=[_staged_review(reviewer="Google Gemini")] * 2,
         antigravity_outputs=[_staged_review(reviewer="Antigravity", resolved=True)],
     )
     from pr_loop_test_helpers import _with_code_classification
-    runner.gemini_outputs[0] = _with_code_classification(runner.gemini_outputs[0], [requirement])
+    runner.gemini_outputs = [_with_code_classification(output, [requirement]) for output in runner.gemini_outputs]
     config = _staged_config(tmp_path, max_rounds=2, auto_merge=True)
     monkeypatch.setattr(
         pr_loop_support, "merge_pr", lambda *args, **kwargs: pytest.fail("merged with an unacknowledged requirement")
@@ -1616,7 +1617,7 @@ def test_staged_unacknowledged_human_requirement_remains_blocking_after_panel_se
     with pytest.raises(AgentLoopError, match=r"blocking issues after round 2.*item-human-requirements-acknowledgement"):
         run_pr_loop(runner, pr_number=77, config=config)
 
-    assert _agent_sequence(runner)[:3] == ["codex", "gemini", "agy"]
+    assert _agent_sequence(runner)[:4] == ["codex", "gemini", "gemini", "agy"]
     assert any("phase: secondary-audit" in comment for comment in runner.comments)
     assert not any(command[:3] == ["gh", "pr", "merge"] for command, _cwd in runner.commands)
 
