@@ -37,6 +37,7 @@ from coding_review_agent_loop.local_test_evidence import (
     reconcile_test_observations,
     redact_test_command,
 )
+from coding_review_agent_loop.environment_addition import describe_environment_difference
 from coding_review_agent_loop.containment import open_confined_cwd
 from coding_review_agent_loop.runner import Runner
 import coding_review_agent_loop.local_test_evidence as evidence_module
@@ -7309,43 +7310,48 @@ def test_scratch_display_does_not_grant_evidence_or_hide_failure(tmp_path, monke
     assert ('audit' in evidence.authoritative_failures) == (outcome == 'failed')
 
 
+def _difference_line(current, earlier, receipt="earlier-receipt"):
+    return describe_environment_difference(
+        current.canonical_bytes, earlier.canonical_bytes, receipt, safe_text=evidence_module._safe_text,
+    )
+
+
+def _named(line):
+    return line.split("variable name(s): ")[1].split(" (+")[0].split(";")[0].split(", ")
+
+
 @pytest.mark.parametrize("entry", ["direct", "registry", "helper"])
-def test_difference_names_comparison_paths_and_lifecycle(entry):
+def test_difference_names_comparison_paths_and_verdicts(entry):
     registry = EnvironmentIdentityRegistry()
     left = registry.capture({"CHANGED": "秘密", "REMOVED": "", "SAME": "stable"})
     right = registry.capture({"CHANGED": "new-secret", "ADDED": "雪", "SAME": "stable"})
-    # Seed the argument independently to make receiver-only ownership observable.
-    right.compare(registry.capture({"ARGUMENT_SEED": "private"}))
-    argument_snapshot = right._differing_names_snapshot()
     compare = {
         "direct": lambda a, b: a.compare(b) if a is not None else "unknown",
         "registry": registry.compare,
         "helper": evidence_module.compare_environment_identities,
     }[entry]
     assert compare(left, right) == "different"
-    expected = ("ADDED", "CHANGED", "REMOVED")
-    assert left._differing_names_snapshot() == expected
-    assert right._differing_names_snapshot() == argument_snapshot
+    line = _difference_line(left, right)
+    assert _named(line) == ["ADDED", "CHANGED", "REMOVED"]
+    assert "earlier-receipt" in line and "more not shown" not in line
+    assert not any(value in line for value in ("秘密", "new-secret", "雪", "stable"))
     same = registry.capture({"SAME": "stable", "REMOVED": "", "CHANGED": "秘密"})
     foreign = EnvironmentIdentityRegistry().capture({"OTHER": "x"})
     malformed = evidence_module.EnvironmentIdentity(left.process_token, b"\x00")
     for partner, verdict in [(same, "equivalent"), (None, "unknown"),
                              (foreign, "unknown"), (malformed, "different")]:
         assert compare(left, partner) == verdict
-        assert left._differing_names_snapshot() == expected
-        if partner is not None:
-            assert partner._differing_names_snapshot() == ()
+    assert "names are unavailable" in _difference_line(left, malformed)
     assert compare(None, left) == "unknown"
-    assert left._differing_names_snapshot() == expected
     fresh = registry.capture({})
     assert compare(fresh, registry.capture({})) == "equivalent"
     assert compare(fresh, None) == "unknown"
     assert compare(None, fresh) == "unknown"
     assert compare(fresh, foreign) == "unknown"
-    assert fresh._differing_names_snapshot() == ()
-    assert compare(left, registry.capture({"CHANGED": "秘密", "REMOVED": "", "SAME": "new"})) == "different"
-    assert left._differing_names_snapshot() == ("SAME",)
-    # The holder is excluded from the dataclass's existing equality contract.
+    changed = registry.capture({"CHANGED": "秘密", "REMOVED": "", "SAME": "new"})
+    assert compare(left, changed) == "different"
+    assert _named(_difference_line(left, changed)) == ["SAME"]
+    # Canonical bytes are excluded from the dataclass's existing equality contract.
     assert left == evidence_module.EnvironmentIdentity(left.process_token, b"unrelated")
 
 
@@ -7354,54 +7360,24 @@ def test_difference_names_exclusions_and_canonical_semantics():
     left = registry.capture({"KEEP": "x", **{name: "a" for name in ENVIRONMENT_EXCLUSIONS}})
     right = registry.capture({"KEEP": "x", **{name: "b" for name in ENVIRONMENT_EXCLUSIONS}})
     assert registry.compare(left, right) == "equivalent"
-    assert left._differing_names_snapshot() == ()
     lookalikes = {name + "_SUFFIX": "changed" for name in ENVIRONMENT_EXCLUSIONS}
-    assert left.compare(registry.capture({"KEEP": "x", **lookalikes})) == "different"
-    assert left._differing_names_snapshot() == tuple(sorted(lookalikes))[:64]
+    other = registry.capture({"KEEP": "x", **lookalikes})
+    assert left.compare(other) == "different"
+    assert _named(_difference_line(left, other)) == sorted(lookalikes)[:16]
     for insensitive in (False, True):
         a = evidence_module.EnvironmentIdentity("process:a", canonical_environment_bytes(
             {"Path": "x", "Z": "same"}, case_insensitive=insensitive))
         b = evidence_module.EnvironmentIdentity("process:b", canonical_environment_bytes(
             {"Z": "same", "PATH": "x"}, case_insensitive=insensitive))
         assert a.compare(b) == "different"
-        assert a._differing_names_snapshot() == ("PATH", "Path")
+        assert _named(_difference_line(a, b)) == ["PATH", "Path"]
     with pytest.raises(Exception, match="case-colliding"):
         canonical_environment_bytes({"Path": "x", "PATH": "x"}, case_insensitive=True)
 
 
-@pytest.mark.parametrize("names, expected_count", [
-    ([f"NAME_{i:03d}" for i in range(100)], 64),
-    ([f"{i:03d}" + "雪" * 1000 for i in range(5)], 2),
-    (["A" * 8193, "Z"], 0),
-])
-def test_difference_names_bounds_and_concurrent_replacement(names, expected_count):
-    from concurrent.futures import ThreadPoolExecutor
-
-    registry = EnvironmentIdentityRegistry()
-    receiver = registry.capture({})
-    partners = [registry.capture({prefix + name: "secret" for name in names})
-                for prefix in ("", "X")]
-    expected = []
-    for partner in partners:
-        assert receiver.compare(partner) == "different"
-        snapshot = receiver._differing_names_snapshot()
-        assert len(snapshot) == expected_count
-        assert sum(len(name.encode("utf-8")) for name in snapshot) <= 8192
-        expected.append(snapshot)
-    def update(index):
-        assert receiver.compare(partners[index % 2]) == "different"
-        assert receiver._differing_names_snapshot() in expected
-    with ThreadPoolExecutor(max_workers=6) as pool:
-        list(pool.map(update, range(100)))
-    # A known last replacement wins after all concurrent writers complete.
-    receiver.compare(partners[0])
-    assert receiver._differing_names_snapshot() == expected[0]
-    assert all(partner._differing_names_snapshot() == () for partner in partners)
-
-
 @pytest.mark.parametrize("use_registry", [False, True])
 @pytest.mark.parametrize("last_partner", ["equivalent", "unknown"])
-def test_difference_names_reconciliation_retains_failure_and_snapshot(use_registry, last_partner):
+def test_difference_names_reconciliation_retains_failure_and_explains_the_label(use_registry, last_partner):
     registry = EnvironmentIdentityRegistry()
     def row(outcome, minute, receipt, value):
         return _observation(outcome=outcome, timestamp=f"2026-09-10T10:0{minute}:00+00:00",
@@ -7417,17 +7393,50 @@ def test_difference_names_reconciliation_retains_failure_and_snapshot(use_regist
         evidence = reconcile_test_observations([failure, other_failure, passing], registry=selected)
         assert "failure-a" in evidence.authoritative_failures
         assert evidence.observations[0].superseded_by is None
-        assert passing.environment_identity._differing_names_snapshot() == ("PRIVATE_MISMATCH_NAME",)
-        assert failure.environment_identity._differing_names_snapshot() == ()
+        assert evidence.observations[2].environment_state == "different"
+        # The nearest earlier row does not differ; the open failure does.
+        lines = {(later, earlier): line for later, earlier, line in evidence.environment_differences}
+        assert _named(lines["passing", "failure-a"]) == ["PRIVATE_MISMATCH_NAME"]
+        assert set(lines) == {("passing", "failure-a")} | (
+            {("failure-b", "failure-a")} if last_partner == "equivalent" else set()
+        )
         if last_partner == "equivalent":
             assert evidence.observations[1].superseded_by == "passing"
-        text = bounded_evidence_for_round(evidence)
+        text = bounded_evidence_for_round(evidence) + repr(evidence) + json.dumps(evidence.to_dict())
         assert "PRIVATE_MISMATCH_NAME" not in text
-        assert "secret-a" not in text and "secret-b" not in text
-    # Reusing the passing identity in the annotation loop with an equivalent
-    # or unknown predecessor must also preserve its latest mismatch.
-    reconcile_test_observations([other_failure, passing], registry=selected)
-    assert passing.environment_identity._differing_names_snapshot() == ("PRIVATE_MISMATCH_NAME",)
+        assert not any(secret in text + repr(lines) for secret in ("secret-a", "secret-b"))
+    # An equivalent or unknown predecessor alone reports no names.
+    assert reconcile_test_observations([other_failure, passing], registry=selected).environment_differences == ()
+
+
+def test_runner_logs_differing_names_once_and_a_restart_has_none_2280(tmp_path, capsys):
+    from coding_review_agent_loop.runner import Runner
+
+    runner = Runner()
+    rows = [
+        _observation(
+            outcome="passed", timestamp=f"2026-12-28T10:0{index}:00+00:00", receipt_id=f"run-{index}",
+            registry=runner._environment_registry, environment={"LOGGED_NAME": f"private-value-{index}"},
+        )
+        for index in range(2)
+    ]
+    runner._local_test_observations.extend(rows)
+    rendered = [runner.render_local_test_evidence(cwd=tmp_path) for _ in range(2)]
+    captured = capsys.readouterr()
+    logged = [line for line in captured.err.splitlines() if "LOGGED_NAME" in line]
+    assert len(logged) == 1 and "run-1" in logged[0] and "run-0" in logged[0]
+    assert "LOGGED_NAME" not in captured.out + "".join(rendered)
+    assert "private-value" not in captured.out + captured.err + "".join(rendered)
+    assert ENVIRONMENT_DIFFERS_CAVEAT in rendered[0]
+
+    # A new process restores the label's caveat but neither identity nor names.
+    fresh = Runner()
+    again = fresh.render_local_test_evidence(cwd=tmp_path, prior_local_test_evidence=rendered[0])
+    evidence = fresh.last_reconciled_local_test_evidence
+    assert evidence.environment_differences == ()
+    assert [row.environment_state for row in evidence.observations] == ["identity-unknown"] * 2
+    assert ENVIRONMENT_DIFFERS_CAVEAT in again and "LOGGED_NAME" not in again
+    assert "environment differs from earlier run" not in capsys.readouterr().err
 
 
 def test_difference_names_broker_projection_and_restart_privacy(tmp_path, capsys, caplog):
@@ -7446,14 +7455,17 @@ def test_difference_names_broker_projection_and_restart_privacy(tmp_path, capsys
                 timeout_seconds=5, cwd=tmp_path))
         rows = server.snapshot_journal()
         evidence = reconcile_test_observations(rows, registry=registry)
-        assert rows[1].environment_identity._differing_names_snapshot() == (sentinel,)
+        assert results[0].environment_difference == ""
+        assert sentinel in results[1].environment_difference
+        assert results[0].receipt_id in results[1].environment_difference
+        assert not any(secret in results[1].environment_difference for secret in secrets)
         encoded = _persist(rows, registry=registry)
         restored = _restore(encoded)
         assert all(row.environment_identity is None for row in restored)
         assert all(row.environment_state == "identity-unknown" for row in restored)
         fresh = EnvironmentIdentityRegistry()
-        assert fresh.capture({sentinel: secrets[0]})._differing_names_snapshot() == ()
         restored_evidence = reconcile_test_observations(restored, registry=fresh)
+        assert restored_evidence.environment_differences == ()
         external = repr((rows, results, server.live_execution_catalog(),
                          [row.to_dict() for row in rows], evidence.to_dict(),
                          bounded_evidence_for_round(evidence), encoded, restored_evidence.to_dict()))

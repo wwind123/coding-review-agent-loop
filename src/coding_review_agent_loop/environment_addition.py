@@ -17,7 +17,7 @@ import re
 import struct
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 
 # Mirrors ``_MAX_OUTCOME_DIGESTS`` in ``pytest_plugin/_agent_loop_worker_cap.py``.
@@ -41,6 +41,12 @@ ADDED_ENVIRONMENT_CAVEAT_PREFIX = "superseded by a run with added environment va
 _NAME = r"[A-Za-z_][A-Za-z0-9_]*"
 _NAME_RE = re.compile(_NAME)
 _CAVEAT_RE = re.compile(re.escape(ADDED_ENVIRONMENT_CAVEAT_PREFIX) + rf"(?P<names>{_NAME}(?:, {_NAME})*)")
+
+# Issue #2280: bounds of the names-only line about two differing environments.
+MAX_DIFFERENCE_NAMES = 16
+MAX_DIFFERENCE_LINE_BYTES = 1024
+# Optional field of the broker's result frame that carries the line.
+BROKER_ENVIRONMENT_DIFFERENCE_FIELD = "environment_difference"
 
 MISSING_VARIABLE_RULE = (
     "An exact rerun replays the recorded environment, so it cannot clear a failure caused by a "
@@ -141,20 +147,70 @@ def parse_canonical_environment(raw: bytes) -> dict[str, bytes]:
     return result
 
 
-def _environment_difference_names(left: bytes, right: bytes) -> tuple[str, ...]:
-    """Bounded, names-only diagnostic; never input to a supersession decision."""
-    before, after = parse_canonical_environment(left), parse_canonical_environment(right)
-    names = []
-    total = 0
-    for name in sorted(before.keys() | after.keys()):
-        if before.get(name) == after.get(name):
-            continue
-        size = len(name.encode("utf-8"))
-        if len(names) == 64 or total + size > 8192:
+def describe_environment_difference(
+    current: bytes, earlier: bytes, earlier_receipt: str | None, *, safe_text: Callable[[str], str]
+) -> str:
+    """One bounded, names-only line for two differing environments (issue #2280).
+
+    A diagnostic for local stderr only; never input to a verdict, never raises
+    on malformed bytes, and never carries a value.  A name that is not a plain
+    identifier, or that would not survive ``safe_text``, is only counted.
+    """
+    head = (
+        f"environment differs from earlier run {safe_text(earlier_receipt or 'without a receipt')} "
+        "of the same command; "
+    )
+    tail = "; values are never shown"
+    try:
+        before, after = parse_canonical_environment(earlier), parse_canonical_environment(current)
+    except (ValueError, struct.error):
+        return f"{head}the variable names are unavailable"
+    differing = [
+        name for name in sorted(before.keys() | after.keys()) if before.get(name) != after.get(name)
+    ]
+
+    def render(names: list[str]) -> str:
+        hidden = len(differing) - len(names)
+        listed = ", ".join(names) or "none can be shown"
+        return f"{head}variable name(s): {listed}{f' (+{hidden} more not shown)' if hidden else ''}{tail}"
+
+    shown: list[str] = []
+    for name in differing:
+        if len(shown) == MAX_DIFFERENCE_NAMES:
             break
-        names.append(name)
-        total += size
-    return tuple(names)
+        if (
+            _NAME_RE.fullmatch(name) and safe_text(name) == name
+            and len(render([*shown, name]).encode("utf-8")) <= MAX_DIFFERENCE_LINE_BYTES
+        ):
+            shown.append(name)
+    return render(shown)
+
+
+def environment_difference_records(
+    rows: Sequence[Any], partners: Mapping[int, int], *, safe_text: Callable[[str], str]
+) -> tuple[tuple[str, str, str], ...]:
+    """``(receipt, earlier receipt, line)`` per row still labelled ``different``.
+
+    ``partners`` maps a row index to the earlier row whose comparison set its
+    label, so the names always explain that label.
+    """
+    return tuple(
+        (rows[index].receipt_id or "", rows[earlier].receipt_id or "", describe_environment_difference(
+            rows[index].environment_identity.canonical_bytes,
+            rows[earlier].environment_identity.canonical_bytes,
+            rows[earlier].receipt_id, safe_text=safe_text,
+        ))
+        for index, earlier in sorted(partners.items())
+        if rows[index].environment_state == "different"
+    )
+
+
+def decode_environment_difference(
+    response: Mapping[str, object], *, safe_text: Callable[[str, int], str]
+) -> str:
+    """The client's view of the broker's optional line; empty from an older broker."""
+    value = response.get(BROKER_ENVIRONMENT_DIFFERENCE_FIELD)
+    return safe_text(value, MAX_DIFFERENCE_LINE_BYTES) if isinstance(value, str) else ""
 
 
 def added_variable_names(failure: bytes, passing: bytes) -> tuple[str, ...] | None:

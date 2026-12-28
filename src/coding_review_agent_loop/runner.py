@@ -1978,6 +1978,8 @@ class Runner:
         # bounded string stays the display and persistence projection.
         self.last_reconciled_local_test_evidence: LocalTestEvidence | None = None
         self._environment_registry = EnvironmentIdentityRegistry()
+        # Issue #2280: (receipt, earlier receipt) pairs already in the run log.
+        self._environment_differences_logged: set[tuple[str, str]] = set()
         # Issue #1999: one private rerun catalog per invocation, shared by
         # every per-turn broker so a failure recorded in one coder turn can
         # be replayed exactly in the next.  Memory only; never persisted.
@@ -2145,6 +2147,8 @@ class Runner:
                 fixture_foreign_scopes=getattr(self, "fixture_foreign_scopes", ()),
                 # Issue #1999: the runner-owned catalog, never client input.
                 rerun_catalog=getattr(self, "rerun_catalog", None),
+                # Issue #2280: a run can differ from one in an earlier turn.
+                prior_observations=self.local_test_observations(),
             ).start()
         except (OSError, ValueError, AgentLoopError) as exc:
             # Broker setup is infrastructure telemetry. A coder can still use
@@ -2263,6 +2267,7 @@ class Runner:
             return None
         evidence = self._reconcile_cumulative(observations, current_head, cwd, legacy_tests_run)
         self.last_reconciled_local_test_evidence = evidence
+        self._log_environment_differences(evidence)
         protected = {
             item.receipt_id for item in frozen
             if any(row.receipt_id == item.receipt_id
@@ -2270,6 +2275,14 @@ class Runner:
                    and row.provenance == "parent-observed" for row in evidence.observations)
         }
         return bounded_evidence_for_round(evidence, protected_receipt_ids=protected)
+
+    def _log_environment_differences(self, evidence: LocalTestEvidence) -> None:
+        """Name differing variables on the orchestrator's stderr, once per pair (#2280)."""
+        for receipt, earlier, line in evidence.environment_differences:
+            if (receipt, earlier) in self._environment_differences_logged:
+                continue
+            self._environment_differences_logged.add((receipt, earlier))
+            print(f"agent-loop: test run {receipt}: {line}", file=sys.stderr, flush=True)
 
     @staticmethod
     def _merge_prior_observations(

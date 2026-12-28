@@ -38,7 +38,9 @@ from .environment_addition import (
     ADDITION_REASONS,
     MISSING_VARIABLE_RULE,
     TestOutcomes,
-    _environment_difference_names,
+    BROKER_ENVIRONMENT_DIFFERENCE_FIELD,
+    decode_environment_difference,
+    environment_difference_records,
     judge_different_environment,
     refused_on_environment_or_tests,
     refused_on_observed_difference,
@@ -311,47 +313,18 @@ class TreeAttribution:
         }
 
 
-class _EnvironmentDifference:
-    """Latest names-only snapshot, never part of an evidence projection."""
-
-    def __init__(self) -> None:
-        self._lock = Lock()
-        self._names: tuple[str, ...] = ()
-
-    def replace(self, names: tuple[str, ...]) -> None:
-        with self._lock:
-            self._names = names
-
-    def snapshot(self) -> tuple[str, ...]:
-        with self._lock:
-            return self._names
-
-
 @dataclass(frozen=True)
 class EnvironmentIdentity:
     """An in-memory identity; ``canonical_bytes`` is never serialized."""
 
     process_token: str
     canonical_bytes: bytes = field(repr=False, compare=False)
-    _difference: _EnvironmentDifference = field(
-        default_factory=_EnvironmentDifference, init=False, repr=False, compare=False
-    )
-
-    def _differing_names_snapshot(self) -> tuple[str, ...]:
-        return self._difference.snapshot()
 
     def compare(self, other: "EnvironmentIdentity | None") -> str:
         if other is None or self.process_token.split(":", 1)[0] != other.process_token.split(":", 1)[0]:
             return "unknown"
         if self.canonical_bytes == other.canonical_bytes:
             return "equivalent"
-        try:
-            names = _environment_difference_names(self.canonical_bytes, other.canonical_bytes)
-        except (ValueError, UnicodeError, struct.error):
-            # Diagnostics cannot alter verdicts or destroy an earlier snapshot.
-            pass
-        else:
-            self._difference.replace(names)
         return "different"
 
 
@@ -1710,6 +1683,9 @@ class LocalTestEvidence:
     )
     # Issue #2268: live-only ``(receipt, still refused by an open failure)``.
     clearing_passes: tuple[tuple[str, bool], ...] = field(default=(), repr=False, compare=False)
+    # Issue #2280: live-only ``(receipt, earlier receipt, names-only line)`` for
+    # local stderr.  Never projected, and never read to decide a verdict.
+    environment_differences: tuple[tuple[str, str, str], ...] = field(default=(), repr=False, compare=False)
 
     def latest_rejection_for(self, receipt_id: object) -> tuple[str, str, int] | None:
         """``(latest pass receipt, reason, count)`` from live state, else ``None``."""
@@ -1978,13 +1954,14 @@ def reconcile_test_observations(
     # Restored rows have no identity, so they are neither compared nor used
     # as partners (issue #1633): a live row whose only same-key predecessors
     # are restored keeps "not-compared".
+    nearest_different: dict[int, int] = {}
     for index, row in enumerate(rows):
         if row.environment_state == "identity-unknown" or row.restored:
             continue
-        comparable = next(
+        comparable_index = next(
             (
-                previous
-                for previous in reversed(rows[:index])
+                earlier
+                for earlier, previous in reversed(tuple(enumerate(rows[:index])))
                 if not previous.restored
                 and previous.normalized_command == row.normalized_command
                 and previous.scope.normalized() == row.scope.normalized()
@@ -1992,16 +1969,17 @@ def reconcile_test_observations(
             ),
             None,
         )
-        if comparable is None:
+        if comparable_index is None:
             continue
         comparison = compare_environment_identities(
             row.environment_identity,
-            comparable.environment_identity,
+            rows[comparable_index].environment_identity,
             registry=registry,
         )
         if comparison == "equivalent":
             rows[index] = replace(row, environment_state="equivalent")
         elif comparison == "different":
+            nearest_different[index] = comparable_index
             rows[index] = replace(
                 row,
                 environment_state="different",
@@ -2109,6 +2087,7 @@ def reconcile_test_observations(
     cleared_by_addition: set[int] = set()
     environment_refusals: dict[int, list[int]] = {}
     observed_differences: list[tuple[int, int]] = []
+    open_different: dict[int, int] = {}
     for restored_phase in (False, True):
         if restored_phase:
             clearing_passes = _settle_clearing_pass_labels(
@@ -2119,6 +2098,7 @@ def reconcile_test_observations(
             for later_index, failure_index in observed_differences:
                 if not rows[failure_index].superseded_by:
                     rows[later_index] = _with_divergence_label(rows[later_index], True)
+                    open_different[later_index] = failure_index
         for failure_index, failure in enumerate(rows):
             if (
                 failure.restored is not restored_phase
@@ -2219,6 +2199,9 @@ def reconcile_test_observations(
         supersession_rejections=rejections,
         supersession_diagnostics=diagnostics,
         clearing_passes=clearing_passes,
+        environment_differences=environment_difference_records(
+            rows, {**open_different, **nearest_different}, safe_text=_safe_text
+        ),
     )
 
 
@@ -4288,6 +4271,8 @@ class BrokerRunResult:
     rerun_of: str | None = None
     rerun_command: str = ""
     error_code: str | None = None
+    # Issue #2280: names-only line for the coder's stderr; never evidence.
+    environment_difference: str = field(default="", repr=False)
 
 
 def _bounded_argv(values: Sequence[object]) -> list[str]:
@@ -4410,6 +4395,7 @@ class TestBrokerServer:
         dependency_remedy: str | None = None,
         fixture_foreign_scopes: Sequence[str] = (),
         rerun_catalog: "RerunCatalog | None" = None,
+        prior_observations: Sequence[LocalTestObservation] = (),
     ) -> None:
         if root.is_symlink():
             raise BrokerProtocolError("broker root may not be a symlink")
@@ -4428,6 +4414,8 @@ class TestBrokerServer:
         # Issue #1999: the runner's invocation-scoped private rerun catalog,
         # parent configuration only; a client request never supplies it.
         self._rerun_catalog = rerun_catalog
+        # Issue #2280: live rows of earlier turns, only to explain a difference.
+        self._prior_observations = tuple(prior_observations)
         self.capability = uuid.uuid4().hex + uuid.uuid4().hex
         self.timeout_ceiling = float(timeout_ceiling)
         self.containment_policy = containment_policy
@@ -5665,7 +5653,21 @@ class TestBrokerServer:
             response["executed_argv"] = _bounded_argv(tokens)
             response[BROKER_RERUN_FIELD] = rerun_of
             response[BROKER_RERUN_COMMAND_FIELD] = _bounded(safe_command, MAX_SAFE_COMMAND_BYTES)
+        if execution_ref is not None and after is not None and not self._stop_event.is_set():
+            response.update(self._environment_difference(receipt_id, after))
         return response
+
+    def _environment_difference(self, receipt_id: str, snapshot: "TrackedTreeSnapshot") -> dict[str, object]:
+        """The frame field explaining this run's ``different`` label; empty on any error (#2280)."""
+        try:
+            evidence = reconcile_test_observations(
+                (*self._prior_observations, *self.snapshot_journal()),
+                current_head=snapshot.head, current_snapshot=snapshot, registry=self._environment_registry,
+            )
+            lines = {later: line for later, _earlier, line in evidence.environment_differences}
+            return {BROKER_ENVIRONMENT_DIFFERENCE_FIELD: lines[receipt_id]} if receipt_id in lines else {}
+        except Exception:  # noqa: BLE001 - a diagnostic must never fail or drop a completed run
+            return {}
 
     def _worker_environment_summary(self, environment: Mapping[str, str]) -> dict[str, str]:
         """Effective controlled values, without PYTHONPATH/PYTEST_PLUGINS contents."""
@@ -5858,6 +5860,7 @@ class TestBrokerClient:
                         str(response["error_code"])
                         if response.get("error_code") in RERUN_REFUSAL_CODES else None
                     ),
+                    environment_difference=decode_environment_difference(response, safe_text=_safe_text),
                 )
 
 

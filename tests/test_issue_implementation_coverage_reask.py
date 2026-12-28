@@ -75,6 +75,15 @@ def test_complete_map_proceeds_without_reask_and_renders_declared_gap(tmp_path, 
     assert "downgrade the row" in comment
 
 
+def test_bare_test_titles_with_valid_locations_cause_no_reask_2280(tmp_path, monkeypatch):
+    h = CoverageHarness(tmp_path, monkeypatch)
+    claims = [{**item, "test_identifiers": ["loads the page"]} for item in complete_claims()]
+    h.script = [h.response(response_text(claims=claims))]
+    assert h.run() == 0
+    assert len(h.calls) == 1
+    assert f"complete at {h.head}" in h.coder_comment()
+
+
 def test_deficiency_codes_are_named_in_the_single_reask_and_incomplete_map_still_proceeds(tmp_path, monkeypatch):
     h = CoverageHarness(tmp_path, monkeypatch)
     bad = response_text(claims=[
