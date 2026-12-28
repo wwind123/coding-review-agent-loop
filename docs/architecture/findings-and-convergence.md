@@ -128,19 +128,20 @@ staged child inherits the parent plan's notes labeled with their origin;
 planning-route children see only their own scope's notes, and notes are never
 written into child issues or handoff records.
 
-An approving PR reviewer whose review lacks the signed-requirements
-acknowledgement is never reformatted by another model (#2066): the review
-upserts the dedicated human-requirements acknowledgement machine obligation and immediately persists
-its ledger in an Orchestrator summary with an explicit failure-boundary phase.
-Same-head restart retains the round and full ledger and reruns reviewers against
-that ledger rather than treating the summary as reconciliation. Repeated failures replace that obligation
-without consuming an ordinary item number. Existing valid coder acknowledgement
-can clear it after follow-up or at resumed round start. Complete required-board
-acknowledgement also clears it; partial acknowledgement and ordinary reviewer
-resolved dispositions do not. The fresh reviewer acknowledgement gate still
-runs before qualification: an approving reviewer missing acknowledgement
-re-creates the dedicated blocker even after valid coder clearance. Unrelated findings and machine gates retain their own lifecycle.
-The obligation is minted and kept only for the projected acknowledgement scope
+A PR or plan reviewer that approves without the signed-requirements marker while
+in-scope requirements were surfaced is asked once more in the same turn, before
+publication (#2281). `run_review_with_acknowledgement` wraps every reviewer
+invocation, including the classification continuation, with one question per
+reviewer and round. The second answer replaces the first; if that call fails, the
+first stands. The tool never adds the marker. If it is still missing,
+the PR review upserts the dedicated acknowledgement machine obligation and persists
+its ledger in an Orchestrator failure-boundary summary. Same-head restart keeps the
+round and ledger and reruns reviewers. The next round's log and any stale-checkpoint
+reason name the reviewer from posted records. Repeated failures reuse the item. Valid coder
+acknowledgement clears it after follow-up or at resumed round start, and so does
+complete required-board acknowledgement, not partial ones or ordinary resolved
+dispositions. The gate still runs before qualification.
+The question and obligation cover only the projected acknowledgement scope
 described under coder-disposition scope below (#2083): when that set is empty,
 for example under freeze with only human-only sources left, an approval without
 the marker mints nothing, a carried obligation is cleared in that round, and the
@@ -839,7 +840,7 @@ still require verified publication before they can change eligibility.
 Signed-source routing (#1922) is owned by `requirement_evidence.py`. Validated
 reviewer associations link surfaced signed IDs to that requester's native
 human-only requests or classify answers as evidence-only/mixed. The shared
-projection precedes the acknowledgement re-ask and coder prompt/validation. Human-only
+projection scopes the acknowledgement question, gate and coder prompt. Human-only
 requirements remain pending evidence; evidence-only answers leave coder work;
 mixed answers keep their original ID. Reviewers agree on a source when they agree
 on its role (#2000); each entry's linkage is still validated against that

@@ -554,6 +554,7 @@ from .pr_loop_support import (
 
 
 from .pr_loop_decisions import (
+    missing_acknowledgement_reviewers,
     release_revalidation,
     _classify_pr_reviewer_prelaunch,
     _settle_pr_round_ledger,
@@ -569,7 +570,7 @@ from .pr_plan_recovery import _admitted_plan_comments, _canonical_plan_without_h
 from .plan_implementation_notes import attach_plan_implementation_notes
 
 
-from .requirement_evidence import CLASSIFICATION_INVOKE_OPTIONS, historical_projection, historical_superseded_ids, classify_review, project, reviewer_owned_ids, superseded_ids, validate_associations
+from .requirement_evidence import CLASSIFICATION_INVOKE_OPTIONS, acknowledgement_scope, run_review_with_acknowledgement, historical_projection, historical_superseded_ids, classify_review, project, reviewer_owned_ids, superseded_ids, validate_associations
 def _entry_plan_handoff_board(
     runner: Runner,
     *,
@@ -4057,6 +4058,12 @@ def run_pr_loop(
                     reviewer_acquisition_contract if selective_policy or config.reviewer_seats else None
                 ),
             )
+            unacknowledged = missing_acknowledgement_reviewers(
+                _extract_round_metadata_records(pr_comments, flow="pr"), round_number) if human_requirements else None
+            unacknowledged_names = unacknowledged[1] if unacknowledged else ()
+            if unacknowledged:
+                log(config, f"Round {round_number}: {', '.join(unacknowledged_names)} must be asked again; "
+                    f"approved round {unacknowledged[0]} without HUMAN_REQUIREMENTS_RESOLVED")
             if seat_binding is not None:
                 unchanged_head_approvals = {
                     name: record for name, record in unchanged_head_approvals.items()
@@ -4186,12 +4193,11 @@ def run_pr_loop(
                 # A persisted readiness marker is only a cache.  Missing
                 # reviewer records, a changed approval set, or a changed
                 # authority/ledger signature must never suppress the board.
-                qualification_checkpoint = QualificationCheckpoint.invalid(
-                    "qualification checkpoint review identities are incomplete or stale"
-                )
-                request_automatic_scheduler_fallback(
-                    "qualification checkpoint review identities are incomplete or stale"
-                )
+                stale_reason = "qualification checkpoint review identities are incomplete or stale"
+                if absent := [name for name in unacknowledged_names if name not in unchanged_head_approvals]:
+                    stale_reason += f": {', '.join(absent)} approved without HUMAN_REQUIREMENTS_RESOLVED"
+                qualification_checkpoint = QualificationCheckpoint.invalid(stale_reason)
+                request_automatic_scheduler_fallback(stale_reason)
                 final_sweep_pending = True
             observed_result = observe_repair_result(
                 runner, config=config, pr_number=pr_number, metadata=pr_metadata,
@@ -4274,6 +4280,17 @@ def run_pr_loop(
                     approved_matrix_row_ids=approved_matrix_row_ids(approved_plan_context),
                     parse_requirement_evidence=human_evidence.freeze,
                 ), human_requirements, prior_unresolved_items, reviewer_name), scopes=capture_scopes, reviewer=reviewer_name, items=prior_unresolved_items))
+
+            acknowledgement_asked: set[str] = set()  # one question per reviewer and round (#2281)
+
+            def _pr_reviewer_turn(runner: Runner, *, agent: AgentName, **turn: object):
+                name = agent_display_name(agent)
+                return run_review_with_acknowledgement(
+                    _run_validated_agent, runner, agent=agent, reviewer_name=name, asked=acknowledgement_asked,
+                    in_scope=lambda parsed: acknowledgement_scope(
+                        parsed, human_requirements, items=prior_unresolved_items, reviewer_name=name,
+                        owned_ids=reviewer_owned_requirement_ids, settled=dict(classified_review_carriers)),
+                    classify_all_sources=human_evidence.freeze, **turn)
 
             def _pr_publication(reviewer_name: str):
                 return round_publication(spool=pr_round_spool, reviewer_name=reviewer_name)
@@ -5587,7 +5604,7 @@ def run_pr_loop(
                         def _pr_reviewer_worker(reviewer: AgentName) -> _ReviewerTurnResult:
                             reviewer_name = agent_display_name(reviewer)
                             try:
-                                response = _run_validated_agent(
+                                response = _pr_reviewer_turn(
                                     runner,
                                     agent=reviewer,
                                     config=config,
@@ -5886,7 +5903,7 @@ def run_pr_loop(
                                     validators=sequential_pr_validators,
                             unresolved_conversion_boundary=pr_conversion_boundary_unresolved,
                             already_posted=reviewer_name in completed_by_name, posted_rejection_reasons=posted_rejection_reasons,
-                            invoke=lambda: _run_validated_agent(
+                            invoke=lambda: _pr_reviewer_turn(
                             runner,
                             agent=reviewer,
                             config=config,
@@ -5983,7 +6000,7 @@ def run_pr_loop(
                 classify = classify_review if human_evidence.freeze else (lambda parsed, text, **_: (dataclasses_replace(parsed, requirement_evidence=()), text))
                 parsed_review, review_output = classify(parsed_review, review_output,
                     requirements=human_requirements, items=prior_unresolved_items, reviewer_name=reviewer_name, previous=classified_review_carriers,
-                    invoke=lambda prompt: _run_validated_agent(runner, agent=reviewer, config=config, prompt=prompt,
+                    invoke=lambda prompt: _pr_reviewer_turn(runner, agent=reviewer, config=config, prompt=prompt,
                         **_pr_review_validators(reviewer_name), usage_context=usage_context, **CLASSIFICATION_INVOKE_OPTIONS))
                 review_state = parsed_review.state
                 if review_output != classification_input: early_published_pr_reviewers.discard(reviewer)
@@ -6770,45 +6787,36 @@ def run_pr_loop(
                 # above already dropped any carried item. Advisory/off keep the
                 # whole signed set because classification is discarded there.
                 if coder_requirements:
-                    missing_acknowledgements = [
+                    # No repair backend reformats the acknowledgement (#2066) and the
+                    # reviewer's one same-turn question (#2281) is spent: the missing
+                    # marker is re-injected as a blocking item.
+                    still_missing = [
                         reviewer_name
                         for reviewer_name, review_output in approved_review_outputs
                         if not human_requirements_resolved(review_output)
                     ]
-                    if missing_acknowledgements:
-                        hr_ids = _surfaced_reviewer_requirement_ids(
-                            coder_requirements,
-                            requirement_scope="PR requirements",
+                    for reviewer_name in still_missing:
+                        log(
+                            config,
+                            f"Round {round_number}: {reviewer_name} approved without "
+                            "HUMAN_REQUIREMENTS_RESOLVED",
                         )
-                        still_missing = []
-                        for reviewer_name, review_output in approved_review_outputs:
-                            if human_requirements_resolved(review_output):
-                                continue
-                            # No repair backend reformats the acknowledgement any
-                            # more (#2066): the missing marker is re-injected as a
-                            # blocking item and the reviewer is asked again.
-                            log(
-                                config,
-                                f"Round {round_number}: {reviewer_name} approved without "
-                                "HUMAN_REQUIREMENTS_RESOLVED",
-                            )
-                            still_missing.append(reviewer_name)
-                        if still_missing:
-                            log(
-                                config,
-                                f"Round {round_number}: reviewer(s) {', '.join(still_missing)} "
-                                "approved without acknowledging signed human requirements; "
-                                "re-injecting as blocking item",
-                            )
-                            unresolved_items = _record_failed_acknowledgement(
-                                runner, config=config, pr_number=pr_number,
-                                items=unresolved_items, source_round=round_number,
-                                missing_reviewers=still_missing, subject=current_pr_subject,
-                                bound_metadata=bound_pr_metadata, post_comment=post_pr_comment,
-                            )
-                            must_fix_items = [
-                                item for item in unresolved_items if item.status in {"blocking", "same-pr"}
-                            ]
+                    if still_missing:
+                        log(
+                            config,
+                            f"Round {round_number}: reviewer(s) {', '.join(still_missing)} "
+                            "approved without acknowledging signed human requirements; "
+                            "re-injecting as blocking item",
+                        )
+                        unresolved_items = _record_failed_acknowledgement(
+                            runner, config=config, pr_number=pr_number,
+                            items=unresolved_items, source_round=round_number,
+                            missing_reviewers=still_missing, subject=current_pr_subject,
+                            bound_metadata=bound_pr_metadata, post_comment=post_pr_comment,
+                        )
+                        must_fix_items = [
+                            item for item in unresolved_items if item.status in {"blocking", "same-pr"}
+                        ]
                 if not must_fix_items and selective_policy:
                     fresh_context, fresh_requirement_ids, fresh_plan_context, config = _fresh_pr_qualification_snapshot(
                         runner,

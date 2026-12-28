@@ -10198,8 +10198,19 @@ mapped onto the current set. The orchestrator creates or retains a synthetic
 acknowledgement/disposition failure, not for a generic schema, footer, or
 layout failure. Reviewers must include
 `<!-- HUMAN_REQUIREMENTS_RESOLVED -->` in an approved review before the loop
-treats signed requirements as resolved; otherwise the synthetic item is carried
-into the next round even if the visible review says approved.
+treats signed requirements as resolved. A PR or plan reviewer that approves
+without the marker while in-scope signed requirements were surfaced to it is
+asked once more in the same turn, before its review is published: it must either
+verify each in-scope requirement and include the marker, or return blocking. The
+log says `Codex approved without HUMAN_REQUIREMENTS_RESOLVED; asking it once more
+before its review is published`. The tool never adds the marker itself. If the
+second answer still lacks it, or the second call fails, the synthetic item is
+carried into the next round even if the visible review says approved, and that
+round's log names the reviewer, for example `Round 5: Antigravity must be asked
+again; approved round 4 without HUMAN_REQUIREMENTS_RESOLVED`. A
+qualification-checkpoint fallback caused by the missing approval names it too.
+Under `--pr-human-evidence freeze`, human-only, evidence-only and superseded
+requirements never trigger the question.
 
 The loop validates required markers before posting agent output to GitHub. If
 an agent exits unsuccessfully or returns only diagnostics, it first checks the

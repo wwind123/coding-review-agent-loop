@@ -1751,6 +1751,14 @@
     {
       "module": "pr_loop",
       "function": "run_pr_loop",
+      "call": "_extract_round_metadata_records(pr_comments, flow='pr')",
+      "family": "rounds",
+      "provenance": "pr_loop.run_pr_loop (#2281): the same admitted observed pr_comments snapshot as the round-start approval lookup beside it; it only names reviewers whose approval lacked the acknowledgement marker in the round-start log and fallback reason, and never supplies approval, selection or evidence authority.",
+      "occurrence": 6
+    },
+    {
+      "module": "pr_loop",
+      "function": "run_pr_loop",
       "call": "_extract_round_metadata_records(pr_fresh_comments, flow='pr')",
       "family": "rounds",
       "provenance": "pr_loop.run_pr_loop: pr_round_ingestion.protocol_comments masks invocation-only PR, plan and discuss anchors and sidecars after github authenticated acquisition; managed_ci_authorization independently binds continuity history. Live startup, post-publication, head-change and qualification consumers use comments from get_observed_pr_review_context; subset fingerprinting retains bound immutable objects.",

@@ -1563,7 +1563,12 @@ def test_run_pr_loop_labels_reviewer_and_acknowledgement_rounds_as_reviewer_feed
                 state="blocking", summary="Fix.", blocking_items=["Fix the bug."],
                 human_requirements_resolved=True,
             ),
-            # Approves without the acknowledgement, so the run re-injects it.
+            # Approves without the acknowledgement, also when asked again (#2281),
+            # so the run re-injects it.
+            structured_pr_review(
+                state="approved", summary="Fixed.",
+                prior_item_dispositions=[{"item_id": "item-1", "disposition": "resolved"}],
+            ),
             structured_pr_review(
                 state="approved", summary="Fixed.",
                 prior_item_dispositions=[{"item_id": "item-1", "disposition": "resolved"}],
@@ -1648,7 +1653,12 @@ def test_run_pr_loop_labels_an_acknowledgement_only_round_as_reviewer_feedback(
                 state="blocking", summary="Fix.", blocking_items=["Fix the bug."],
                 human_requirements_resolved=True,
             ),
-            # Approves without the acknowledgement: the run re-injects it as item-2.
+            # Approves without the acknowledgement, also when asked again (#2281):
+            # the run re-injects it as item-2.
+            structured_pr_review(
+                state="approved", summary="Fixed.",
+                prior_item_dispositions=[{"item_id": "item-1", "disposition": "resolved"}],
+            ),
             structured_pr_review(
                 state="approved", summary="Fixed.",
                 prior_item_dispositions=[{"item_id": "item-1", "disposition": "resolved"}],
@@ -1665,7 +1675,7 @@ def test_run_pr_loop_labels_an_acknowledgement_only_round_as_reviewer_feedback(
         claude_outputs=[ack_markdown, ack_markdown],
     )
     runner.codex_outputs = [
-        _with_code_classification(output, (first,) if index < 2 else (first, second))
+        _with_code_classification(output, (first,) if index < 3 else (first, second))
         for index, output in enumerate(runner.codex_outputs)
     ]
     runner.pr_payload["headRefName"] = "feature/x"

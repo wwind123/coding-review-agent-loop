@@ -415,6 +415,54 @@ def classify_review(parsed, text, *, requirements, items, reviewer_name, invoke,
     return parsed, text
 
 
+def acknowledgement_scope(parsed, requirements, *, items, reviewer_name, owned_ids=(), settled=None):
+    """Signed requirements one reviewer's approval must acknowledge (#2281).
+
+    The gate's projection (#2083) applied to this reviewer's own classification.
+    A source it left unclassified is also out of scope when the round already
+    routed it away from the coder (``owned_ids``) or the reviews ``settled``
+    this round project it out. Outside freeze there are no classifications and
+    no owned IDs, so the whole signed set is in scope.
+    """
+    if not requirements:
+        return ()
+    classified = {e["requirement_id"] for e in parsed.requirement_evidence}
+    routed = {*owned_ids, *reviewer_owned_ids(requirements, project(requirements, settled or {}, items))}
+    return tuple(
+        r for r in project(requirements, {reviewer_name: parsed}, items)
+        if r.requirement_id in classified or str(r.requirement_id).strip().lower() not in routed)
+
+
+def run_review_with_acknowledgement(run, runner, *, in_scope, asked, reviewer_name, config, prompt,
+                                    session_id=None, classify_all_sources=False, **turn):
+    """Run one reviewer turn, asking once about a missing approval marker (#2281).
+
+    ``asked`` holds the reviewers already asked this round, so a reviewer gets
+    at most one question whichever invocation spends it. The second answer
+    replaces the first whole; the marker is never added here. When the second
+    call fails, the first review stands and the caller's gate still blocks on it.
+    """
+    from .logging import log
+    from .protocol import human_requirements_resolved
+    from .response_reask import build_missing_acknowledgement_prompt
+    response = run(runner, config=config, prompt=prompt, session_id=session_id, **turn)
+    parsed = response.marker_value
+    if (parsed.state != "approved" or human_requirements_resolved(response.text)
+            or reviewer_name in asked or not in_scope(parsed)):
+        return response
+    asked.add(reviewer_name)
+    log(config, f"{reviewer_name} approved without HUMAN_REQUIREMENTS_RESOLVED; "
+                "asking it once more before its review is published")
+    try:
+        return run(runner, config=config, session_id=response.session_id, prompt=build_missing_acknowledgement_prompt(
+            prompt, prior_response=None if response.session_id else response.text, config=config,
+            classify_all_sources=classify_all_sources), **turn)
+    except AgentLoopError as exc:
+        log(config, f"{reviewer_name}: the acknowledgement question failed "
+                    f"({getattr(exc, 'failure_category', None) or type(exc).__name__}); keeping its first review")
+        return response
+
+
 def _historical_inputs(requirements, records):
     """Latest admitted reviewer classifications and their prior items, keyed for project()."""
     from types import SimpleNamespace

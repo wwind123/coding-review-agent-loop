@@ -228,3 +228,56 @@ def build_reask_prompt(
     elif coder:
         lines.append(REASK_CODER_NO_COMMAND_LINE)
     return "\n".join(lines) + "\n"
+
+
+MISSING_ACKNOWLEDGEMENT_HEADER = "## Signed-requirements acknowledgement missing"
+
+
+def build_missing_acknowledgement_prompt(
+    original_prompt: str,
+    *,
+    prior_response: str | None,
+    config: AgentLoopConfig | None = None,
+    classify_all_sources: bool = False,
+) -> str:
+    """Ask an approving reviewer once about its missing marker (#2281).
+
+    The review was valid, so this is a question and never a rejection.
+    ``prior_response`` is quoted, sanitized, only when the reviewer has no
+    session to resume.  ``classify_all_sources`` adds the freeze-mode reminder
+    about ``requirement_evidence``.
+    """
+    lines = [
+        original_prompt,
+        "",
+        MISSING_ACKNOWLEDGEMENT_HEADER,
+        "",
+        "Your previous review approved without the `<!-- HUMAN_REQUIREMENTS_RESOLVED -->` marker, "
+        "although signed human requirements in the marker's scope were surfaced to you. "
+        "The orchestrator will not add the marker for you. Verify each in-scope signed "
+        "requirement now, then do exactly one of these:",
+        "",
+        "- If every in-scope signed requirement is resolved, resend your complete review with "
+        "the marker in its normal position.",
+        "- If an in-scope signed requirement is unresolved, return a complete blocking review "
+        "without the marker and report that requirement as a finding.",
+        "",
+        "Follow the acknowledgement scope stated above: a requirement outside it is never a "
+        "reason to withhold the marker or to return blocking. Keep every other judgement, "
+        "finding and disposition from your previous review.",
+    ]
+    if classify_all_sources:
+        lines.append(
+            "If you send `requirement_evidence`, it must classify every surfaced signed "
+            "requirement, not only some of them."
+        )
+    if prior_response is not None:
+        lines += [
+            "",
+            "Your previous review, for reference:",
+            "",
+            "----- BEGIN PREVIOUS RESPONSE -----",
+            sanitize_prior_response(prior_response, config=config),
+            "----- END PREVIOUS RESPONSE -----",
+        ]
+    return "\n".join(lines) + "\n"

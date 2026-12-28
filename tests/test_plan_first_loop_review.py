@@ -1307,6 +1307,8 @@ def test_issue_loop_plan_first_requires_reviewer_human_requirements_resolution(t
             ),
         ],
         codex_outputs=[
+            # Unmarked, also when asked again in the same turn (#2281).
+            structured_plan_review(state="approved"),
             structured_plan_review(state="approved"),
             structured_plan_review(
                 state="approved",
@@ -1336,6 +1338,14 @@ def test_issue_loop_plan_first_requires_reviewer_human_requirements_resolution(t
     assert "<!-- HUMAN_REQUIREMENTS_RESOLVED -->" in runner.comments[-2]
     captured = capsys.readouterr()
     assert "approved without acknowledging signed human requirements" in captured.err
+    # The turn asked once, never a third time, and the next round names the reviewer.
+    assert captured.err.count("asking it once more before its review is published") == 1
+    assert not runner.codex_outputs
+    assert sum(cmd[:1] == ["codex"] for cmd, _cwd in runner.commands) == 3
+    assert (
+        "Planning round 2: Codex must be asked again; approved planning round 1 "
+        "without HUMAN_REQUIREMENTS_RESOLVED"
+    ) in captured.err
 
 
 @pytest.mark.parametrize("staged", [False, True])
@@ -1374,8 +1384,9 @@ def test_acknowledgement_blockers_propagate_through_plan_revision(
 
     runner = _FakeRunner(
         claude_outputs=[plan, revision],
-        codex_outputs=[unacknowledged, resolved_review(acknowledged)],
-        gemini_outputs=[unacknowledged if missing_panel else panel, resolved_review(panel)],
+        # An unmarked approval is asked once more in its own turn (#2281).
+        codex_outputs=[unacknowledged, unacknowledged, resolved_review(acknowledged)],
+        gemini_outputs=[*([unacknowledged] * 2 if missing_panel else [panel]), resolved_review(panel)],
     )
     real_context = discuss_loop.get_issue_context
 

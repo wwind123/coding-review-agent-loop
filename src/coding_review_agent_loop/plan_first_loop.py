@@ -228,6 +228,7 @@ from .architecture_contract import (
 from .validated_agent import (
     _run_validated_agent,
 )
+from .requirement_evidence import run_review_with_acknowledgement
 from .response_validation import (
     _require_plan_state_or_clarification,
     _validate_response_with_human_requirements,
@@ -1897,7 +1898,12 @@ def _run_plan_first_loop_body(
         )
 
     plan_force_reinvoke_seats: set[str] = set()  # failed seats of a continued round (#2129)
+    plan_unacknowledged: tuple[str, ...] = ()  # approvals without the marker last round (#2281)
     for round_number in range(start_round_number, plan_round_limit + 1):
+        if plan_unacknowledged:
+            log(config, f"Planning round {round_number}: {', '.join(plan_unacknowledged)} must be asked again; "
+                f"approved planning round {round_number - 1} without HUMAN_REQUIREMENTS_RESOLVED")
+            plan_unacknowledged = ()
         if plan_approved_shortcut and round_number != start_round_number:
             raise approval_shortcut_disagreement(
                 plan_hash=plan_approval.plan_hash, round_number=start_round_number,
@@ -3252,6 +3258,14 @@ def _run_plan_first_loop_body(
                     if reviewer in plan_today_peers
                     or agent_display_name(reviewer) in plan_visible_names
                 )
+        acknowledgement_asked: set[str] = set()  # one question per reviewer and round (#2281)
+
+        def _plan_reviewer_turn(runner: Runner, *, agent: AgentName, asked=acknowledgement_asked, **turn: object):
+            # Plan mode has no projection: every surfaced requirement is in scope.
+            return run_review_with_acknowledgement(
+                _run_validated_agent, runner, agent=agent, reviewer_name=agent_display_name(agent),
+                asked=asked, in_scope=lambda parsed: issue_context.human_requirements, **turn)
+
         if not plan_round_parallel and not plan_approved_shortcut:
             try:
                 _refuse_partial_round_before_sequential_turns(
@@ -3287,7 +3301,7 @@ def _run_plan_first_loop_body(
                     reviewer_name = agent_display_name(reviewer)
                     turn_agent, turn_config, fresh_session = _plan_review_turn(reviewer)
                     try:
-                        response = _run_validated_agent(
+                        response = _plan_reviewer_turn(
                             runner,
                             agent=turn_agent,
                             config=turn_config,
@@ -3462,7 +3476,7 @@ def _run_plan_first_loop_body(
                     spool=plan_round_spool,
                     public_peers=plan_round_public_peers,
                         validators=sequential_plan_validators,
-                    invoke=lambda reviewer=reviewer, validators=sequential_plan_validators, turn=_plan_review_turn(reviewer): _run_validated_agent(
+                    invoke=lambda reviewer=reviewer, validators=sequential_plan_validators, turn=_plan_review_turn(reviewer): _plan_reviewer_turn(
                         runner,
                         agent=turn[0],
                         config=turn[1],
@@ -3812,15 +3826,16 @@ def _run_plan_first_loop_body(
                 for reviewer_name, review_output in approved_review_outputs:
                     if human_requirements_resolved(review_output):
                         continue
-                    # No repair backend reformats the acknowledgement any
-                    # more (#2066): the missing marker is re-injected as a
-                    # blocking plan item and the reviewer is asked again.
+                    # No repair backend reformats the acknowledgement (#2066)
+                    # and the reviewer's one same-turn question (#2281) is
+                    # spent: the missing marker becomes a blocking plan item.
                     log(
                         config,
                         f"Planning round {round_number}: {reviewer_name} approved without "
                         "HUMAN_REQUIREMENTS_RESOLVED",
                     )
                     still_missing.append(reviewer_name)
+                plan_unacknowledged = tuple(still_missing)
                 if still_missing:
                     log(
                         config,
