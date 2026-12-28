@@ -481,6 +481,14 @@ PRs where only restoring the backend works. When the board cannot be reduced
 evidence pass is repeated in full on rerun. The PR comment never contains the
 amendment JSON.
 
+The error and the comment also report what CI already shows on the reviewed
+head (#2282), so a broken build is visible before the reviewer is restored.
+The checks are read once, without waiting: failed checks are listed with their
+links (at most 10, then a count), pending checks take one line, and a note
+says when some or all checks could not be read. Nothing is added when every
+check was read and none failed or is pending. The report does not change when
+the run stops, and no coder turn is started for a failed check.
+
 If one reviewer's backend becomes unavailable, for example because its quota is
 exhausted, rerunning without that reviewer is a recorded board change, on a PR
 (#1376) and in planning (#1377), unless it takes the board below

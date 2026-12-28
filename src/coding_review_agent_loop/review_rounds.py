@@ -324,6 +324,7 @@ def _format_incomplete_pr_review_comment(
     blocking_reviewer_names: Sequence[str] = (),
     open_must_fix_count: int | None = None,
     remedy_lines: Sequence[str] = (),
+    ci_lines: Sequence[str] = (),
 ) -> str:
     lines = [
         INCOMPLETE_PR_REVIEW_HEADLINE,
@@ -360,6 +361,8 @@ def _format_incomplete_pr_review_comment(
             lines.append("- Blocking reviewers this round: " + ", ".join(blocking_reviewer_names))
         if open_must_fix_count is not None:
             lines.append(f"- Open must-fix items (including carried): {open_must_fix_count}")
+    if ci_lines:
+        lines.extend(["", "### CI on this head", *ci_lines])
     if remedy_lines:
         lines.extend(["", "### What to do", *remedy_lines])
     lines.extend(

@@ -29,3 +29,5 @@ never rewritten or deleted. The detail doc describes the current design.
 - 2026-12-17: A planning candidate key that differs only in the surfaced requirement digest is no longer a contradictory-key history nor a broad transition: history stays intact and the transition is `recheck`, so no automatic force-full latch is raised. Approval binding stays exact-key, so stale approvals are still re-reviewed (#2234, #2238).
 
 - 2026-12-17: When the surfaced requirement set changes on an unchanged staged plan that lacks the new dispositions, the round skips reviewing the identical plan and goes straight to a planner revision carrying the orchestrator disposition blocker; it writes no record before the revision, so resume re-derives it, and exact-key approval by every required reviewer is still required (#2239).
+
+- 2026-12-28: The unavailable-reviewer PR stop reports one non-waiting snapshot of the head's checks in its comment and error, because the operator otherwise restores the reviewer before learning that CI is broken. Sending the failure to the coder while a reviewer is unavailable would change the control flow and is left for a separate decision (#2282).

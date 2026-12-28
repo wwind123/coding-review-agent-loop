@@ -850,7 +850,7 @@ def test_expected_seats_come_from_the_recorded_board():
     assert failed["infrastructure_coverage"] == "complete"
 
 
-def _incomplete_review(round_number: int, failures: dict) -> str:
+def _incomplete_review(round_number: int, failures: dict, ci_lines=()) -> str:
     return _format_incomplete_pr_review_comment(
         pr_number=PR,
         unavailable_reviewers={
@@ -859,7 +859,17 @@ def _incomplete_review(round_number: int, failures: dict) -> str:
         },
         approved_reviewer_names=[CODEX],
         detection_round=round_number,
+        ci_lines=ci_lines,
     )
+
+
+def test_incomplete_pr_review_stop_with_a_ci_section_is_recognized_unchanged():
+    failures = {"claude": "non-retryable", "gemini": "transient"}
+    body = _incomplete_review(
+        2, failures, ["- CI has already failed on head `abc`. Failed checks:", "  - Codex: transient (failure)"]
+    )
+    assert "### CI on this head" in body
+    assert recognize_diagnostic(body) == recognize_diagnostic(_incomplete_review(2, failures))
 
 
 def test_incomplete_pr_review_stop_is_recognized_and_explains_seats():

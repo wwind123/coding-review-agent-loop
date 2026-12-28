@@ -15,6 +15,7 @@ from .managed_ci_status import (
     FINAL_CONTEXT,
 )
 from .errors import AgentLoopError
+from .protocol_markers import named_reserved_marker_tokens, sanitize_untrusted_prose
 from .runner import Runner
 from .test_runtime import launch_integrity_state, launch_state_fields, record_launcher_health, record_test_observation
 from .workdirs import active_workdir
@@ -542,6 +543,87 @@ def conflict_round_ci_failure_context(
         "fix those that still apply in the same push. This section is not a reviewer item: do "
         "not list it in `addressed_items`, `remaining_items` or `disputed_items`."
     )
+
+
+_STOP_FAILED_CHECK_LIMIT = 10
+_STOP_CHECK_NAME_LIMIT = 120
+_STOP_CHECK_REASON_LIMIT = 200
+_STOP_CHECK_URL_LIMIT = 300
+
+
+def _safe_check_text(text: str, limit: int) -> str:
+    """Untrusted check text as one bounded line that names no reserved record."""
+    safe = sanitize_untrusted_prose(" ".join(text.split()))
+    return safe if len(safe) <= limit else safe[: limit - 3].rstrip() + "..."
+
+
+def _printable_check_url(url: str | None) -> str | None:
+    """The original link, or ``None``; never a rewritten link, which would point elsewhere."""
+    if (
+        not url
+        or len(url) > _STOP_CHECK_URL_LIMIT
+        or any(char.isspace() for char in url)
+        or named_reserved_marker_tokens(url)
+    ):
+        return None
+    return url
+
+
+def incomplete_review_ci_lines(
+    config: AgentLoopConfig,
+    *,
+    round_number: int,
+    head_sha: str | None,
+    managed: bool,
+    read_checks: Callable[[], PullRequestChecks],
+) -> list[str]:
+    """What CI already shows on the head of an unavailable-reviewer stop (#2282).
+
+    One read, never a wait, and it never raises: the result is report text
+    only and must not feed the ledger or a stop decision. ``read_checks``
+    returns the raw board, so a failed managed final status stays visible.
+    Empty means a fully read board without failed or pending checks.
+    """
+    prefix = f"Round {round_number}: review-incomplete CI snapshot"
+    head = f"`{head_sha or 'unknown'}`"
+    try:
+        checks = read_checks()
+        unread = checks.check_query_status == "unavailable"
+        reason = "; ".join(checks.check_query_errors)
+    except Exception as exc:  # The stop must be reported even without the snapshot.
+        unread, reason = True, str(exc) or type(exc).__name__
+    if unread:
+        log(config, f"{prefix} failed; stopping without CI results: {reason}")
+        shown = _safe_check_text(reason, _STOP_CHECK_REASON_LIMIT) or "no reason reported"
+        return [f"- The CI checks on head {head} could not be read: {shown}"]
+
+    lines: list[str] = []
+    if checks.failing:
+        lines.append(f"- CI has already failed on head {head}. Failed checks:")
+        for check in checks.failing[:_STOP_FAILED_CHECK_LIMIT]:
+            url = _printable_check_url(check.url)
+            lines.append(
+                f"  - {_safe_check_text(check.name, _STOP_CHECK_NAME_LIMIT)} "
+                f"({check.status.strip().lower()})" + (f" — {url}" if url else "")
+            )
+        remaining = len(checks.failing) - _STOP_FAILED_CHECK_LIMIT
+        if remaining > 0:
+            lines.append(f"  - ... and {remaining} more")
+    # On a managed head these only mean that no qualification run was dispatched.
+    pending = sum(not (managed and check.name == FINAL_CONTEXT) for check in checks.pending)
+    if not managed:
+        pending += len(checks.missing_required)
+    if pending:
+        lines.append(
+            f"- Checks still pending on head {head}: {pending}. This run did not wait for them."
+        )
+    if checks.check_query_status != "ok" or checks.check_query_errors or not checks.listing_complete:
+        log(config, f"{prefix} is incomplete: {'; '.join(checks.check_query_errors) or 'partial listing'}")
+        lines.append(
+            f"- Not every check on head {head} could be read, so a failed or pending check "
+            "may be missing from this report."
+        )
+    return lines
 
 
 # Render-side headline templates, shared with history_export's recognizer.
