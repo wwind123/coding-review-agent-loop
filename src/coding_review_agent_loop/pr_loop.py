@@ -257,6 +257,7 @@ from .checks import (
     ci_watch_passed_summary,
     completed_failure_snapshot,
     conflict_round_ci_failure_context,
+    incomplete_review_ci_lines,
     manual_qualification_merge_guidance,
     final_context_state_line,
     _pr_check_blocking_review,
@@ -6634,6 +6635,10 @@ def run_pr_loop(
                     round_number=advisory_round,
                     in_evidence_pass=evidence_pass is not None,
                 )
+                ci_lines = incomplete_review_ci_lines(
+                    config, round_number=round_number, head_sha=pr_metadata.head_sha, managed=managed_ci is not None,
+                    read_checks=lambda: get_pr_checks(runner, config=config, metadata=pr_metadata),
+                )
                 post_pr_comment(
                     runner,
                     config=config,
@@ -6646,6 +6651,7 @@ def run_pr_loop(
                         blocking_reviewer_names=round_blocking_reviewer_names,
                         open_must_fix_count=len(must_fix_items),
                         remedy_lines=remedy_lines,
+                        ci_lines=ci_lines,
                     ),
                 )
                 categories = "; ".join(
@@ -6661,7 +6667,7 @@ def run_pr_loop(
                     f"this round: {blockers}. Open must-fix items (including carried): "
                     f"{len(must_fix_items)}. After detection in round {round_number}, no coder "
                     "follow-up, CI wait, qualification, or merge was started.\n"
-                    + "\n".join(remedy_lines)
+                    + "\n".join((*ci_lines, *remedy_lines))
                     + (
                         "\n\nSigned amendment template (replace the rationale placeholder):\n\n"
                         + advisory_template

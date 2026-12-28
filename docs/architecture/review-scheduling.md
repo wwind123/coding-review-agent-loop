@@ -495,12 +495,21 @@ coder (PR) or planner revision (plan). The shared rule lives in
   item kept blocking, or a substantive summary) and continuation is allowed,
   the failure settles in the round instead; settings-lock waits keep the
   withheld rerun.
-- **Stop kept.** The existing error, message and incomplete-review comment
-  are unchanged for single-reviewer boards, when no healthy seat blocked (every
+- **Stop kept.** The run still stops with the existing error and
+  incomplete-review comment for single-reviewer boards, when no healthy seat blocked (every
   other seat approved), for quota-reset errors, in evidence passes, in the
   final allowed round, and when settlement leaves no must-fix item. A
   sequential PR round that stops keeps today's shape and posts no
   reconciliation record.
+- **CI snapshot at the stop.** Just before a PR stop posts its comment,
+  `checks.incomplete_review_ci_lines` reads the head's board once, without
+  waiting, and the comment and the error list its failed checks (bounded), a
+  pending count, or a note that the board was not fully read (#2282). It reads
+  the raw board, so a failed managed final status is shown, while managed
+  contexts that merely await a dispatch are not called pending. The lines are
+  report text only: they never feed the ledger, a stop decision or a coder
+  turn, and a failed read never replaces the stop. Check names are
+  neutralized, and an unsafe link is omitted rather than rewritten.
 
 ## Completely approved resume
 

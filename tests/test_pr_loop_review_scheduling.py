@@ -2820,6 +2820,121 @@ def test_scheduler_stop_survives_a_failing_fresh_context_fetch(tmp_path, monkeyp
     assert len(_incomplete_comments(runner)) == 1
 
 
+_HEAD = "6367c48dd193d56ea7b0baad25b19455e529f5ee"
+
+
+def _check_runs(*runs):
+    return {"total_count": len(runs), "check_runs": list(runs)}
+
+
+def _stop_with_checks(tmp_path, **checks):
+    """Stop with one unavailable reviewer, healthy approvals and no must-fix items.
+
+    Returns the comment, the error text and the commands run after the
+    unavailable reviewer's turn, which is the last agent turn of the round.
+    """
+    checks.setdefault("pr_status_payload", {"state": "success", "total_count": 0, "statuses": []})
+    runner = _scheduler_stop_runner(**checks)
+    with pytest.raises(AgentLoopError, match="missing required input from Antigravity") as excinfo:
+        run_pr_loop(runner, pr_number=77, config=_staged_config(tmp_path, auto_merge=True))
+    (comment,) = _incomplete_comments(runner)
+    message = str(excinfo.value)
+    for text in (comment, message):
+        assert "Restore the reviewer backend and rerun unchanged" in text
+    assert "Open must-fix items (including carried): 0" in comment
+    commands = [cmd for cmd, _cwd in runner.commands if cmd]
+    assert not any(cmd[0] == "claude" for cmd in commands)  # the coder
+    assert not any(cmd[:3] in (["gh", "pr", "merge"], ["gh", "workflow", "run"]) for cmd in commands)
+    assert not any(cmd[0] == "sleep" or "--watch" in cmd for cmd in commands)
+    last_review = max(index for index, cmd in enumerate(commands) if cmd[0] == "agy")
+    return comment, message, commands[last_review + 1:]
+
+
+def test_unavailable_reviewer_stop_lists_the_failed_check(tmp_path):
+    """Row stop-failed-check."""
+    url = "https://github.com/OWNER/REPO/actions/runs/1/job/2"
+    comment, message, _after = _stop_with_checks(
+        tmp_path,
+        pr_check_runs_payload=_check_runs(
+            {"name": "test", "status": "completed", "conclusion": "failure", "html_url": url}
+        ),
+    )
+    for text in (comment, message):
+        assert f"CI has already failed on head `{_HEAD}`" in text
+        assert f"  - test (failure) — {url}\n" in text
+        assert "still pending" not in text and "could be read" not in text
+    assert comment.index("### Open findings") < comment.index("### CI on this head")
+    assert comment.index("### CI on this head") < comment.index("### What to do")
+
+
+def test_unavailable_reviewer_stop_reports_pending_checks_without_waiting(tmp_path):
+    """Row stop-pending-only."""
+    comment, message, after = _stop_with_checks(
+        tmp_path,
+        pr_check_runs_payload=_check_runs({"name": "test", "status": "in_progress", "conclusion": None}),
+    )
+    for text in (comment, message):
+        assert text.count("pending") == 1
+        assert f"- Checks still pending on head `{_HEAD}`: 1. This run did not wait for them." in text
+        assert "already failed" not in text
+    assert sum(cmd[-1].endswith("/check-runs") for cmd in after) == 1
+
+
+def test_unavailable_reviewer_stop_adds_no_ci_section_when_checks_are_green(tmp_path):
+    """Row stop-green."""
+    comment, message, after = _stop_with_checks(
+        tmp_path,
+        pr_check_runs_payload=_check_runs({"name": "test", "status": "completed", "conclusion": "success"}),
+    )
+    assert "### CI on this head" not in comment
+    for text in (comment, message):
+        assert not any(note in text for note in ("already failed", "pending", "could be read", "could not be read"))
+    assert sum(cmd[-1].endswith("/check-runs") for cmd in after) == 1
+
+
+@pytest.mark.parametrize("failure", ["raises", "queries"])
+def test_unavailable_reviewer_stop_survives_an_unreadable_board(tmp_path, monkeypatch, failure):
+    """Row stop-read-failure."""
+    checks = {}
+    if failure == "raises":
+        real = pr_loop.get_pr_checks
+
+        def read(runner, **kwargs):
+            if any(cmd[:1] == ["agy"] for cmd, _cwd in runner.commands):
+                raise RuntimeError("board exploded")
+            return real(runner, **kwargs)
+
+        monkeypatch.setattr(pr_loop, "get_pr_checks", read)
+    else:
+        checks = {
+            "pr_check_runs_returncode": 1, "pr_check_runs_stderr": "HTTP 404",
+            "pr_status_returncode": 1, "pr_status_stderr": "HTTP 404",
+        }
+    comment, message, _after = _stop_with_checks(tmp_path, **checks)
+    reason = "board exploded" if failure == "raises" else "check-runs query failed"
+    for text in (comment, message):
+        assert f"- The CI checks on head `{_HEAD}` could not be read: {reason}" in text
+        assert "already failed" not in text
+
+
+def test_unavailable_reviewer_stop_omits_a_link_naming_a_reserved_record(tmp_path):
+    """Row stop-reserved-link."""
+    comment, message, _after = _stop_with_checks(
+        tmp_path,
+        pr_check_runs_payload=_check_runs({"name": "test", "status": "completed", "conclusion": "success"}),
+        pr_status_payload={
+            "state": "failure", "total_count": 1,
+            "statuses": [{
+                "context": "external/scan", "state": "failure",
+                "target_url": "https://ci.example/r?q=AGENT_MANAGED_PR_SOURCE_V1",
+            }],
+        },
+    )
+    for text in (comment, message):
+        assert "  - external/scan (failure)\n" in text
+        assert "ci.example" not in text
+
+
 def _all_reviewers_stop(tmp_path, *, codex_outputs, claude_outputs):
     runner = FakeRunner(
         codex_outputs=list(codex_outputs),
