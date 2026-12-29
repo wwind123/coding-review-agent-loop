@@ -2153,7 +2153,9 @@ current head. Without auto-merge, `--watch-pending-ci` can wait and report that
 an approved PR is merge-ready without merging. It is off by default; a run that
 stops on pending checks prints a hint naming it. Set the total watcher budget
 with `--ci-timeout-seconds` (default 2400) and its polling interval with
-`--ci-poll-interval-seconds` (default 30). This 40-minute ordinary and managed
+`--ci-poll-interval-seconds` (default 30). The ordinary watch has one such
+total per invocation: only time spent watching counts against it, not coder or
+reviewer time between watches. This 40-minute ordinary and managed
 watch covers the default 30-minute shard budget with ten minutes overhead;
 queue delays can still exhaust it. Explicit shorter overrides such as
 `--ci-timeout-seconds 1200` stay unchanged; longer consumer shard budgets need

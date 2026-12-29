@@ -9,6 +9,7 @@ test files.
 import json
 import datetime
 import re
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -547,3 +548,40 @@ def _round_two_reviews(runner):
         record for record in _pr_records(runner)
         if record.metadata.role == "reviewer" and record.metadata.round_number == 2
     ]
+
+
+class WatchClock:
+    """Controlled ``time.monotonic`` for the ordinary CI watch budget (#2286).
+
+    It moves only on explicit events: the watcher's ``sleep`` commands, each
+    coder or reviewer call (``coder``/``reviewer`` list the seconds per call,
+    then zero), and ``advance``. Merely reading the clock never moves it.
+    ``agent_seconds`` is the total charged by agent calls, so a test can prove
+    its slow repair really happened.
+    """
+
+    def __init__(self, monkeypatch, runner, *, coder=(), reviewer=()):
+        self.now = 1_000.0
+        self.sleeps = []
+        self.agent_seconds = 0.0
+        costs = {"claude": list(coder), "codex": list(reviewer)}
+        # Every fake command, logged agent turns included, is recorded once here.
+        record = runner._record_command
+
+        def timed(args, *rest, **kwargs):
+            cmd = [str(arg) for arg in args]
+            if cmd[:1] == ["sleep"]:
+                self.sleeps.append(float(cmd[1]))
+                self.advance(float(cmd[1]))
+            elif cmd[:1] == ["claude"] or cmd[:2] == ["codex", "exec"]:
+                pending = costs[cmd[0]]
+                seconds = pending.pop(0) if pending else 0.0
+                self.agent_seconds += seconds
+                self.advance(seconds)
+            return record(args, *rest, **kwargs)
+
+        monkeypatch.setattr(runner, "_record_command", timed)
+        monkeypatch.setattr(time, "monotonic", lambda: self.now)
+
+    def advance(self, seconds):
+        self.now += seconds

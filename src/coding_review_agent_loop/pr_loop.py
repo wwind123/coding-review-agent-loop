@@ -2913,7 +2913,7 @@ def run_pr_loop(
                 final_sweep_pending = True
         watch_failure_extension_used = False
         watch_head_extension_used = False
-        watch_deadline: float | None = None
+        watch_seconds_remaining = float(config.ci_timeout_seconds)
         watch_attempts_remaining: int | None = None
         # The single plumbing rerun per approved head in this invocation (#1477);
         # deliberately not persisted, so each operator rerun may spend one.
@@ -7210,12 +7210,12 @@ def run_pr_loop(
                                 ),
                             ),
                         )
-                    if watch_deadline is None:
-                        watch_deadline = time.monotonic() + config.ci_timeout_seconds
+                    if watch_attempts_remaining is None:
                         watch_attempts_remaining = max(
                             1,
                             config.ci_timeout_seconds // config.ci_poll_interval_seconds,
                         )
+                    watch_deadline = time.monotonic() + watch_seconds_remaining
                     assert watch_attempts_remaining is not None
                     if watch_attempts_remaining <= 0:
                         return _stop_after_ci_watch_timeout(
@@ -7407,6 +7407,8 @@ def run_pr_loop(
                             stuck=watch_outcome.stuck_checks,
                         )
                         break
+                    # Coder and reviewer time until the next watch is not charged (#2286).
+                    watch_seconds_remaining = watch_deadline - time.monotonic()
                     if plumbing_stop is not None:
                         return plumbing_stop
                     if watch_outcome.status == "dry_run":
