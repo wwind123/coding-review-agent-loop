@@ -9036,9 +9036,12 @@ required checks remain fail-closed polling states; only a reliable empty board
 uses the bounded `not_started` startup outcome. A new head is re-reviewed, and
 the final-round CI-failure path receives one bounded extra round.
 
-One deadline and attempt budget is shared across all watcher entries in an
-invocation, including rounds caused by a CI failure or head change. If that
-budget is already exhausted, the loop records that no fresh poll occurred.
+One total of `--ci-timeout-seconds` and one poll-attempt budget are shared
+across all watcher entries in an invocation, including rounds caused by a CI
+failure or head change. Only time inside the watch counts, including the single
+plumbing rerun and the polls after it; coder and reviewer time between watches
+does not. A new round or a new head does not refill the budget. If the attempts
+are already exhausted, the loop records that no fresh poll occurred.
 Auto-merge timeout, `not_started`, and pre-poll exhaustion retain resumable
 diagnostics and exit non-zero; explicit manual watch-only runs stop cleanly
 with exit zero. A passing board is consumed immediately by the exact-head merge
@@ -9105,7 +9108,7 @@ in the approval snapshot:
 - **Plumbing-only.** Every failing (or confirmed stuck) check is plumbing and
   every test check passed, with nothing skipped. The loop re-runs the failed
   jobs once (`gh run rerun <run_id> --failed`), posts an audit comment, and
-  keeps watching under the same deadline and attempt budget. The run ID is
+  keeps watching under the same time and attempt budget. The run ID is
   resolved from the check run's `check_suite_id`, or from a status context's
   Actions target URL. All observations must resolve to one completed run whose
   `head_sha` is the approved PR head and whose event is not

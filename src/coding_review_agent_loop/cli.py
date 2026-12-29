@@ -730,7 +730,11 @@ def build_parser() -> argparse.ArgumentParser:
             "--ci-timeout-seconds",
             type=int,
             default=2400,
-            help="Maximum ordinary or managed CI watch time in seconds (default: 2400; explicit overrides preserved).",
+            help=(
+                "Maximum ordinary or managed CI watch time in seconds (default: 2400; explicit "
+                "overrides preserved). The ordinary watch has one total per invocation; only time "
+                "spent watching counts against it, not coder or reviewer time between watches."
+            ),
         )
         subparser.add_argument(
             "--ci-poll-interval-seconds",

@@ -48,7 +48,7 @@ from coding_review_agent_loop.protocol import (
     UnresolvedReviewItem,
     parse_pr_review,
 )
-from pr_loop_test_helpers import _with_code_classification
+from pr_loop_test_helpers import WatchClock, _with_code_classification
 from agent_loop_helpers import (
     FakeRunner,
     command_index,
@@ -1886,11 +1886,14 @@ def test_watch_head_change_re_reviews_without_coder_and_preserves_budget(
         ci_timeout_seconds=60,
         ci_poll_interval_seconds=10,
     )
+    # The re-review alone takes longer than the whole watch budget.
+    clock = WatchClock(monkeypatch, runner, reviewer=(0, 500))
     watch_calls = []
 
     def watch(*args, **kwargs):
-        watch_calls.append((kwargs["deadline"], kwargs["attempts"]))
+        watch_calls.append((kwargs["deadline"] - clock.now, kwargs["attempts"]))
         if len(watch_calls) == 1:
+            clock.advance(20)
             runner.pr_payload["headRefOid"] = "4ebf8a1679f50e9e49fc965072f996bfe0dc18c6"
             return CiWatchOutcome(
                 status="head_changed", head_sha="4ebf8a1679f50e9e49fc965072f996bfe0dc18c6", attempts_used=2
@@ -1906,8 +1909,9 @@ def test_watch_head_change_re_reviews_without_coder_and_preserves_budget(
 
     assert len([cmd for cmd, _cwd in runner.commands if cmd[:2] == ["codex", "exec"]]) == 2
     assert not any(cmd[:1] == ["claude"] for cmd, _cwd in runner.commands)
-    assert watch_calls[0][0] == watch_calls[1][0]
-    assert [attempts for _deadline, attempts in watch_calls] == [6, 4]
+    assert clock.agent_seconds == 500
+    assert [seconds for seconds, _attempts in watch_calls] == [60, 40]
+    assert [attempts for _seconds, attempts in watch_calls] == [6, 4]
 
 
 def test_watch_combined_failure_and_head_change_can_use_both_extensions(

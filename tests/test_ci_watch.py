@@ -345,10 +345,13 @@ from coding_review_agent_loop.managed_ci import plumbing_check_names
 from coding_review_agent_loop.pr_loop import run_pr_loop
 
 from agent_loop_helpers import FakeRunner, structured_coder_followup, structured_pr_review
+from pr_loop_test_helpers import WatchClock
 
 PLUMBING = plumbing_check_names()
 RUN_URL = "https://github.com/OWNER/REPO/actions/runs/4242"
 HEAD = "6367c48dd193d56ea7b0baad25b19455e529f5ee"
+# The head FakeRunner derives for the first coder follow-up on HEAD.
+REPAIRED_HEAD = "525753a4b04bd57d874211ba1fade250c3ff6d82"
 
 
 def _publisher(status="failure", *, check_id=11):
@@ -1376,8 +1379,10 @@ def test_every_watch_timeout_stop_names_the_final_context_state(tmp_path, capsys
     assert expected in capsys.readouterr().out
 
 
-def test_loop_budget_exhausted_by_earlier_rounds_names_the_final_context_state(tmp_path, monkeypatch, capsys):
-    runner = _approved_runner(
+def _repaired_runner(**kwargs):
+    """One coder repair, which moves the head, between two approving reviews."""
+    kwargs.setdefault("runs", {4242: _ordinary_run(head=REPAIRED_HEAD)})
+    return _approved_runner(
         codex_outputs=[
             structured_pr_review(state="approved", summary="Approved."),
             structured_pr_review(
@@ -1388,23 +1393,48 @@ def test_loop_budget_exhausted_by_earlier_rounds_names_the_final_context_state(t
         claude_outputs=[
             structured_coder_followup(state="blocking", summary="Fixed.", addressed_items=["item-1"]),
         ],
+        **kwargs,
     )
+
+
+def _run_to_watch_stop(runner, config, *, auto_merge):
+    """A watch budget stop exits 0 when only watching and raises under auto-merge."""
+    if auto_merge:
+        with pytest.raises(AgentLoopError):
+            run_pr_loop(runner, pr_number=77, config=config)
+    else:
+        assert run_pr_loop(runner, pr_number=77, config=config) == 0
+
+
+@pytest.mark.parametrize("auto_merge", [False, True])
+def test_loop_budget_exhausted_by_earlier_rounds_names_the_final_context_state(
+    tmp_path, monkeypatch, capsys, auto_merge
+):
+    runner = _repaired_runner()
     snapshot = _board(_tests("in_progress"), _final_status("pending"), required=("tests", "final-ci/exact-head"))
     monkeypatch.setattr(pr_loop_module, "get_pr_checks", lambda *_a, **_k: snapshot)
     failing = _board(_tests("failure"), required=("tests",))
-    monkeypatch.setattr(
-        pr_loop_module, "watch_pr_checks",
-        lambda *a, **k: CiWatchOutcome(
+    watches = []
+
+    def watch(*_args, **kwargs):
+        watches.append(kwargs["attempts"])
+        return CiWatchOutcome(
             status="failed", pr_checks=failing, failed_checks=failing.failing,
             head_sha=HEAD, attempts_used=1,
+        )
+
+    monkeypatch.setattr(pr_loop_module, "watch_pr_checks", watch)
+
+    _run_to_watch_stop(
+        runner,
+        _loop_config(
+            tmp_path, ci_timeout_seconds=30, ci_poll_interval_seconds=30, auto_merge=auto_merge,
         ),
+        auto_merge=auto_merge,
     )
 
-    assert run_pr_loop(
-        runner, pr_number=77,
-        config=_loop_config(tmp_path, ci_timeout_seconds=30, ci_poll_interval_seconds=30),
-    ) == 0
-
+    assert watches == [1]
+    assert runner.merges() == []
     assert len(runner.claude_calls()) == 1
     stop = runner.comments[-1]
     assert "final-ci/exact-head: pending" in stop
@@ -1442,6 +1472,174 @@ def test_loop_ordinary_rerun_refused_when_resolver_reads_consume_the_deadline(tm
     assert elapsed["expired"]
     assert runner.reruns == []
     assert runner.claude_calls() == []
+    assert runner.merges() == []
+    out = capsys.readouterr().out
+    assert "CI watch timed out" in out and "no rerun was issued" in out
+
+
+# -- #2286: only time inside the watch is charged to --ci-timeout-seconds ------
+
+
+def _record_watches(monkeypatch, clock):
+    """Record each watch's entry budget and the clock seconds it consumed."""
+    watches = []
+    real_watch = pr_loop_module.watch_pr_checks
+
+    def watch(*args, **kwargs):
+        entry = {
+            "deadline": kwargs["deadline"], "seconds": kwargs["deadline"] - clock.now,
+            "attempts": kwargs["attempts"],
+        }
+        watches.append(entry)
+        started = clock.now
+        outcome = real_watch(*args, **kwargs)
+        entry["spent"] = clock.now - started
+        entry["polls"] = outcome.attempts_used
+        return outcome
+
+    monkeypatch.setattr(pr_loop_module, "watch_pr_checks", watch)
+    return watches
+
+
+def _charge_board_reads(monkeypatch, clock, seconds):
+    """Make each watcher board read take time; ``seconds`` lists the first reads."""
+    costs = list(seconds)
+    read_board = github_module.get_pr_checks
+
+    def read(*args, **kwargs):
+        clock.advance(costs.pop(0) if len(costs) > 1 else costs[0])
+        return read_board(*args, **kwargs)
+
+    monkeypatch.setattr(github_module, "get_pr_checks", read)
+
+
+PENDING = _board(_tests("in_progress"))
+TEST_FAILURE = _board(_tests("failure"), _publisher("success"))
+
+
+def test_loop_slow_repair_leaves_the_unspent_watch_time_for_the_next_watch(tmp_path, monkeypatch, capsys):
+    runner = _repaired_runner()
+    _install_boards(
+        monkeypatch, snapshot=PENDING,
+        watcher=[
+            *[PENDING] * 4, TEST_FAILURE,
+            *[PENDING] * 5, _board(_tests(check_id=20), _publisher("success", check_id=21)),
+        ],
+    )
+    clock = WatchClock(monkeypatch, runner, coder=(900,), reviewer=(50, 300))
+    watches = _record_watches(monkeypatch, clock)
+
+    assert run_pr_loop(runner, pr_number=77, config=_loop_config(tmp_path)) == 0
+
+    # 120 of 600 seconds were watched; the 1200-second repair costs nothing.
+    assert clock.agent_seconds == 1250
+    assert [(w["seconds"], w["attempts"]) for w in watches] == [(600, 20), (480, 15)]
+    assert [w["polls"] for w in watches] == [5, 6]
+    assert len(runner.claude_calls()) == 1
+    out = capsys.readouterr().out
+    assert "is merge-ready after CI watch completed" in out
+    assert "CI watch timed out" not in out
+
+
+@pytest.mark.parametrize("auto_merge", [False, True])
+def test_loop_time_spent_by_earlier_watch_allows_one_poll_then_times_out(
+    tmp_path, monkeypatch, capsys, auto_merge
+):
+    runner = _repaired_runner()
+    _install_boards(monkeypatch, snapshot=PENDING, watcher=[TEST_FAILURE, PENDING])
+    clock = WatchClock(monkeypatch, runner, coder=(900,))
+    _charge_board_reads(monkeypatch, clock, [610, 0])
+    watches = _record_watches(monkeypatch, clock)
+
+    _run_to_watch_stop(runner, _loop_config(tmp_path, auto_merge=auto_merge), auto_merge=auto_merge)
+
+    assert clock.agent_seconds == 900
+    assert [(w["seconds"], w["attempts"], w["polls"]) for w in watches] == [(600, 20, 1), (-10, 19, 1)]
+    assert clock.sleeps == []
+    assert runner.merges() == []
+    assert "CI watch timed out" in capsys.readouterr().out
+
+
+def test_loop_total_watch_time_across_rounds_stays_within_one_budget(tmp_path, monkeypatch, capsys):
+    runner = _repaired_runner()
+    _install_boards(monkeypatch, snapshot=PENDING, watcher=[*[PENDING] * 4, TEST_FAILURE, PENDING])
+    clock = WatchClock(monkeypatch, runner, coder=(900,), reviewer=(0, 300))
+    _charge_board_reads(monkeypatch, clock, [10])
+    watches = _record_watches(monkeypatch, clock)
+
+    assert run_pr_loop(runner, pr_number=77, config=_loop_config(tmp_path)) == 0
+
+    assert clock.agent_seconds == 1200
+    assert len(watches) == 2
+    # One poll is a 30-second sleep plus a 10-second board read.
+    assert 600 <= sum(w["spent"] for w in watches) <= 640
+    assert watches[1]["polls"] < watches[1]["attempts"]
+    assert "CI watch timed out" in capsys.readouterr().out
+
+
+def test_loop_plumbing_rerun_after_slow_repair_uses_the_second_watch_deadline(tmp_path, monkeypatch, capsys):
+    runner = _repaired_runner()
+    _install_boards(
+        monkeypatch, snapshot=PENDING,
+        watcher=[
+            PENDING, TEST_FAILURE,
+            PENDING, _board(_tests(), _publisher()),
+            _board(_tests(), _publisher("in_progress", check_id=12)),
+            _board(_tests(), _publisher("success", check_id=12)),
+        ],
+    )
+    clock = WatchClock(monkeypatch, runner, coder=(900,))
+    watches = _record_watches(monkeypatch, clock)
+    rerun_deadlines = []
+    real_rerun = pr_loop_module.rerun_ordinary_failed_jobs
+
+    def rerun(*args, **kwargs):
+        rerun_deadlines.append(kwargs["deadline"])
+        clock.advance(15)
+        return real_rerun(*args, **kwargs)
+
+    monkeypatch.setattr(pr_loop_module, "rerun_ordinary_failed_jobs", rerun)
+
+    assert run_pr_loop(runner, pr_number=77, config=_loop_config(tmp_path)) == 0
+
+    # The rerun's own 15 seconds stay charged: 600 - 30, then 570 - 30 - 15.
+    assert clock.agent_seconds == 900
+    assert [w["seconds"] for w in watches] == [600, 570, 525]
+    assert rerun_deadlines == [watches[1]["deadline"]] == [watches[2]["deadline"]]
+    assert len(runner.reruns) == 1
+    assert len(runner.claude_calls()) == 1
+    assert "is merge-ready after CI watch completed" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("auto_merge", [False, True])
+@pytest.mark.parametrize("spent_by", ["watching", "verification-reads"])
+def test_loop_plumbing_failure_with_unspent_time_used_up_issues_no_rerun(
+    tmp_path, monkeypatch, capsys, spent_by, auto_merge
+):
+    runner = _repaired_runner()
+    _install_boards(
+        monkeypatch, snapshot=PENDING,
+        watcher=[PENDING, TEST_FAILURE, _board(_tests(), _publisher())],
+    )
+    clock = WatchClock(monkeypatch, runner, coder=(900,))
+    watches = _record_watches(monkeypatch, clock)
+    if spent_by == "watching":
+        _charge_board_reads(monkeypatch, clock, [0, 0, 570])
+    else:
+        real_read_jobs = github_module.read_run_jobs
+
+        def read_jobs(*args, **kwargs):
+            clock.advance(570)
+            return real_read_jobs(*args, **kwargs)
+
+        monkeypatch.setattr(github_module, "read_run_jobs", read_jobs)
+
+    _run_to_watch_stop(runner, _loop_config(tmp_path, auto_merge=auto_merge), auto_merge=auto_merge)
+
+    assert clock.agent_seconds == 900
+    assert [w["seconds"] for w in watches] == [600, 570]
+    assert runner.reruns == []
+    assert len(runner.claude_calls()) == 1
     assert runner.merges() == []
     out = capsys.readouterr().out
     assert "CI watch timed out" in out and "no rerun was issued" in out
