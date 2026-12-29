@@ -11257,6 +11257,13 @@ same-command pass can supersede an earlier failure. No prefix matching is used:
 a look-alike name such as `CLAUDE_CODE_MESSAGING_OTHER` or
 `CODEX_TOOL_CALL_ID_SUFFIX` still changes the identity.
 
+agent-loop's own run labels (`AGENT_LOOP_RUN_REPO`, `AGENT_LOOP_RUN_ID`,
+`AGENT_LOOP_RUN_ISSUE` and `AGENT_LOOP_RUN_PR`) are exact-name exclusions too.
+They only label worker telemetry lines, and `AGENT_LOOP_RUN_PR` is unset until
+the PR exists, so the same command keeps the same identity in the
+implementation turn and in later PR turns. `run-tests --rerun` takes these
+labels from the current request, not from the recorded run.
+
 Broker-owned detached runs (submit, then wait across several shell calls) are
 deferred: they need a new authenticated request type, pending receipts and
 turn-end semantics. Until then a serial suite that exceeds the watchdog

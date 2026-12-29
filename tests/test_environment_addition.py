@@ -803,6 +803,26 @@ def test_reconcile_names_nothing_for_a_pass_whose_label_was_withdrawn():
     assert evidence.environment_differences == ()
 
 
+@pytest.mark.parametrize("failed", [
+    {"outcome": "timed_out", "returncode": 124},
+    {"outcome": "failed", "command": ("npm", "test")},
+], ids=["timed-out", "not-pytest"])
+def test_the_pr_label_never_keeps_a_failure_open_or_adds_a_caveat(failed):
+    # Issue #2288: neither row has per-test results, so the added-variable rule
+    # could not clear these failures if the label took part in the comparison.
+    same = {"test_outcomes": None, "command": failed.get("command", COMMAND)}
+    evidence = _reconcile(
+        _row("f", failed["outcome"], 0, BASE, **same, returncode=failed.get("returncode", 1)),
+        _row("p", "passed", 1, {**BASE, "AGENT_LOOP_RUN_PR": "2288"}, **same),
+    )
+    rows = _by_receipt(evidence)
+    assert rows["f"].superseded_by == "p"
+    assert evidence.authoritative_failures == () and evidence.environment_differences == ()
+    assert rows["p"].environment_state == "equivalent"
+    for row in rows.values():
+        assert names_from_caveats(row.caveats) == () and ENVIRONMENT_DIFFERS_CAVEAT not in row.caveats
+
+
 VALUES = ("private-value-one-2280", "private-value-two-2280")
 SIMPLE = {"test_sample.py": "def test_plain():\n    pass\n"}
 
@@ -838,6 +858,16 @@ def test_broker_result_is_silent_for_equivalent_environments(tmp_path):
     assert [item.environment_difference for item in results] == ["", "", ""]
     assert [row.environment_state for row in evidence.observations] == ["not-compared", "equivalent", "equivalent"]
     assert evidence.environment_differences == ()
+
+
+@needs_linux
+def test_broker_result_is_silent_when_the_pr_label_appears(tmp_path):
+    with _Broker(tmp_path, SIMPLE) as broker:
+        first, second = broker.run(), broker.run(AGENT_LOOP_RUN_PR="2288")
+        evidence = broker.evidence()
+    assert (first.outcome, second.outcome) == ("passed", "passed"), second.output_tail
+    assert (first.environment_difference, second.environment_difference) == ("", "")
+    assert [row.environment_state for row in evidence.observations] == ["not-compared", "equivalent"]
 
 
 @needs_linux

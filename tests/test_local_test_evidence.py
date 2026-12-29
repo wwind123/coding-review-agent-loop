@@ -40,6 +40,7 @@ from coding_review_agent_loop.local_test_evidence import (
 from coding_review_agent_loop.environment_addition import describe_environment_difference
 from coding_review_agent_loop.containment import open_confined_cwd
 from coding_review_agent_loop.runner import Runner
+from coding_review_agent_loop.worker_telemetry import ATTRIBUTION_ENV
 import coding_review_agent_loop.local_test_evidence as evidence_module
 import coding_review_agent_loop.validated_agent as validated_agent
 
@@ -267,9 +268,34 @@ def test_per_turn_session_variables_keep_environment_identity_equivalent():
     assert registry.compare(registry.capture(first), registry.capture(reconfigured)) == "different"
 
 
+@pytest.mark.parametrize("name", sorted(ATTRIBUTION_ENV.values()))
+def test_run_labels_keep_environment_identity_equivalent(name):
+    # Issue #2288: the PR label appears only once the PR exists.
+    registry = EnvironmentIdentityRegistry()
+    unset = registry.capture({"PATH": "/usr/bin"})
+    first = registry.capture({"PATH": "/usr/bin", name: "1"})
+    second = registry.capture({"PATH": "/usr/bin", name: "2"})
+    assert registry.compare(unset, first) == "equivalent"
+    assert registry.compare(first, second) == "equivalent"
+    assert registry.compare(second, unset) == "equivalent"
+
+
+def test_every_run_label_is_an_environment_exclusion():
+    # ENVIRONMENT_EXCLUSIONS spells the names out; this catches a new label.
+    assert set(ATTRIBUTION_ENV.values()) <= ENVIRONMENT_EXCLUSIONS
+
+
+def test_lookalike_run_label_added_later_is_a_different_environment():
+    lookalike = "AGENT_LOOP_RUN_PR_SUFFIX"
+    assert lookalike not in ENVIRONMENT_EXCLUSIONS
+    registry = EnvironmentIdentityRegistry()
+    unset = registry.capture({"PATH": "/usr/bin"})
+    assert registry.compare(unset, registry.capture({"PATH": "/usr/bin", lookalike: "1"})) == "different"
+
+
 @pytest.mark.parametrize(
     "lookalike", ["CLAUDE_CODE_MESSAGING_OTHER", "CLAUDE_PID_SUFFIX", "INVOCATION_ID_X",
-                  "CODEX_TOOL_CALL_ID_SUFFIX"]
+                  "CODEX_TOOL_CALL_ID_SUFFIX", "AGENT_LOOP_RUN_PR_SUFFIX"]
 )
 def test_lookalike_session_variable_names_remain_in_environment_identity(lookalike):
     assert lookalike not in ENVIRONMENT_EXCLUSIONS
