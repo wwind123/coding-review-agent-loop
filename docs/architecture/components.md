@@ -280,7 +280,10 @@ is rejected because no parent-observed collected-node-id set is recorded.
 ## Clearance by added environment variables (#2268)
 
 `environment_addition.py` is a leaf module that owns the one relaxation of the
-live environment check. The `_agent_loop_worker_cap` plugin registers a recorder
+live environment check. It also holds `ENVIRONMENT_EXCLUSIONS`, the exact names
+left out of the comparison, including agent-loop's own run labels (#2288);
+`local_test_evidence.py` re-exports it and `--rerun` takes those names from the
+current request. The `_agent_loop_worker_cap` plugin registers a recorder
 on the claimed Config only and writes one `outcomes` record to the private
 worker report: the exit code plus SHA-256 digests of the failed (exit 1) or
 passed (exit 0) node ids, and no digests after a failed collect report. The

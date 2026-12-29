@@ -36,6 +36,7 @@ from typing import Any, Iterable, Mapping, Sequence
 from .environment_addition import (
     ADDED_ENVIRONMENT_CAVEAT_PREFIX,
     ADDITION_REASONS,
+    ENVIRONMENT_EXCLUSIONS,
     MISSING_VARIABLE_RULE,
     TestOutcomes,
     BROKER_ENVIRONMENT_DIFFERENCE_FIELD,
@@ -150,82 +151,6 @@ _REDACTED_VALUE_RE = re.compile(r"<(?:redacted|sha256):[0-9a-f]{16}>")
 _USERINFO_PLACEHOLDER_RE = re.compile(r"<userinfo:[0-9a-f]{16}>")
 _REPO_RELATIVE_RE = re.compile(
     r"^(?:\.?\.?/)?(?:src|tests?|docs|helpers|lib|app|packages?)/[^\s]+$"
-)
-
-# These are exact names by design.  Do not turn this into prefix matching:
-# e.g. TEST_SECRET_VALUE remains part of the effective environment identity.
-ENVIRONMENT_EXCLUSIONS = frozenset(
-    {
-        "AGENT_LOOP_TEST_BROKER_ENDPOINT",
-        "AGENT_LOOP_TEST_BROKER_CAPABILITY",
-        "AGENT_LOOP_TEST_BROKER_PROTOCOL",
-        "AGENT_LOOP_INVOCATION_ID",
-        "AGENT_LOOP_CODER_TEST_TIMEOUT_CEILING_SECONDS",
-        # Orchestrator-authored shell facts (#1343): the configured test
-        # interpreter is already in the argv, and a backend-specific shell cap
-        # must never split identity between a Claude coder and other backends.
-        "AGENT_LOOP_TEST_PYTHON",
-        "AGENT_LOOP_SHELL_CAP_MS",
-        "BASH_DEFAULT_TIMEOUT_MS",
-        "BASH_MAX_TIMEOUT_MS",
-        # Claude-coder-only background-tasks switch (#2157), same class.
-        "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS",
-        # Worker-budget control values and wrapper-private plugin state.
-        "AGENT_LOOP_TEST_WORKERS",
-        "AGENT_LOOP_TEST_WORKER_ENFORCEMENT",
-        "AGENT_LOOP_WORKER_CAP_SPEC",
-        "AGENT_LOOP_WORKER_CAP_NESTED",
-        "AGENT_LOOP_PUBLIC_RESPONSE_BELOW",
-        # Broker-owned per-request fixture state directory (#1326); the
-        # fixture identity itself keys fixture rows apart.
-        "AGENT_LOOP_FIXTURE_STATE_DIR",
-        # Client tool identity (#1632): diagnostic only, popped by the broker.
-        "AGENT_LOOP_RUN_TESTS_TOOL_COMMIT",
-        "AGENT_LOOP_RUN_TESTS_TOOL_DIRTY",
-        "AGENT_LOOP_RUN_TESTS_TOOL_PACKAGE",
-        # Advisory per-run-worktree remedy selector (#1651): presentation
-        # only, so spoofing, stripping or changing it never splits identity.
-        "AGENT_LOOP_WORKTREE_DEPENDENCY_HINT",
-        "PWD",
-        "OLDPWD",
-        "SHLVL",
-        "_",
-        "CLAUDE_CODE_SESSION_ID",
-        "CLAUDE_CODE_CHILD_SESSION",
-        "CODEX_SESSION_ID",
-        "CODEX_THREAD_ID",
-        # Codex changes this metadata on every shell tool call (#1720).
-        "CODEX_TOOL_CALL_ID",
-        # Per-process and per-session agent and systemd values (#1346): they
-        # change with every coder process or systemd invocation and would split
-        # identity between turns running the same command, the #1329 deadlock
-        # class. Exact names only; stable configuration such as CLAUDE_EFFORT
-        # stays in the identity.
-        "CLAUDE_PID",
-        "CLAUDE_CODE_MESSAGING_SOCKET",
-        "CLAUDE_CODE_MESSAGING_TOKEN",
-        "CLAUDE_CODE_BRIDGE_SESSION_ID",
-        "INVOCATION_ID",
-        "JOURNAL_STREAM",
-        "SYSTEMD_EXEC_PID",
-        "SSH_CLIENT",
-        "SSH_CONNECTION",
-        "SSH_TTY",
-        "SSH_AUTH_SOCK",
-        "XDG_SESSION_ID",
-        "XDG_SESSION_TYPE",
-        "XDG_SESSION_CLASS",
-        "XDG_SESSION_DESKTOP",
-        "XDG_CURRENT_DESKTOP",
-        "XDG_RUNTIME_DIR",
-        "DBUS_SESSION_BUS_ADDRESS",
-        "TMUX",
-        "TMUX_PANE",
-        "TERM",
-        "TERM_PROGRAM",
-        "TERM_PROGRAM_VERSION",
-        "COLORTERM",
-    }
 )
 
 

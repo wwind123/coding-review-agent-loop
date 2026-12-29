@@ -695,6 +695,37 @@ def test_exact_rerun_replays_the_recorded_failure_and_supersedes_it(tmp_path):
     assert json.loads(encoded)["observations"][1]["rerun_of"] == failure.receipt_id
 
 
+def test_rerun_is_labelled_with_the_current_run_and_keeps_other_recorded_values(tmp_path):
+    # Issue #2288: the run labels come from the request, everything else is replayed.
+    root = _git_repo(tmp_path / "repo")
+    registry = EnvironmentIdentityRegistry()
+    calls, server = _injected_server(
+        root, catalog=RerunCatalog(), outcomes=["failed", "passed"], registry=registry,
+    )
+    recorded = {"AGENT_LOOP_RUN_ID": "old-run", "AGENT_LOOP_RUN_ISSUE": "2288", TEMP_NAME: TEMP_VALUE}
+    current = {"AGENT_LOOP_RUN_ID": "new-run", "AGENT_LOOP_RUN_PR": "2290", TEMP_NAME: "current-value"}
+    try:
+        first = BrokerClient(_client_env(server, **recorded)).run(list(K_ARGV), timeout_seconds=5, cwd=root)
+        replay = BrokerClient(_client_env(server, **current)).run(
+            [], timeout_seconds=5, cwd=root, rerun_of=first.receipt_id,
+        )
+        journal = list(server.journal)
+    finally:
+        server.stop()
+    assert (first.outcome, replay.outcome) == ("failed", "passed")
+    replayed = calls[1][2]
+    assert replayed["AGENT_LOOP_RUN_ID"] == "new-run" and replayed["AGENT_LOOP_RUN_PR"] == "2290"
+    # A label recorded earlier but absent now is dropped, not replayed.
+    assert "AGENT_LOOP_RUN_ISSUE" not in replayed
+    assert replayed[TEMP_NAME] == TEMP_VALUE
+    evidence = reconcile_test_observations(
+        journal, current_head=_git(root, "rev-parse", "HEAD").strip(),
+        current_snapshot=stable_tracked_tree_snapshot(root), registry=registry,
+    )
+    assert evidence.observations[0].superseded_by == replay.receipt_id
+    assert evidence.authoritative_failures == ()
+
+
 def test_rerun_refusals_run_nothing_and_record_nothing(tmp_path):
     root = _git_repo(tmp_path / "repo")
     other = _git_repo(tmp_path / "other")
