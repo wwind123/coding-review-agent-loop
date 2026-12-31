@@ -13,6 +13,7 @@ a replay supersedes a failure only through ``_can_supersede``.
 from __future__ import annotations
 
 import os
+import re
 import shlex
 from collections import OrderedDict
 from dataclasses import dataclass, field
@@ -20,7 +21,7 @@ from pathlib import Path
 from threading import Lock
 from typing import Mapping, Sequence
 
-from .environment_addition import MISSING_VARIABLE_RULE
+from .environment_addition import MISSING_VARIABLE_RULE, names_only_line
 from .local_test_evidence import (
     BROKER_FIXTURE_FIELD,
     BROKER_REFUSAL_DIAGNOSTIC_BYTES,
@@ -226,6 +227,48 @@ def resolve_rerun_request(
     if entry.fixture is not None:
         rebuilt[BROKER_FIXTURE_FIELD] = entry.fixture
     return rebuilt, None
+
+
+# Codex prepends a directory of this shape to PATH for every process it starts.
+_CODEX_PATH_ENTRY_RE = re.compile(r"(?:.*/)?tmp/arg0/codex-arg0[^/]*/?")
+
+
+def _comparable_value(name: str, value: str | None) -> str | None:
+    """The value the ignored-variable check compares; display only (#2292)."""
+    if name != "PATH" or value is None:
+        return value
+    return os.pathsep.join(
+        item for item in value.split(os.pathsep) if not _CODEX_PATH_ENTRY_RE.fullmatch(item)
+    )
+
+
+def ignored_rerun_variables(validated: Mapping[str, object], rebuilt: Mapping[str, object]) -> str:
+    """A names-only line for request variables the replay does not use, or ``""`` (#2292).
+
+    Diagnostic only: it never carries a value, never raises and never enters
+    the rebuilt request.  Refreshed names are equal in both environments.  A
+    variable that was recorded but is unset now is not mentioned.
+    """
+    try:
+        current = dict(validated.get("environment") or {})  # type: ignore[call-overload]
+        replayed = dict(rebuilt.get("environment") or {})  # type: ignore[call-overload]
+        names = [
+            name for name in sorted(current)
+            if _comparable_value(name, current[name]) != _comparable_value(name, replayed.get(name))
+        ]
+        if not names:
+            return ""
+        return names_only_line(
+            names,
+            head="variable(s) ignored by --rerun, which replays the recorded environment: ",
+            tail=(
+                "; values are never shown; to use them, run "
+                "NAME=... agent-loop run-tests -- <same command>"
+            ),
+            safe_text=_safe_text,
+        )
+    except Exception:  # noqa: BLE001 - a diagnostic must never fail a rerun
+        return ""
 
 
 def _rerun_refusal_frame(code: str) -> dict[str, object]:

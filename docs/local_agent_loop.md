@@ -2482,6 +2482,17 @@ through the unchanged rules above. A replay after the tracked tree changed
 runs but does not supersede. A replay uses the recorded environment, so when a
 missing variable caused the failure it fails again.
 
+A variable that you set or change for the `--rerun` call itself is therefore
+ignored, and the wrapper says so with names only (issue #2292):
+
+```text
+agent-loop: variable(s) ignored by --rerun, which replays the recorded environment: NAME; values are never shown; to use them, run NAME=... agent-loop run-tests -- <same command>
+```
+
+Names refreshed from the current request and the per-process directory that
+Codex puts on `PATH` are left out, and a recorded variable that is now unset is
+not mentioned. At most 16 names are listed; the rest are counted.
+
 These requests are refused before anything runs, with a not-evidence message,
 and record nothing:
 
@@ -2542,7 +2553,8 @@ exact rerun is the path.
 #### Failures caused by a missing environment variable
 
 A test can fail only because a variable, such as a service address, was unset.
-An exact rerun replays that environment and fails again. Instead, set the
+An exact rerun replays that environment and fails again, even when the variable
+is set on the `--rerun` call, which only prints that it was ignored. Instead, set the
 variable on the `run-tests` process and repeat the same command (issue #2268):
 
 ```bash
@@ -3051,21 +3063,50 @@ recorded (bounded) on the fixture record. Foreign processes are listed as
 cleanup. These diagnostics, the foreign-scope warnings below and a hint to
 declare a scope when undetermined processes remain travel in the broker's
 response beside the fixture record (never inside it) and `run-tests` prints
-them as `agent-loop fixture:` lines. No flagged or foreign process is killed. When the run cgroup or the
-broker identity cannot be read (for example without cgroup v2) the census
-stays host-wide: every in-window process is flagged as before and nothing is
-foreign. An unreadable `/proc` entry, a census that exceeds its bound
-(including during classification, which never returns a partial result), or a
-host-authority check that fails again at census time yields
-`cleanup=unconfirmed`. Both states are never citable.
+them as `agent-loop fixture:` lines. No flagged or foreign process is killed.
+
+An ordinary `--fixture` run and a `--rerun` print the same lines (issue #2292).
+The first 8 escaped processes each get one line, and a second one when a scope
+would clear them:
+
+```text
+agent-loop fixture: escaped process pid=4242 uid=1000 comm=sleep attribution=undetermined reason=external-unscoped (no declared foreign scope covers it) cgroup=/user.slice/user-1000.slice/user@1000.service/tmux-spawn-6c3e.scope
+agent-loop fixture: suggested scope for pid 4242: --fixture-foreign-scope '/user.slice/user-1000.slice/user@1000.service/tmux-spawn-*.scope' (operator option on the orchestrator command)
+```
+
+`reason` says why the process could not be proved unrelated. `cgroup` is the
+full unified path. The output is limited to 24 lines of 480 bytes, and anything
+left out is stated: a cgroup that does not fit ends with `[cgroup cut short;
+read /proc/PID/cgroup]`, a pattern that does not fit is only said to exist, and
+omitted processes and lines are counted. When scopes are declared and
+undetermined processes remain, a `for information` line names the declared
+patterns that matched no flagged or foreign process. That is not an error: the
+pattern may have had nothing to match in this run. The lines are diagnostic
+only and are not stored.
+
+When the run cgroup or the broker identity cannot be read (for example without
+cgroup v2) the census stays host-wide: every in-window process is flagged as
+before and nothing is foreign. An unreadable `/proc` entry, a census that
+exceeds its bound (including during classification, which never returns a
+partial result), or a host-authority check that fails again at census time
+yields `cleanup=unconfirmed`. Both states are never citable.
 
 **Declaring foreign scopes.** On a shared host, other sessions' long-lived
 processes that start during the window are `undetermined` until the operator
 declares their scope. Declare it on the orchestrator command (`issue`, `task`,
-`pr`, `managed-pr`, `discuss`), never on `run-tests`:
+`pr`, `managed-pr`, `discuss`), never on `run-tests`.
+
+Do not copy a path from this page, because the layout differs between hosts.
+Use the pattern that `run-tests` suggests, or copy the `cgroup=` path it prints
+for the process. For a process that is still running you can also read
+`/proc/PID/cgroup` and drop the leading `0::`. On some hosts a tmux scope sits
+under `app.slice`, on others directly under `user@UID.service`:
 
 ```bash
+# Scope under app.slice:
 agent-loop pr 123 --fixture-foreign-scope '/user.slice/user-1000.slice/user@1000.service/app.slice/tmux-spawn-*.scope'
+# Scope directly under user@UID.service:
+agent-loop pr 123 --fixture-foreign-scope '/user.slice/user-1000.slice/user@1000.service/tmux-spawn-*.scope'
 ```
 
 `--fixture-foreign-scope GLOB` is repeatable and is matched with `fnmatch`
@@ -3088,7 +3129,9 @@ outside the run with no structural tie to it (`external-unscoped`), the
 receipt keeps outcome `passed` but is marked census-limited. This applies only
 when the inner command, setup and teardown all exited 0, the run cgroup was
 readable and the escaped list is complete. A census-limited receipt is still
-not citable and never supersedes a failure. Its risk-matrix row is reported as
+not citable and never supersedes a failure. `run-tests` says so in an
+`agent-loop fixture: this receipt is census-limited` line, and a `--rerun` then
+omits its citation advice. Its risk-matrix row is reported as
 `census-limited-execution` with the receipt id, and the PR loop stops for a
 human decision at the first review where such rows are the only remaining
 blockers, instead of waiting for `--no-progress-rounds`. The stop names each

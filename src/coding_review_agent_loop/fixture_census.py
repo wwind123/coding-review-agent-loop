@@ -17,12 +17,13 @@ the few functions that decode round evidence import that module lazily.
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 from typing import Any
 
 from .fixture_supervisor import (
     ATTRIBUTION_UNDETERMINED,
+    CUT_NOTICE,
     OWNERSHIP_ANCESTRY_INCOMPLETE,
     OWNERSHIP_CGROUP_UNREADABLE,
     OWNERSHIP_EXTERNAL,
@@ -33,6 +34,7 @@ from .fixture_supervisor import (
     PROOF_PID1_PARENT,
     PROOF_RECYCLED,
     PROOF_SCOPE_DISCARDED,
+    unified_cgroup_path,
 )
 
 FIXTURE_CLEANUP_CENSUS_ONLY_CAVEAT = (
@@ -58,6 +60,27 @@ CENSUS_ENTRY_FIELDS = frozenset({
 })
 CENSUS_FIELDS = frozenset({"census_limited", "foreign_scopes_declared", "entries_total", "entries"})
 INCOMPLETE_REMEDY = "census details incomplete; no --fixture-foreign-scope glob can be suggested"
+# Issue #2292: why a flagged process could not be proved unrelated.
+REASON_TEXT = {
+    OWNERSHIP_RUN: "it belongs to this run",
+    OWNERSHIP_EXTERNAL: "no declared foreign scope covers it",
+    OWNERSHIP_CGROUP_UNREADABLE: "the cgroup of this process or of the run is unknown",
+    OWNERSHIP_ANCESTRY_INCOMPLETE: "its parent chain is incomplete",
+    PROOF_PID1_PARENT: "its parent chain leads to init, so its origin is unknown",
+    PROOF_PARENT_CGROUP: "an ancestor is in another cgroup",
+    PROOF_NO_ANCHOR: "no ancestor from before the run was found",
+    PROOF_RECYCLED: "a parent pid was reused",
+    PROOF_IDENTITY_CHANGED: "a process changed during the check",
+    PROOF_SCOPE_DISCARDED: "a scope for its cgroup would be discarded",
+}
+# The processes the fixture record lists; the live lines cover the same ones.
+MAX_LISTED_ESCAPES = 8
+ESCAPED_LINE_PREFIX = "escaped process pid="
+CENSUS_LIMITED_RECEIPT_TEXT = (
+    "this receipt is census-limited: the tests passed, but some processes could not be proved "
+    "unrelated to the run, so it cannot be cited as evidence"
+)
+_UNBOUNDED = 1 << 20
 _COMM_RE = re.compile(r"^[^\x00-\x1f\x7f`]*$")
 
 
@@ -196,6 +219,20 @@ class CensusFact:
         )
 
 
+def _suggested_pattern(item: Mapping[str, object]) -> str | None:
+    """The supervisor's suggested scope, when it is a valid operator option value."""
+    suggested = item.get("suggested_scope")
+    if not isinstance(suggested, str) or item.get("glob_clearable") is not True:
+        return None
+    from .config import validate_fixture_foreign_scopes
+
+    try:
+        validate_fixture_foreign_scopes((suggested,))
+    except Exception:
+        return None
+    return suggested
+
+
 def _entry_from_event(item: Mapping[str, object]) -> CensusEntry | None:
     pid, ppid = item.get("pid"), item.get("ppid")
     if not _is_int(pid) or pid <= 0:
@@ -207,20 +244,11 @@ def _entry_from_event(item: Mapping[str, object]) -> CensusEntry | None:
     ownership = item.get("ownership") if item.get("ownership") in OWNERSHIPS else OWNERSHIP_ANCESTRY_INCOMPLETE
     clearable = item.get("glob_clearable") is True
     failure = item.get("proof_failure") if item.get("proof_failure") in PROOF_FAILURES else None
-    suggested = item.get("suggested_scope")
-    if not isinstance(suggested, str) or not clearable:
+    suggested = _suggested_pattern(item)
+    if suggested is not None and (
+        "'" in suggested or len(suggested.encode("utf-8")) > MAX_CENSUS_CGROUP_BYTES
+    ):
         suggested = None
-    else:
-        from .config import validate_fixture_foreign_scopes
-
-        try:
-            validate_fixture_foreign_scopes((suggested,))
-        except Exception:
-            suggested = None
-        if suggested is not None and (
-            "'" in suggested or len(suggested.encode("utf-8")) > MAX_CENSUS_CGROUP_BYTES
-        ):
-            suggested = None
     return CensusEntry(
         comm=comm, pid=pid, ppid=ppid if _is_int(ppid) and ppid >= 0 else None,
         unified_cgroup=cgroup, cgroup_truncated=truncated, ownership=str(ownership),
@@ -312,6 +340,113 @@ def observation_is_census_limited(observation: object) -> bool:
         return False
     record, readable = _decoded_record(fixture)
     return readable and record_is_census_limited(record)
+
+
+# Live diagnostics (issue #2292) ------------------------------------------------------
+#
+# Rendered from the cleanup event into the broker response, never persisted.
+# ``safe_text(value, limit)`` is the caller's sanitizer; ``limit`` is in bytes.
+
+SafeText = Callable[[object, int], str]
+
+
+def _size(text: str) -> int:
+    return len(text.encode("utf-8", errors="replace"))
+
+
+def fit_line(text: str, limit: int, safe_text: SafeText, *, notice: str = CUT_NOTICE, cut: bool = False) -> str:
+    """Sanitize one line and end it with ``notice`` when any of it is missing."""
+    safe = safe_text(text, _UNBOUNDED)
+    if not cut and _size(safe) <= limit:
+        return safe
+    return _bounded_text(safe, max(0, limit - _size(notice)))[0] + notice
+
+
+def _process_line(
+    kind: str, item: Mapping[str, object], cgroup: str | None, limit: int, safe_text: SafeText, *, facts: str = "",
+) -> str:
+    """One process, with its cgroup last so that a cut never hides anything else."""
+    pid = item.get("pid")
+    raw = item.get("cgroup_text")
+    raw = raw if isinstance(raw, str) else ""
+    if cgroup is None:
+        # Without a ``0::`` path (cgroup v1) keep the lines visibly apart:
+        # sanitizing deletes newlines.
+        cgroup = unified_cgroup_path(raw) or "; ".join(raw.splitlines())
+    comm = safe_text(item.get("comm"), MAX_CENSUS_COMM_BYTES)
+    return fit_line(
+        f"{kind} pid={pid} uid={item.get('uid')} comm={comm} {facts}cgroup={cgroup or 'unreadable'}",
+        limit, safe_text, notice=f" [cgroup cut short; read /proc/{pid}/cgroup]",
+        cut=item.get("cgroup_cut") is True or safe_text(cgroup, _UNBOUNDED) != cgroup,
+    )
+
+
+def foreign_process_line(item: Mapping[str, object], *, limit: int, safe_text: SafeText) -> str:
+    return _process_line("foreign process (declared foreign scope)", item, None, limit, safe_text)
+
+
+def _reason(item: Mapping[str, object]) -> str:
+    if item.get("glob_clearable") is True:
+        code: object = OWNERSHIP_EXTERNAL
+    else:
+        code = item.get("proof_failure") or item.get("ownership")
+    if not isinstance(code, str) or code not in REASON_TEXT:
+        return "unknown"
+    return f"{code} ({REASON_TEXT[code]})"
+
+
+def escaped_process_lines(event: Mapping[str, object], *, limit: int, safe_text: SafeText) -> list[str]:
+    """Each listed escape with its cgroup, reason and suggested scope; at most 17 lines."""
+    raw = event.get("escaped")
+    items = [item for item in raw if isinstance(item, Mapping)] if isinstance(raw, list) else []
+    lines: list[str] = []
+    for item in items[:MAX_LISTED_ESCAPES]:
+        attribution = item.get("attribution")
+        attribution = attribution if attribution in {OWNERSHIP_RUN, ATTRIBUTION_UNDETERMINED} else "unknown"
+        unified = item.get("unified_cgroup")
+        lines.append(_process_line(
+            "escaped process", item, unified if isinstance(unified, str) else None, limit, safe_text,
+            facts=f"attribution={attribution} reason={_reason(item)} ",
+        ))
+        pattern = _suggested_pattern(item)
+        if pattern is None:
+            continue
+        line = (
+            f"suggested scope for pid {item.get('pid')}: --fixture-foreign-scope '{pattern}' "
+            "(operator option on the orchestrator command)"
+        )
+        if "'" in pattern or safe_text(line, limit) != line:
+            line = f"a suggested scope for pid {item.get('pid')} exists but cannot be shown in full"
+        lines.append(line)
+    count = event.get("escaped_count")
+    omitted = max(count if _is_int(count) else 0, len(items)) - min(len(items), MAX_LISTED_ESCAPES)
+    if omitted > 0:
+        lines.append(f"{omitted} more escaped process(es) not listed")
+    return lines
+
+
+def unmatched_scope_line(event: Mapping[str, object], *, limit: int, safe_text: SafeText) -> str:
+    """Name the declared scopes that matched nothing in this run, or ``""``."""
+    raw, count = event.get("unmatched_scopes"), event.get("unmatched_scopes_count")
+    patterns = [item for item in raw if isinstance(item, str)] if isinstance(raw, list) else []
+    total = max(count if _is_int(count) else 0, len(patterns))
+    if not total:
+        return ""
+
+    def render(shown: list[str]) -> str:
+        hidden = total - len(shown)
+        return (
+            "for information: declared foreign scope(s) that matched no flagged or foreign process "
+            "in this run: " + (", ".join(shown) or "none can be shown in full")
+            + (f" (+{hidden} more not shown)" if hidden else "")
+        )
+
+    shown: list[str] = []
+    for pattern in patterns:
+        line = render([*shown, f"'{pattern}'"])
+        if safe_text(line, limit) == line:
+            shown.append(f"'{pattern}'")
+    return render(shown)
 
 
 # Naming -------------------------------------------------------------------------------

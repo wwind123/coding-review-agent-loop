@@ -29,7 +29,13 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 from .errors import AgentLoopError
-from .fixture_census import census_fact_from_event
+from .fixture_census import (
+    census_fact_from_event,
+    escaped_process_lines,
+    fit_line,
+    foreign_process_line,
+    unmatched_scope_line,
+)
 from .fixture_supervisor import (
     HostAuthority,
     HostAuthorityError,
@@ -552,27 +558,20 @@ class FixtureSupervisor:
     def diagnostics(self) -> tuple[str, ...]:
         """Bounded, sanitized operator diagnostics from the cleanup event (issue #1995).
 
-        The supervisor's stderr is discarded, so its scope warnings, foreign
-        processes and the undeclared-scope hint travel in the cleanup event
-        and reach the run-tests client beside the record, never inside it.
+        The supervisor's stderr is discarded, so its findings travel in the
+        cleanup event and reach the run-tests client beside the record, never
+        inside it.  Escaped processes come first (issue #2292): they and the
+        lines an operator can act on always fit under the line cap.
         """
         with self._lock:
             event = self.cleanup_event
         if event is None or self.forced:
             return ()
-        lines: list[str] = []
-        for warning in list(event.get("scope_warnings") or [])[:MAX_DIAGNOSTIC_LINES]:
-            if isinstance(warning, str):
-                lines.append("warning: " + warning)
-        foreign = [item for item in list(event.get("foreign") or [])[:MAX_DIAGNOSTIC_LINES] if isinstance(item, Mapping)]
-        for item in foreign:
-            lines.append(
-                f"foreign process (declared foreign scope) pid={item.get('pid')} uid={item.get('uid')} "
-                f"comm={item.get('comm')} cgroup={item.get('cgroup')}"
-            )
-        count = event.get("foreign_count")
-        if isinstance(count, int) and not isinstance(count, bool) and count > len(foreign):
-            lines.append(f"{count - len(foreign)} more foreign process(es) not listed")
+        limit = MAX_DIAGNOSTIC_BYTES
+        lines = escaped_process_lines(event, limit=limit, safe_text=_safe_text)
+        unmatched = unmatched_scope_line(event, limit=limit, safe_text=_safe_text)
+        if unmatched:
+            lines.append(unmatched)
         escaped = [item for item in list(event.get("escaped") or []) if isinstance(item, Mapping)]
         if event.get("foreign_scopes_declared") is not True and any(
             item.get("attribution") == "undetermined" for item in escaped
@@ -581,7 +580,18 @@ class FixtureSupervisor:
                 "undetermined processes may belong to other sessions; an operator can declare their "
                 "cgroup scope with --fixture-foreign-scope on the orchestrator command"
             )
-        return tuple(_safe_text(line, MAX_DIAGNOSTIC_BYTES) for line in lines[:MAX_DIAGNOSTIC_LINES])
+        for warning in list(event.get("scope_warnings") or []):
+            if isinstance(warning, str):
+                lines.append(fit_line("warning: " + warning, limit, _safe_text))
+        foreign = [item for item in list(event.get("foreign") or []) if isinstance(item, Mapping)]
+        lines.extend(foreign_process_line(item, limit=limit, safe_text=_safe_text) for item in foreign)
+        count = event.get("foreign_count")
+        if isinstance(count, int) and not isinstance(count, bool) and count > len(foreign):
+            lines.append(f"{count - len(foreign)} more foreign process(es) not listed")
+        if len(lines) > MAX_DIAGNOSTIC_LINES:
+            kept = MAX_DIAGNOSTIC_LINES - 1
+            lines[kept:] = [f"{len(lines) - kept} more diagnostic line(s) not shown"]
+        return tuple(_safe_text(line, limit) for line in lines)
 
     def record(self) -> tuple[FixtureRecord, str]:
         """The bounded record and the private (never projected) excerpts."""
