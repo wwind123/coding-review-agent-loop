@@ -2489,9 +2489,10 @@ ignored, and the wrapper says so with names only (issue #2292):
 agent-loop: variable(s) ignored by --rerun, which replays the recorded environment: NAME; values are never shown; to use them, run NAME=... agent-loop run-tests -- <same command>
 ```
 
-Names refreshed from the current request and the per-process directory that
-Codex puts on `PATH` are left out, and a recorded variable that is now unset is
-not mentioned. At most 16 names are listed; the rest are counted.
+Names refreshed from the current request, the per-process directory that Codex
+puts on `PATH` and Claude Code's per-session `CLAUDE_CODE_CHILD_NOTES_DIR` are
+left out, and a recorded variable that is now unset is not mentioned. At most 16
+names are listed; the rest are counted.
 
 These requests are refused before anything runs, with a not-evidence message,
 and record nothing:

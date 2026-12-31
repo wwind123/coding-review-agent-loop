@@ -1265,22 +1265,46 @@ def _ignored_2292(tmp_path, recorded, current):
     return line
 
 
-def test_rerun_with_only_per_turn_differences_prints_no_line_2292(tmp_path):
-    codex = "/home/u/.codex/tmp/arg0/codex-arg0"
-    recorded = {
-        "PATH": f"{codex}AAA:/usr/bin:/bin", "GONE_NOW": "1",
-        **{name: "old" for name in ENVIRONMENT_EXCLUSIONS},
-    }
-    current = {
-        "PATH": f"{codex}BBB:/usr/bin:/bin", "AGENT_LOOP_BROKER_CLIENT_ACKS": "1",
-        **{name: "new" for name in ENVIRONMENT_EXCLUSIONS},
-    }
+_CODEX_2292 = "/home/u/.codex/tmp/arg0/codex-arg0"
+_NOTES_2292 = "CLAUDE_CODE_CHILD_NOTES_DIR"
+
+
+@pytest.mark.parametrize(
+    ("recorded", "current"),
+    [
+        pytest.param(
+            {name: "old" for name in ENVIRONMENT_EXCLUSIONS},
+            {**{name: "new" for name in ENVIRONMENT_EXCLUSIONS}, "AGENT_LOOP_BROKER_CLIENT_ACKS": "1"},
+            id="refreshed-names",
+        ),
+        pytest.param(
+            {"PATH": f"{_CODEX_2292}AAA:/usr/bin:/bin"}, {"PATH": f"{_CODEX_2292}BBB:/usr/bin:/bin"},
+            id="codex-path-changed",
+        ),
+        pytest.param({"PATH": f"{_CODEX_2292}AAA:/usr/bin:/bin"}, {}, id="codex-path-gone"),
+        pytest.param(
+            {_NOTES_2292: "/tmp/claude-1/slug/session-a/started"},
+            {_NOTES_2292: "/tmp/claude-1/slug/session-b/started"},
+            id="claude-notes-changed",
+        ),
+        pytest.param({}, {_NOTES_2292: "/tmp/claude-1/slug/session-b/started"}, id="claude-notes-new"),
+        pytest.param({"GONE_NOW": "1"}, {}, id="recorded-now-unset"),
+    ],
+)
+def test_rerun_with_only_per_turn_differences_prints_no_line_2292(tmp_path, recorded, current):
+    recorded = {"PATH": "/usr/bin:/bin", **recorded}
+    current = {"PATH": "/usr/bin:/bin", **current}
     assert _ignored_2292(tmp_path, recorded, current) == ""
-    assert _ignored_2292(tmp_path, recorded, {**current, "PATH": "/usr/bin:/bin"}) == ""
-    # Any other PATH change is named, and PATH itself stays in the identity.
-    changed = _ignored_2292(tmp_path, recorded, {**current, "PATH": f"{codex}BBB:/opt/private:/usr/bin:/bin"})
-    assert f"{IGNORED_2292}PATH;" in changed and "/opt/private" not in changed
-    assert "PATH" not in ENVIRONMENT_EXCLUSIONS
+    # A variable the coder set is still named, and only that one.
+    named = _ignored_2292(tmp_path, recorded, {**current, TEMP_NAME: TEMP_VALUE})
+    assert f"{IGNORED_2292}{TEMP_NAME}; values" in named and TEMP_VALUE not in named
+    # So is any other PATH change.
+    changed = _ignored_2292(tmp_path, recorded, {**current, "PATH": f"/opt/private:{current['PATH']}"})
+    assert f"{IGNORED_2292}PATH; values" in changed and "/opt/private" not in changed
+
+
+def test_display_only_omissions_stay_in_the_environment_identity_2292():
+    assert not {"PATH", _NOTES_2292} & ENVIRONMENT_EXCLUSIONS
 
 
 def test_ignored_variable_line_is_bounded_and_counts_unprintable_names_2292(tmp_path):

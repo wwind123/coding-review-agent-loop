@@ -269,8 +269,9 @@ Before the broker replaces the request it calls
 environment with the rebuilt one and returns a names-only line (#2292). The line
 travels in the optional response field `rerun_ignored_variables`, never in the
 rebuilt request, whose digest identifies the replay. It leaves out Codex's
-per-process `PATH` directory for this message only; the environment identity
-still compares `PATH` in full.
+per-process `PATH` directory and Claude Code's per-session
+`CLAUDE_CODE_CHILD_NOTES_DIR` for this message only; the environment identity
+still compares both in full.
 
 Every supersession rejection branch returns a closed-vocabulary reason.
 `LocalTestEvidence` carries two `repr=False` fields that never appear in
