@@ -111,11 +111,19 @@ TREE_CHANGE_CAVEAT = (
 # receipt-pass authority rejects "environment" and "supersed" caveats.
 CROSS_RESTART_SUPERSESSION_CAVEAT = "superseded across a restart; environment not compared"
 # The in-process comparison verdicts.  The "differs" caveat is the only form of
-# a "different" verdict that survives a restart, so it is ranked ahead of
+# a "different" label that survives a restart, so it is ranked ahead of
 # generic caveats and disqualifies a restored pass from cross-restart
 # supersession.
 ENVIRONMENT_DIFFERS_CAVEAT = "effective target environment differs"
 ENVIRONMENT_NOT_COMPARED_CAVEAT = "effective target environment could not be compared"
+# Issue #2290: a pass that only differs from an earlier run is ordinary
+# evidence, so this avoids every word ``_receipt_passes_core`` refuses.  It
+# still stops the pass from clearing a restored failure, also after a restart.
+RESTORED_CLEARANCE_REFUSED_CAVEAT = (
+    "ran with other variables than an earlier run of the command; "
+    "cannot clear a failure restored after a restart"
+)
+_CLEARANCE_REFUSING_CAVEATS = frozenset({ENVIRONMENT_DIFFERS_CAVEAT, RESTORED_CLEARANCE_REFUSED_CAVEAT})
 _RESTART_COMMAND_DIGEST_RE = re.compile(r"^[0-9a-f]{32}$")
 # Issue #1999: a receipt id as named by ``rerun_of`` and ``--rerun``.
 _SAFE_RECEIPT_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
@@ -991,7 +999,7 @@ def _prioritized_caveats(caveats: Iterable[str]) -> list[str]:
         if item.startswith(ADDED_ENVIRONMENT_CAVEAT_PREFIX):
             # Issue #2268: ahead of the next rank, so the cap always keeps it.
             return 5
-        if item in {ENVIRONMENT_DIFFERS_CAVEAT, CROSS_RESTART_SUPERSESSION_CAVEAT}:
+        if item in _CLEARANCE_REFUSING_CAVEATS or item == CROSS_RESTART_SUPERSESSION_CAVEAT:
             # Issue #1633: verdicts that must survive repeated transport.
             return 6
         return 7
@@ -1393,7 +1401,7 @@ def _can_supersede_across_restart(
         return False, REASON_SCOPE_DIFFERS
     if (
         passing.environment_state == "different"
-        or ENVIRONMENT_DIFFERS_CAVEAT in passing.caveats
+        or not _CLEARANCE_REFUSING_CAVEATS.isdisjoint(passing.caveats)
     ):
         return False, "environment identity is different"
     if failure.is_out_of_checkout_context or passing.is_out_of_checkout_context:
@@ -1755,12 +1763,12 @@ def _classify_tree_change_failures(
 def _settle_clearing_pass_labels(
     rows: list[LocalTestObservation], refusals: Mapping[int, Sequence[int]]
 ) -> tuple[tuple[str, bool], ...]:
-    """Withdraw the divergence label of passes that cleared by addition (#2268).
+    """Settle the divergence marks of passes that cleared by addition (#2268).
 
     ``refusals`` maps each such pass to the live failures that refused it on
-    environment or per-test grounds.  While one of them is still open the pass
-    keeps its label, because the cross-restart rule compares no environments
-    and only the label stops it from accepting the pass for that failure.
+    environment or per-test grounds.  While one of them is still open, a pass
+    that differs from its nearest earlier run is labelled ``different``;
+    otherwise it loses the label and the caveat that refuses restored failures.
     Returns ``(receipt, still refused)`` per clearing pass.
     """
     verdicts: list[tuple[str, bool]] = []
@@ -1768,39 +1776,45 @@ def _settle_clearing_pass_labels(
         refused = any(not rows[failure_index].superseded_by for failure_index in refused_by)
         if rows[index].receipt_id:
             verdicts.append((rows[index].receipt_id, refused))
-        if not refused:
-            rows[index] = _with_divergence_label(rows[index], False)
+        if not refused or RESTORED_CLEARANCE_REFUSED_CAVEAT in rows[index].caveats:
+            rows[index] = _with_divergence_label(rows[index], refused)
     return tuple(verdicts)
 
 
 def _with_divergence_label(row: LocalTestObservation, differs: bool) -> LocalTestObservation:
-    if (row.environment_state == "different") is differs:
-        return row
-    caveats = tuple(c for c in row.caveats if c != ENVIRONMENT_DIFFERS_CAVEAT)
+    """Label ``row`` as ``different``, or remove the label and the #2290 caveat."""
+    caveats = tuple(c for c in row.caveats if c not in _CLEARANCE_REFUSING_CAVEATS)
     if differs:
         return replace(row, environment_state="different", caveats=(*caveats, ENVIRONMENT_DIFFERS_CAVEAT))
-    return replace(row, environment_state="not-compared", caveats=caveats)
+    state = "not-compared" if row.environment_state == "different" else row.environment_state
+    return replace(row, environment_state=state, caveats=caveats)
 
 
 def apply_clearing_verdicts(
     evidence: LocalTestEvidence, cumulative: LocalTestEvidence
 ) -> LocalTestEvidence:
-    """Judge one turn's clearing passes by the cumulative live journal (#2268).
+    """Judge one turn's passes by the cumulative live journal (#2268, #2290).
 
     A turn's own rows can miss the failure a pass cleared, or a still-open one
-    that refused it.  Only a label the turn's own comparison produced is
-    withdrawn or put back, so no pass gains a label from an earlier turn.
+    that refused it.  Only a pass that the turn's own comparison marked, or
+    whose mark it withdrew, is relabelled, so no pass is labelled only for
+    differing from an earlier turn.
     """
-    if not cumulative.clearing_passes:
-        return evidence
-    refused = dict(cumulative.clearing_passes)
+    verdicts = {row.receipt_id: True for row in cumulative.observations if row.environment_state == "different"}
+    verdicts.update(cumulative.clearing_passes)
     settled_here = {receipt for receipt, still_refused in evidence.clearing_passes if not still_refused}
+    relabelled = {
+        index: _with_divergence_label(row, verdicts[row.receipt_id])
+        for index, row in enumerate(evidence.observations)
+        if row.receipt_id in verdicts and row.outcome == "passed" and (
+            row.environment_state == "different" or row.receipt_id in settled_here
+            or RESTORED_CLEARANCE_REFUSED_CAVEAT in row.caveats
+        )
+    }
+    if not relabelled:
+        return evidence
     return replace(evidence, observations=tuple(
-        _with_divergence_label(row, refused[row.receipt_id])
-        if row.receipt_id in refused
-        and (row.environment_state == "different" or row.receipt_id in settled_here)
-        else row
-        for row in evidence.observations
+        relabelled.get(index, row) for index, row in enumerate(evidence.observations)
     ))
 
 
@@ -1904,12 +1918,10 @@ def reconcile_test_observations(
         if comparison == "equivalent":
             rows[index] = replace(row, environment_state="equivalent")
         elif comparison == "different":
+            # Issue #2290: no label, because the earlier run may not matter.
             nearest_different[index] = comparable_index
-            rows[index] = replace(
-                row,
-                environment_state="different",
-                caveats=(*row.caveats, ENVIRONMENT_DIFFERS_CAVEAT),
-            )
+            if row.outcome == "passed" and RESTORED_CLEARANCE_REFUSED_CAVEAT not in row.caveats:
+                rows[index] = replace(row, caveats=(*row.caveats, RESTORED_CLEARANCE_REFUSED_CAVEAT))
         else:
             rows[index] = replace(
                 row,
@@ -2008,7 +2020,7 @@ def reconcile_test_observations(
     # Issue #1999: every rejected later pass, per failure index, in order.
     rejected_passes: dict[int, list[tuple[str, str]]] = {}
     # Issue #2268: live failures first, then the labels of the passes that
-    # cleared them, then restored failures, which judge a pass by its label.
+    # cleared them, then restored failures, which judge a pass by its marks.
     cleared_by_addition: set[int] = set()
     environment_refusals: dict[int, list[int]] = {}
     observed_differences: list[tuple[int, int]] = []
@@ -2024,6 +2036,9 @@ def reconcile_test_observations(
                 if not rows[failure_index].superseded_by:
                     rows[later_index] = _with_divergence_label(rows[later_index], True)
                     open_different[later_index] = failure_index
+            for index in cleared_by_addition:
+                if rows[index].environment_state != "different":
+                    nearest_different.pop(index, None)
         for failure_index, failure in enumerate(rows):
             if (
                 failure.restored is not restored_phase
@@ -5583,7 +5598,7 @@ class TestBrokerServer:
         return response
 
     def _environment_difference(self, receipt_id: str, snapshot: "TrackedTreeSnapshot") -> dict[str, object]:
-        """The frame field explaining this run's ``different`` label; empty on any error (#2280)."""
+        """The frame field naming what differs from an earlier run; empty on any error (#2280)."""
         try:
             evidence = reconcile_test_observations(
                 (*self._prior_observations, *self.snapshot_journal()),

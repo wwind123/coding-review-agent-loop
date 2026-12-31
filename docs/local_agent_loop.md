@@ -2599,19 +2599,24 @@ are listed; further names, and names that are not plain identifiers, are only
 counted. Values are never shown. The names are not added to PR comments, round
 metadata or reviewer prompts, and a new orchestrator process cannot name
 variables from runs of an earlier one. The line is a diagnostic: it changes no
-verdict. Use it to decide whether to unset the variable and repeat the command.
+verdict, and a pass stays usable as matrix evidence when it only differs from an
+earlier run (issue #2290). Such a pass carries the caveat `ran with other
+variables than an earlier run of the command; cannot clear a failure restored
+after a restart`, which names no variables and has only the effect it states.
+Unset the variable and repeat the command if the difference was not intended.
 
 The failed receipt keeps its `failed` outcome and carries `superseded by a run
 with added environment variable(s): NAME, ...`. PR comments list it, cited or
 not, as `failure superseded by receipt <id>; environment variable(s) added:
-<names>`. Values are never recorded. The clearing pass loses its
-`effective target environment differs` label, so it stays usable as matrix
-evidence and after a restart, unless a live failure that is still open refused
-it on environment or per-test grounds. More generally, any live pass that a
-still-open live failure refused because its environment differs carries this
-label, even when the pass repeats the environment of an earlier run. After a
-restart the environments and digests are gone, so the cross-restart rule below
-decides, refuses every labelled pass, and shows its own caveat.
+<names>`. Values are never recorded. A live pass that a still-open live failure
+refused because its environment differs carries the label `effective target
+environment differs`, even when the pass repeats the environment of an earlier
+run. A labelled pass is not matrix evidence. The clearing pass carries neither
+this label nor the caveat above, so it stays usable as matrix evidence and after
+a restart, unless a live failure that is still open refused it on environment or
+per-test grounds. After a restart the environments and digests are gone, so the
+cross-restart rule below decides, refuses every pass that carries the label or
+the caveat, and shows its own caveat.
 
 Known limits:
 
@@ -2622,11 +2627,13 @@ Known limits:
 - A test body that returns early because a variable is set is reported by pytest
   as passed and cannot be detected. The recorded names let reviewers judge that.
 - Matrix evidence only accepts runs of the current coder turn and compares
-  environments within that turn. Whether a clearing pass keeps its label is
-  still decided from every live run of the process, so the failure may come from
-  an earlier turn. A refused pass that is the first run of its command in its
-  turn has nothing to be compared with there, so it carries no label; this gap
-  predates the rule.
+  environments within that turn. Whether a pass that differs from an earlier run
+  of the turn is labelled is still decided from every live run of the process, so
+  the failure may come from an earlier turn. A refused pass that is the first run
+  of its command in its turn has nothing to be compared with there, so it carries
+  no label; this gap predates the rule.
+- A pass that skipped the failed test becomes usable as matrix evidence once
+  another pass has cleared that failure, because only open failures label a pass.
 
 #### Pre-collection launch failures
 
@@ -2743,9 +2750,12 @@ persisted state or caveat never satisfies one on its own:
   each row was recorded at, never the head the handoff promotion rewrites; a
   live row whose recorded head is rewritten also loses its digest, so the
   rewritten head cannot make it eligible after a restart.
-- The pass does not carry the persisted `effective target environment differs`
-  verdict. That caveat is ranked so that the caveat cap and repeated transport
-  keep it.
+- The pass carries neither the persisted `effective target environment differs`
+  label nor the caveat `ran with other variables than an earlier run of the
+  command; cannot clear a failure restored after a restart` (issue #2290). Both
+  are ranked so that the caveat cap and repeated transport keep them. To clear
+  the failure, repeat the command unchanged: that pass equals its predecessor and
+  carries neither.
 
 For a restored parent-observed failure whose stability is explicitly false,
 only the failure-side tree attribution, refresh and recorded-head checks above
@@ -2754,7 +2764,7 @@ current authenticated head, stable current-head attribution at the positively
 known current tracked digest, no untracked input, and either a live identity
 or a restored attribution refreshed in this reconcile. The command digest,
 fixture, scope, chronology and context checks remain mandatory. A pass with a
-known-different environment state or the environment-difference caveat is
+known-different environment state or either of the two caveats above is
 rejected. Restart recovery follows the existing policy for unavailable
 identities; it never claims recovered live environment equivalence.
 
