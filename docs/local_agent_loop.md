@@ -3011,6 +3011,15 @@ A zombie thread-group leader whose other threads are still running
 `Threads:` line, and an entry whose `stat` and `status` states disagree are
 still flagged.
 
+A process can also exit while the census is classifying it. When a flagged
+process's cgroup cannot be read, the census reads its `stat` and `status` once
+more and drops it only if that exact `(pid, start time)` is gone or has become
+a dead entry that the rules above skip. If it is still alive, or its entry is
+present but cannot be read, it stays flagged. If a new process has taken the
+PID, only the old one is dropped and the new one is classified on its own. As a
+result, a leaked process that exits by itself during the census is not
+reported (issue #2291).
+
 **Run attribution (issue #1995).** After the broker attaches the supervisor to
 the coder cgroup, the supervisor reads its own cgroup-v2 path as the *run
 cgroup* and records the broker's `(pid, start time)`. Every in-window process
@@ -3025,9 +3034,10 @@ is then classified:
   container shim or any process reparented to PID 1, a process whose nearest
   pre-window ancestor sits in a different cgroup, a local daemon's worker in
   its own cgroup, and any process whose cgroup or ancestry cannot be read
-  consistently (an unreadable cgroup file, no `0::` line, a `..` path, a
-  missing parent, a cycle, an ancestry deeper than 4096 steps, a parent that
-  started after its child, or an identity that changes while it is read).
+  consistently (an unreadable cgroup file of a process that has not exited, no
+  `0::` line, a `..` path, a missing parent, a cycle, an ancestry deeper than
+  4096 steps, a parent that started after its child, or an identity that
+  changes while it is read).
 - `foreign`: nothing outside the run is foreign by structure alone. A process
   is foreign only when its cgroup matches an operator-declared foreign scope,
   every in-window ancestor shares that cgroup, the nearest pre-window ancestor

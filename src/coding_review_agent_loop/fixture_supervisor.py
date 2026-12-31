@@ -643,6 +643,39 @@ def _escape_facts(
     }
 
 
+class _EntryUnreadable(Exception):
+    """A present ``/proc`` entry that cannot be read or parsed; the text is the reason."""
+
+
+def _read_census_entry(name: str, proc_root: Path) -> tuple[ProcEntry, str] | None:
+    """The parsed ``stat`` and the ``status`` text of one PID; ``None`` when it has exited."""
+    root = proc_root / name
+    try:
+        text = (root / "stat").read_text(encoding="utf-8", errors="replace")
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+    except OSError:
+        if not root.exists():
+            return None
+        raise _EntryUnreadable(f"/proc entry {name} is unreadable") from None
+    entry = parse_stat(text)
+    if entry is None:
+        if not root.exists():
+            return None
+        raise _EntryUnreadable(f"/proc entry {name} is unparsable")
+    # Both stat and status are read for every process: an unreadable
+    # status of a live entry means the census cannot vouch for it.
+    try:
+        status_text = (root / "status").read_text(encoding="utf-8", errors="replace")
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+    except OSError:
+        if not root.exists():
+            return None
+        raise _EntryUnreadable(f"/proc entry {name} status is unreadable") from None
+    return entry, status_text
+
+
 def census(
     *,
     window_start: int,
@@ -669,8 +702,22 @@ def census(
     operator-declared ``foreign_scopes`` cgroup.  Only provably foreign
     processes are left out of ``escaped`` (they are listed in ``foreign``).
     Without ``run_cgroup`` the census stays host-wide: nothing is foreign.
+
+    Issue #2291: when a candidate's cgroup cannot be read, its entry is read
+    once more.  It is dropped when that (pid, start) identity is gone or only
+    awaits reaping, so a leaked process that exits by itself during the census
+    is not reported.  A live or unreadable entry stays flagged, and a new
+    process on a reused PID is classified on its own.
     """
     owned_set = set(owned)
+
+    def skipped(entry: ProcEntry, status_text: str) -> bool:
+        """Whether this entry is not a live process the census has to classify."""
+        if is_kernel_thread(entry) or _is_reapable_dead(entry, status_text) or entry.start < window_start:
+            return True
+        identity = (entry.pid, entry.start)
+        return identity == tuple(self_identity) or identity in owned_set
+
     try:
         names = os.listdir(proc_root)
     except OSError:
@@ -685,41 +732,15 @@ def census(
             return CensusResult("unconfirmed", reason=bound_reason)
         if not name.isdigit():
             continue
-        path = proc_root / name / "stat"
         try:
-            text = path.read_text(encoding="utf-8", errors="replace")
-        except FileNotFoundError:
+            found = _read_census_entry(name, proc_root)
+        except _EntryUnreadable as exc:
+            return CensusResult("unconfirmed", reason=str(exc))
+        if found is None:
             continue  # exited mid-scan
-        except ProcessLookupError:
-            continue
-        except OSError:
-            if not (proc_root / name).exists():
-                continue
-            return CensusResult("unconfirmed", reason=f"/proc entry {name} is unreadable")
-        entry = parse_stat(text)
-        if entry is None:
-            if not (proc_root / name).exists():
-                continue
-            return CensusResult("unconfirmed", reason=f"/proc entry {name} is unparsable")
-        # Both stat and status are read for every process: an unreadable
-        # status of a live entry means the census cannot vouch for it.
-        try:
-            status_text = (proc_root / name / "status").read_text(encoding="utf-8", errors="replace")
-        except (FileNotFoundError, ProcessLookupError):
-            continue  # exited mid-scan
-        except OSError:
-            if not (proc_root / name).exists():
-                continue
-            return CensusResult("unconfirmed", reason=f"/proc entry {name} status is unreadable")
+        entry, status_text = found
         table[entry.pid] = entry
-        if is_kernel_thread(entry):
-            continue
-        if _is_reapable_dead(entry, status_text):
-            continue
-        if entry.start < window_start:
-            continue
-        identity = (entry.pid, entry.start)
-        if identity == tuple(self_identity) or identity in owned_set:
+        if skipped(entry, status_text):
             continue
         candidates.append((entry, _uid_from_status(status_text)))
     scopes, _warnings = effective_foreign_scopes(foreign_scopes, run_cgroup)
@@ -732,6 +753,8 @@ def census(
     escaped: list[dict[str, object]] = []
     foreign: list[dict[str, object]] = []
     try:
+        # A process that reused an exited candidate's PID is appended below and
+        # classified by this same loop.
         for entry, uid in candidates:
             attribution, _path = _classify_candidate(
                 entry, table=table, window_start=window_start, roots=roots,  # type: ignore[arg-type]
@@ -747,6 +770,26 @@ def census(
             # The diagnostic cgroup read is a /proc read too: never let it
             # cross the deadline unnoticed, including for the last candidate.
             check()
+            if attribution != "foreign" and (
+                (run_cgroup is not None and _path is None) or not item["cgroup"]
+            ):
+                # Issue #2291: a cgroup read failed.  Only proof that this exact
+                # identity exited drops it; ``table`` keeps its entry so that
+                # live children still resolve their ancestry through it.
+                try:
+                    found = _read_census_entry(str(entry.pid), proc_root)
+                except _EntryUnreadable:
+                    found = (entry, "")  # still present: no proof of an exit
+                check()
+                if found is None:
+                    continue
+                again, status_text = found
+                if (again.pid, again.start) != (entry.pid, entry.start):
+                    if not skipped(again, status_text):
+                        candidates.append((again, _uid_from_status(status_text)))
+                    continue
+                if _is_reapable_dead(again, status_text):
+                    continue
             if attribution == "foreign":
                 foreign.append(item)
             else:
