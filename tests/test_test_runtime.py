@@ -8098,10 +8098,10 @@ def _proc_1995(root: Path, extra: dict[int, dict]) -> Path:
 
 
 def _census_1995(proc: Path, *, scopes=(_SCOPE_TMUX_GLOB,), run_cgroup=_SCOPE_RUN, owned=(), roots=(_BROKER_1995,),
-                 deadline=None):
+                 deadline=None, run_uid=None):
     return fx_supervisor.census(
         window_start=100, owned=owned, self_identity=(100, 100), proc_root=proc, deadline=deadline,
-        run_cgroup=run_cgroup, run_roots=roots, foreign_scopes=scopes,
+        run_cgroup=run_cgroup, run_roots=roots, foreign_scopes=scopes, run_uid=run_uid,
     )
 
 
@@ -9264,6 +9264,299 @@ def test_cleanup_event_reports_run_cgroup_known_2229(tmp_path):
     with _contextlib.redirect_stdout(out):
         supervisor.emit_cleanup(fx_supervisor.CensusResult("confirmed"), swept=0)
     assert json.loads(out.getvalue().strip().splitlines()[-1])["run_cgroup_known"] is False
+
+
+# --- #2293: declared scopes outside the run user's own slice -----------------------
+
+_UID_2293 = 1000
+_SERVICE_2293 = "/system.slice/packagekit.service"
+_DOCKER_2293 = "/system.slice/docker-0a1b.scope"
+_ROOTLESS_2293 = "/user.slice/user-1001.slice/user@1001.service/user.slice/libpod-0a1b.scope/container"
+_OTHER_SLICE_2293 = "/user.slice/user-1001.slice/*"
+
+
+def _tree_2293() -> dict[int, dict]:
+    """A service started by init, and two containers behind shims in other cgroups."""
+    return {
+        400: {"start": 150, "ppid": 1, "comm": "packagekitd", "uid": 0, "cgroup": f"0::{_SERVICE_2293}"},
+        60: {"start": 60, "ppid": 1, "comm": "shim", "uid": 0, "cgroup": "0::/system.slice/containerd.service"},
+        401: {"start": 151, "ppid": 60, "comm": "postgres", "uid": 0, "cgroup": f"0::{_DOCKER_2293}"},
+        61: {"start": 145, "ppid": 1, "comm": "conmon", "uid": 1001,
+             "cgroup": "0::/user.slice/user-1001.slice/user@1001.service/user.slice/conmon.scope"},
+        402: {"start": 152, "ppid": 61, "comm": "node", "uid": 1001, "cgroup": f"0::{_ROOTLESS_2293}"},
+    }
+
+
+def _only_2293(*pids: int) -> dict[int, dict]:
+    return {pid: info for pid, info in _tree_2293().items() if pid in pids}
+
+
+def _pids_2293(items) -> list[int]:
+    return sorted(item["pid"] for item in items)
+
+
+def test_declared_system_service_under_init_is_foreign_2293(tmp_path, monkeypatch):
+    """Matrix row `declared-system-service`."""
+    signals: list[tuple[int, int]] = []
+    monkeypatch.setattr(fx_supervisor.os, "kill", lambda pid, sig: signals.append((pid, sig)))
+    result = _census_1995(
+        _proc_1995(tmp_path / "proc", _only_2293(400)), scopes=(_SERVICE_2293,), run_uid=_UID_2293,
+    )
+    assert result.cleanup == "confirmed" and result.escaped == []
+    assert _pids_2293(result.foreign) == [400]
+    assert signals == []
+
+
+@pytest.mark.parametrize("pid, shim, scope", [
+    (401, 60, _DOCKER_2293),
+    (402, 61, _ROOTLESS_2293),
+    (402, 61, _OTHER_SLICE_2293),
+])
+def test_declared_container_of_another_user_is_foreign_2293(tmp_path, pid, shim, scope):
+    """Matrix row `declared-other-user-container`."""
+    tree = _only_2293(pid, shim)
+    tree[shim]["start"] = 145  # the shim starts in the window too
+    result = _census_1995(_proc_1995(tmp_path / "proc", tree), scopes=(scope,), run_uid=_UID_2293)
+    if scope == _OTHER_SLICE_2293:  # this scope covers the shim's own cgroup as well
+        assert result.cleanup == "confirmed" and _pids_2293(result.foreign) == [shim, pid]
+        return
+    assert _pids_2293(result.foreign) == [pid]
+    # The shim is in another cgroup, so declaring the container does not clear it.
+    assert [(item["pid"], item["attribution"]) for item in result.escaped] == [(shim, "undetermined")]
+    # A shim from before the window is not a candidate at all.
+    tree[shim]["start"] = 60
+    result = _census_1995(_proc_1995(tmp_path / "old-shim", tree), scopes=(scope,), run_uid=_UID_2293)
+    assert result.cleanup == "confirmed" and _pids_2293(result.foreign) == [pid]
+
+
+@pytest.mark.parametrize("scopes", [(), ("/system.slice/other.service",)])
+def test_undeclared_service_and_containers_stay_undetermined_2293(tmp_path, scopes):
+    """Matrix row `undeclared-stays-strict`."""
+    result = _census_1995(_proc_1995(tmp_path / "proc", _tree_2293()), scopes=scopes, run_uid=_UID_2293)
+    assert result.cleanup == "escaped" and result.foreign == []
+    assert {(item["pid"], item["attribution"]) for item in result.escaped} == {
+        (pid, "undetermined") for pid in (61, 400, 401, 402)
+    }
+
+
+def test_orphan_in_the_run_users_own_slice_keeps_the_ancestor_proof_2293(tmp_path):
+    """Matrix row `own-slice-orphan`."""
+    service = "/user.slice/user-1000.slice/user@1000.service/app.slice/db.service"
+    tree = {
+        **_SIBLING_TREE_1995,
+        500: {"start": 160, "ppid": 1, "comm": "orphan", "cgroup": f"0::{_SCOPE_SIBLING}"},
+        501: {"start": 161, "ppid": 1, "comm": "db", "cgroup": f"0::{service}"},
+    }
+    result = _census_1995(
+        _proc_1995(tmp_path / "proc", tree), scopes=(_SCOPE_TMUX_GLOB, service), run_uid=_UID_2293,
+    )
+    assert result.cleanup == "escaped"
+    assert {(item["pid"], item["attribution"], item["proof_failure"]) for item in result.escaped} == {
+        (500, "undetermined", "pid1-or-delegated-parent"), (501, "undetermined", "pid1-or-delegated-parent"),
+    }
+    assert all(item["suggested_scope"] is None for item in result.escaped)
+    assert _pids_2293(result.foreign) == [300, 301, 302]
+
+
+def test_user_slices_are_compared_by_whole_path_component_2293(tmp_path):
+    """User 100 is not user 1001: a shared name prefix never decides."""
+    assert fx_supervisor.run_user_slice(100) == "/user.slice/user-100.slice"
+    assert [fx_supervisor.run_user_slice(uid) for uid in (None, 0, -1)] == [None, None, None]
+    run_cgroup = "/user.slice/user-100.slice/session-1.scope"
+    proc = _proc_1995(tmp_path / "proc", _only_2293(402))
+    result = _census_1995(proc, scopes=(_OTHER_SLICE_2293,), run_cgroup=run_cgroup, run_uid=100)
+    assert 402 not in _pids_2293(result.foreign)  # its shim is missing, so the walk is incomplete
+    proc = _proc_1995(tmp_path / "shim", _only_2293(61, 402))
+    result = _census_1995(proc, scopes=(_OTHER_SLICE_2293,), run_cgroup=run_cgroup, run_uid=100)
+    assert _pids_2293(result.foreign) == [61, 402]
+
+
+def test_run_processes_in_a_declared_service_stay_run_2293(tmp_path):
+    """Matrix row `run-attribution-wins`."""
+    service = f"0::{_SERVICE_2293}"
+    tree = {
+        101: {"start": 101, "ppid": 100, "cgroup": f"0::{_SCOPE_RUN}"},      # owned
+        600: {"start": 160, "ppid": 1, "cgroup": f"0::{_SCOPE_RUN}/child"},  # in the run cgroup
+        601: {"start": 161, "ppid": 100, "cgroup": service},                 # supervisor child
+        602: {"start": 162, "ppid": 90, "cgroup": service},                  # broker child
+        603: {"start": 163, "ppid": 101, "cgroup": service},                 # owned child
+        604: {"start": 164, "ppid": 603, "cgroup": service},                 # deeper descendant
+    }
+    result = _census_1995(
+        _proc_1995(tmp_path / "proc", tree), scopes=(_SCOPE_RUN, f"{_SCOPE_RUN}/*", _SERVICE_2293),
+        owned={(101, 101)}, run_uid=_UID_2293,
+    )
+    assert result.cleanup == "escaped" and result.foreign == []
+    assert {(item["pid"], item["attribution"]) for item in result.escaped} == {
+        (pid, "run") for pid in (600, 601, 602, 603, 604)
+    }
+
+
+@pytest.mark.parametrize("run_uid, run_cgroup", [
+    (None, _SCOPE_RUN),                             # unknown or mixed user
+    (0, _SCOPE_RUN),                                # root
+    (0, "/user.slice/user-0.slice/session-1.scope"),
+    (1002, _SCOPE_RUN),                             # the run sits in another user's slice
+    (_UID_2293, "/system.slice/agent-loop.service"),  # started from a system unit
+    (_UID_2293, None),
+])
+def test_new_path_does_not_apply_to_an_unknown_or_misplaced_run_2293(tmp_path, run_uid, run_cgroup):
+    """Matrix row `path-not-applicable`."""
+    tree = {
+        **_only_2293(400),
+        50: {"start": 50, "ppid": 1, "comm": "manager", "cgroup": "0::/system.slice/manager.service"},
+        200: {"start": 150, "ppid": 50, "comm": "worker", "cgroup": "0::/system.slice/manager.service"},
+    }
+    proc = _proc_1995(tmp_path / "proc", tree)
+    result = _census_1995(
+        proc, scopes=(_SERVICE_2293, "/system.slice/manager.service"), run_cgroup=run_cgroup, run_uid=run_uid,
+    )
+    assert result.cleanup == "escaped"
+    flagged = {item["pid"]: item["attribution"] for item in result.escaped}
+    assert flagged[400] == "undetermined"
+    # The ancestor proof still decides when the run cgroup is known.
+    assert _pids_2293(result.foreign) == ([] if run_cgroup is None else [200])
+
+
+def test_unreadable_process_cgroup_is_never_cleared_2293(tmp_path):
+    """Matrix row `path-not-applicable` (process cgroup)."""
+    proc = _proc_1995(tmp_path / "proc", _only_2293(400))
+    (proc / "400" / "cgroup").unlink()
+    result = _census_1995(proc, scopes=("/system.slice/*",), run_uid=_UID_2293)
+    [item] = result.escaped
+    assert (item["pid"], item["attribution"], item["ownership"]) == (400, "undetermined", "cgroup-unreadable")
+    assert result.foreign == []
+
+
+# A service worker whose pre-window parent shares its cgroup: the ancestor proof alone clears it.
+_ANCHORED_2293 = {
+    50: {"start": 50, "ppid": 1, "comm": "packagekitd", "uid": 0, "cgroup": f"0::{_SERVICE_2293}"},
+    400: {"start": 150, "ppid": 50, "comm": "worker", "uid": 0, "cgroup": f"0::{_SERVICE_2293}"},
+}
+
+
+@pytest.mark.parametrize("scopes", [(_SERVICE_2293,), ()], ids=["declared", "dry-run"])
+@pytest.mark.parametrize("base", [_ANCHORED_2293, None], ids=["anchored", "under-init"])
+@pytest.mark.parametrize("change", ["start", "ppid", "cgroup", "run-cgroup", "no-cgroup", "no-stat"])
+def test_process_that_changes_on_the_second_read_is_not_cleared_2293(tmp_path, monkeypatch, scopes, base, change):
+    """Matrix row `changed-on-second-read`."""
+    tree = dict(base or _only_2293(400))
+    proc = _proc_1995(tmp_path / "proc", tree)
+    # Control: without a change the process is cleared, or a scope is suggested.
+    control = _census_1995(proc, scopes=scopes, run_uid=_UID_2293)
+    assert _pids_2293(control.foreign) == ([400] if scopes else [])
+    if not scopes:
+        assert control.escaped[0]["suggested_scope"] == _SERVICE_2293
+
+    def mutate():
+        if change == "no-cgroup":
+            (proc / "400" / "cgroup").unlink()
+        elif change == "no-stat":
+            (proc / "400" / "stat").unlink()
+        else:
+            _replace_2291(proc, 400, {**tree[400], **{
+                "start": {"start": 155},
+                "ppid": {"ppid": 20},
+                "cgroup": {"cgroup": "0::/system.slice/other.service"},
+                "run-cgroup": {"cgroup": f"0::{_SCOPE_RUN}/moved"},
+            }[change]})
+
+    # The first read is the classification's own; the change happens before the second.
+    pending = _before_read_2291(monkeypatch, "read_unified_cgroup", 400, None, mutate)
+    structural = []
+    original = fx_supervisor._structural_proof
+    monkeypatch.setattr(
+        fx_supervisor, "_structural_proof", lambda *a, **k: structural.append(a) or original(*a, **k),
+    )
+    result = _census_1995(proc, scopes=scopes, run_uid=_UID_2293)
+    assert pending == [] and structural == []
+    assert result.cleanup == "escaped" and result.foreign == []
+    [item] = result.escaped
+    assert item["pid"] == 400 and item["suggested_scope"] is None and item["glob_clearable"] is False
+    if change == "run-cgroup" and scopes:
+        assert item["attribution"] == "run" and item["unified_cgroup"] == f"{_SCOPE_RUN}/moved"
+    else:
+        assert item["attribution"] == "undetermined" and item["proof_failure"] == "identity-changed"
+
+
+def test_incomplete_parent_chain_leaves_the_decision_to_the_ancestor_proof_2293(tmp_path):
+    """Matrix row `changed-on-second-read` (incomplete ancestry)."""
+    tree = {
+        # Pre-window anchor whose own parent is gone: the walk to init is incomplete.
+        50: {"start": 50, "ppid": 4242, "comm": "manager", "cgroup": f"0::{_SERVICE_2293}"},
+        400: {"start": 150, "ppid": 50, "comm": "worker", "cgroup": f"0::{_SERVICE_2293}"},
+        410: {"start": 151, "ppid": 4243, "comm": "stray", "cgroup": f"0::{_SERVICE_2293}"},
+    }
+    result = _census_1995(_proc_1995(tmp_path / "proc", tree), scopes=(_SERVICE_2293,), run_uid=_UID_2293)
+    assert _pids_2293(result.foreign) == [400]
+    [item] = result.escaped
+    assert (item["pid"], item["attribution"], item["ownership"]) == (410, "undetermined", "ancestry-incomplete")
+
+
+@pytest.mark.parametrize("scopes", [(_SERVICE_2293,), ()], ids=["declared", "dry-run"])
+@pytest.mark.parametrize("read", ["read_unified_cgroup", "read_entry"])
+def test_deadline_during_the_second_read_is_unconfirmed_2293(tmp_path, monkeypatch, scopes, read):
+    """Matrix row `changed-on-second-read` (deadline)."""
+    proc = _proc_1995(tmp_path / "proc", _only_2293(400))
+    clock = {"now": 0.0}
+    actions = [lambda: clock.update(now=10.0)]
+    if read == "read_unified_cgroup":
+        actions.insert(0, None)
+    pending = _before_read_2291(monkeypatch, read, 400, *actions)
+    monkeypatch.setattr(fx_supervisor.time, "monotonic", lambda: clock["now"])
+    result = _census_1995(proc, scopes=scopes, run_uid=_UID_2293, deadline=5.0)
+    assert pending == []
+    assert result.cleanup == "unconfirmed" and result.reason == "census exceeded its bound"
+    assert result.foreign == [] and result.escaped == []
+
+
+def test_suggested_scopes_outside_the_run_users_slice_round_trip_2293(tmp_path):
+    """Matrix row `suggestion-round-trip`."""
+    odd = "/system.slice/odd[1]*.service"
+    tree = {**_tree_2293(), 403: {"start": 153, "ppid": 1, "comm": "odd", "cgroup": f"0::{odd}"}}
+    result = _census_1995(_proc_1995(tmp_path / "dry", tree), scopes=(), run_uid=_UID_2293)
+    suggested = {item["pid"]: item["suggested_scope"] for item in result.escaped}
+    assert suggested == {
+        400: _SERVICE_2293, 401: _DOCKER_2293, 61: _OTHER_SLICE_2293, 402: _OTHER_SLICE_2293,
+        403: fx_supervisor.fnmatch_escape(odd),
+    }
+    assert all(item["glob_clearable"] and item["proof_failure"] is None for item in result.escaped)
+    for pid, scope in suggested.items():
+        assert validate_fixture_foreign_scopes((scope,)) == (scope,)
+        declared = _census_1995(
+            _proc_1995(tmp_path / f"declared-{pid}", tree), scopes=(scope,), run_uid=_UID_2293,
+        )
+        expected = [61, 402] if scope == _OTHER_SLICE_2293 else [pid]
+        assert _pids_2293(declared.foreign) == expected
+    # Exactly the slice itself is not below it, so the exact path is suggested.
+    assert fx_supervisor.suggest_outside_scope("/user.slice/user-1001.slice", _SCOPE_RUN) == (
+        "/user.slice/user-1001.slice"
+    )
+
+
+@pytest.mark.parametrize("ids, expected", [
+    ((1000, 1000, 1000), 1000), ((0, 0, 0), None), ((1000, 0, 0), None), ((1000, 1000, 0), None),
+])
+def test_supervisor_passes_its_own_user_to_the_census_2293(tmp_path, monkeypatch, capsys, ids, expected):
+    """Matrix row `supervisor-wiring`."""
+    monkeypatch.setattr(fx_supervisor.os, "getresuid", lambda: ids)
+    monkeypatch.setenv("UID", "1000")
+    monkeypatch.setenv("SUDO_UID", "1000")
+    supervisor = fx_supervisor._Supervisor(_supervisor_args_1995([_SERVICE_2293]))
+    assert supervisor.run_uid is None  # strict until the run scope is resolved
+    supervisor.broker_identity = _BROKER_1995
+    supervisor.pid, supervisor.self_start, supervisor.window_start = 100, 100, 100
+    proc = _proc_1995(tmp_path / "proc", _only_2293(400))
+    (proc / "self").mkdir()
+    (proc / "self" / "cgroup").write_text(f"0::{_SCOPE_RUN}\n")
+    supervisor.resolve_run_scope(proc_root=proc)
+    assert supervisor.run_uid == expected
+    supervisor.emit_cleanup(supervisor.run_census(time.monotonic() + 60, proc_root=proc), swept=0)
+    event = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    if expected is None:
+        assert event["cleanup"] == "escaped" and event["foreign"] == []
+    else:
+        assert event["cleanup"] == "confirmed" and _pids_2293(event["foreign"]) == [400]
 
 
 # #2236: only the workdir guard opts in to ``--fixture``.

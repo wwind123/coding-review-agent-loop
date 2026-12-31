@@ -13,8 +13,10 @@ Protocol (one JSON object per line on stdout, commands on stdin):
 * ``teardown`` (or stdin EOF) runs ``<fixture> teardown``; the same command
   during setup interrupts setup first;
 * a ``teardown`` line, then the sweep and the run-scoped census (issue
-  #1995), then one final ``cleanup`` line, which also lists processes proven
-  to be in an operator-declared foreign scope (diagnostic only).
+  #1995), then one final ``cleanup`` line, which also lists processes cleared
+  by an operator-declared foreign scope (diagnostic only).  Such a scope clears
+  a process outside the run user's own slice by declaration and an unchanged
+  second read (issue #2293), and any other process by an ancestor proof.
 
 The authority proof and the census are also imported by the broker process
 (``fixture_runtime``) so both use one implementation.
@@ -27,6 +29,7 @@ import ctypes
 import errno
 import json
 import os
+import re
 import select
 import signal
 import subprocess
@@ -429,6 +432,22 @@ def effective_foreign_scopes(
     return tuple(dict.fromkeys(kept)), tuple(warnings)
 
 
+def run_user_slice(uid: int | None) -> str | None:
+    """The run user's own part of the cgroup tree; ``None`` for an unknown user or root."""
+    if uid is None or uid <= 0:
+        return None
+    return f"/user.slice/user-{uid}.slice"
+
+
+def _unprivileged_run_uid() -> int | None:
+    """This process's user, only when its real, effective and saved IDs agree and are not root."""
+    try:
+        real, effective, saved = os.getresuid()
+    except (AttributeError, OSError):
+        return None
+    return real if real == effective == saved and real > 0 else None
+
+
 def _unmatched_scopes(patterns: Sequence[str], cgroups: Iterable[str]) -> tuple[str, ...]:
     """The patterns that match none of the cgroups (issue #2292)."""
     import fnmatch
@@ -520,6 +539,89 @@ def _ancestry_ownership(
     return OWNERSHIP_ANCESTRY_INCOMPLETE
 
 
+@dataclass(frozen=True)
+class _ScopeDecision:
+    """Whether a matching declared scope clears one process (issue #2293)."""
+
+    # ``None`` when the process is cleared, else the proof failure.
+    failure: str | None
+    # Decided outside the run user's slice, without the ancestor proof.
+    outside_run_user: bool = False
+    # The cgroup of an unstable second read; ``None`` when that read failed.
+    reread_cgroup: str | None = None
+
+
+def _declared_scope_proof(
+    entry: ProcEntry,
+    cgroup: str,
+    *,
+    table: dict[int, ProcEntry],
+    roots: set[tuple[int, int]],
+    run_cgroup: str | None,
+    run_uid: int | None,
+    proc_root: Path,
+    check: Callable[[], None],
+) -> _ScopeDecision | None:
+    """Clear a process outside the run user's own slice without an ancestor proof (#2293).
+
+    ``None`` when this path does not apply, so the ancestor proof decides.  An
+    unprivileged run cannot move a process out of its user slice by itself, so
+    there the operator's declaration is enough for an ``external-unscoped``
+    process whose cgroup and identity are unchanged on a second read.  A run
+    whose own cgroup is outside that slice may own a delegated subtree there,
+    so the path does not apply to it.
+    """
+    user_slice = run_user_slice(run_uid)
+    if (
+        user_slice is None or run_cgroup is None
+        or not cgroup_within(run_cgroup, user_slice) or cgroup_within(cgroup, user_slice)
+    ):
+        return None
+    if _ancestry_ownership(entry, table=table, roots=roots, check=check) != OWNERSHIP_EXTERNAL:
+        return None
+    # The cgroup first and the identity last, so the identity vouches for both.
+    check()
+    current = read_unified_cgroup(entry.pid, proc_root)
+    check()
+    again = read_entry(entry.pid, proc_root)
+    check()
+    if (
+        current != cgroup or again is None
+        or (again.pid, again.start, again.ppid) != (entry.pid, entry.start, entry.ppid)
+    ):
+        return _ScopeDecision(PROOF_IDENTITY_CHANGED, outside_run_user=True, reread_cgroup=current)
+    return _ScopeDecision(None, outside_run_user=True)
+
+
+def _foreign_proof(
+    entry: ProcEntry,
+    cgroup: str,
+    *,
+    table: dict[int, ProcEntry],
+    window_start: int,
+    roots: set[tuple[int, int]],
+    run_cgroup: str | None,
+    run_uid: int | None,
+    proc_root: Path,
+    check: Callable[[], None],
+) -> _ScopeDecision:
+    """The one decision for a process whose ``cgroup`` matches a declared scope.
+
+    Shared by classification and the suggestion dry run.  An unstable second
+    read is final: the ancestor proof never re-reads the candidate's own
+    cgroup, so it would accept the outdated one.
+    """
+    decision = _declared_scope_proof(
+        entry, cgroup, table=table, roots=roots, run_cgroup=run_cgroup, run_uid=run_uid,
+        proc_root=proc_root, check=check,
+    )
+    if decision is not None:
+        return decision
+    return _ScopeDecision(_structural_proof(
+        entry, cgroup, table=table, window_start=window_start, proc_root=proc_root, check=check,
+    ))
+
+
 def cut_diagnostic(text: str) -> str:
     """Bound one diagnostic text and say so when it is cut short (issue #2292)."""
     if len(text) <= MAX_DIAGNOSTIC_CHARS:
@@ -562,31 +664,54 @@ def suggest_scope(cgroup: str, run_cgroup: str) -> str:
     return exact
 
 
+def suggest_outside_scope(cgroup: str, run_cgroup: str) -> str:
+    """The other user's slice, else the escaped exact path (#2293).
+
+    For a process outside the run user's slice.  A scope name is never
+    generalized here: ``docker-*.scope`` would also cover containers that the
+    fixture starts.
+    """
+    import fnmatch
+
+    match = re.match(r"/user\.slice/user-[0-9]+\.slice/", cgroup)
+    if match is not None:
+        pattern = match.group(0) + "*"
+        kept, _warnings = effective_foreign_scopes((pattern,), run_cgroup)
+        if scope_pattern_is_valid(pattern) and kept == (pattern,) and fnmatch.fnmatchcase(cgroup, pattern):
+            return pattern
+    return fnmatch_escape(cgroup)
+
+
 def glob_dry_run(
     entry: ProcEntry,
     cgroup: str,
     *,
     table: dict[int, ProcEntry],
     window_start: int,
+    roots: set[tuple[int, int]],
     run_cgroup: str,
+    run_uid: int | None,
     proc_root: Path,
     check: Callable[[], None],
 ) -> tuple[bool, str | None, str | None]:
     """``(clearable, proof failure, suggested scope)`` for one external escape.
 
-    Runs the structural proof with the escape's own escaped unified cgroup as
-    the only declared scope (#2229).  Facts only: never changes attribution.
+    Runs the decision classification uses with the escape's own escaped
+    unified cgroup as the only declared scope (#2229, #2293).  Facts only:
+    never changes attribution.
     """
     exact = fnmatch_escape(cgroup)
     kept, _warnings = effective_foreign_scopes((exact,), run_cgroup)
     if kept != (exact,) or not scope_pattern_is_valid(exact):
         return False, PROOF_SCOPE_DISCARDED, None
-    failure = _structural_proof(
-        entry, cgroup, table=table, window_start=window_start, proc_root=proc_root, check=check,
+    decision = _foreign_proof(
+        entry, cgroup, table=table, window_start=window_start, roots=roots, run_cgroup=run_cgroup,
+        run_uid=run_uid, proc_root=proc_root, check=check,
     )
-    if failure is not None:
-        return False, failure, None
-    return True, None, suggest_scope(cgroup, run_cgroup)
+    if decision.failure is not None:
+        return False, decision.failure, None
+    suggest = suggest_outside_scope if decision.outside_run_user else suggest_scope
+    return True, None, suggest(cgroup, run_cgroup)
 
 
 def _classify_candidate(
@@ -597,6 +722,7 @@ def _classify_candidate(
     roots: set[tuple[int, int]],
     run_cgroup: str | None,
     foreign_scopes: tuple[str, ...],
+    run_uid: int | None,
     proc_root: Path,
     check: Callable[[], None],
 ) -> tuple[str, str | None]:
@@ -622,18 +748,22 @@ def _classify_candidate(
             return ATTRIBUTION_RUN, cgroup
         seen.add(parent.pid)
         current = parent
-    # (b) Everything else stays undetermined unless (c) a bounded,
-    # self-consistent structural proof places it in a declared foreign scope.
+    # (b) Everything else stays undetermined unless (c) its cgroup matches a
+    # declared foreign scope and the shared decision clears it.
     if run_cgroup is None or not foreign_scopes or cgroup is None:
         return ATTRIBUTION_UNDETERMINED, cgroup
     if not any(fnmatch.fnmatchcase(cgroup, pattern) for pattern in foreign_scopes):
         return ATTRIBUTION_UNDETERMINED, cgroup
-    failure = _structural_proof(
-        entry, cgroup, table=table, window_start=window_start, proc_root=proc_root, check=check,
+    decision = _foreign_proof(
+        entry, cgroup, table=table, window_start=window_start, roots=roots, run_cgroup=run_cgroup,
+        run_uid=run_uid, proc_root=proc_root, check=check,
     )
-    if failure is not None:
-        return ATTRIBUTION_UNDETERMINED, cgroup
-    return "foreign", cgroup
+    if decision.failure is None:
+        return "foreign", cgroup
+    if decision.reread_cgroup is not None and cgroup_within(decision.reread_cgroup, run_cgroup):
+        # It moved into the run cgroup between the two reads.
+        return ATTRIBUTION_RUN, decision.reread_cgroup
+    return ATTRIBUTION_UNDETERMINED, cgroup
 
 
 def _escape_facts(
@@ -645,6 +775,7 @@ def _escape_facts(
     window_start: int,
     roots: set[tuple[int, int]],
     run_cgroup: str | None,
+    run_uid: int | None,
     proc_root: Path,
     check: Callable[[], None],
 ) -> dict[str, object]:
@@ -658,8 +789,8 @@ def _escape_facts(
     clearable, failure, suggested = False, ownership, None
     if ownership == OWNERSHIP_EXTERNAL and run_cgroup is not None and cgroup is not None:
         clearable, failure, suggested = glob_dry_run(
-            entry, cgroup, table=table, window_start=window_start, run_cgroup=run_cgroup,
-            proc_root=proc_root, check=check,
+            entry, cgroup, table=table, window_start=window_start, roots=roots, run_cgroup=run_cgroup,
+            run_uid=run_uid, proc_root=proc_root, check=check,
         )
     return {
         "ppid": entry.ppid,
@@ -714,6 +845,7 @@ def census(
     run_cgroup: str | None = None,
     run_roots: Iterable[tuple[int, int]] = (),
     foreign_scopes: Sequence[str] = (),
+    run_uid: int | None = None,
 ) -> CensusResult:
     """Flag every live non-kernel process started in the window that the run could own.
 
@@ -726,10 +858,18 @@ def census(
     Issue #1995: every other in-window process is classified.  It is ``run``
     when it sits in or below ``run_cgroup`` or descends from the supervisor,
     a ``run_roots`` identity or an owned identity, and ``undetermined`` unless
-    a bounded, self-consistent structural proof places it in an
-    operator-declared ``foreign_scopes`` cgroup.  Only provably foreign
-    processes are left out of ``escaped`` (they are listed in ``foreign``).
-    Without ``run_cgroup`` the census stays host-wide: nothing is foreign.
+    its cgroup matches an operator-declared ``foreign_scopes`` pattern and one
+    of two proofs holds.  Only such foreign processes are left out of
+    ``escaped`` (they are listed in ``foreign``).  Without ``run_cgroup`` the
+    census stays host-wide: nothing is foreign.
+
+    Issue #2293: outside the slice of the unprivileged ``run_uid``, the
+    declaration is enough for a process with a complete ancestry that never
+    touches the run, once a second read finds it unchanged.  A process that
+    changed is not cleared at all.  Everywhere else, and whenever ``run_uid``
+    is unknown or the run is outside its user's slice, a bounded,
+    self-consistent proof through a pre-window ancestor in the same cgroup is
+    required.
 
     Issue #2291: when a candidate's cgroup cannot be read, its entry is read
     once more.  It is dropped when that (pid, start) identity is gone or only
@@ -787,7 +927,8 @@ def census(
         for entry, uid in candidates:
             attribution, _path = _classify_candidate(
                 entry, table=table, window_start=window_start, roots=roots,  # type: ignore[arg-type]
-                run_cgroup=run_cgroup, foreign_scopes=scopes, proc_root=proc_root, check=check,
+                run_cgroup=run_cgroup, foreign_scopes=scopes, run_uid=run_uid,
+                proc_root=proc_root, check=check,
             )
             check()
             cgroup_text, cgroup_cut = _cgroup(entry.pid, proc_root)
@@ -831,7 +972,8 @@ def census(
                 item["attribution"] = attribution
                 item.update(_escape_facts(
                     entry, _path, attribution, table=table, window_start=window_start,
-                    roots=roots, run_cgroup=run_cgroup, proc_root=proc_root, check=check,  # type: ignore[arg-type]
+                    roots=roots, run_cgroup=run_cgroup, run_uid=run_uid,  # type: ignore[arg-type]
+                    proc_root=proc_root, check=check,
                 ))
                 escaped.append(item)
     except _CensusExpired:
@@ -880,6 +1022,8 @@ class _Supervisor:
         )
         self.declared_foreign_scopes: tuple[str, ...] = tuple(getattr(args, "foreign_scope", None) or ())
         self.run_cgroup: str | None = None
+        # Issue #2293: ``None`` keeps the ancestor proof for every declared scope.
+        self.run_uid: int | None = None
         self.foreign_scopes: tuple[str, ...] = ()
         self.scope_warnings: tuple[str, ...] = ()
         self.inventory: dict[int, int] = {}
@@ -1059,8 +1203,10 @@ class _Supervisor:
 
         Without a readable cgroup-v2 path or broker identity the census stays
         host-wide.  Declared foreign scopes that would cover the run's own
-        subtree are discarded here, with a visible warning.
+        subtree are discarded here, with a visible warning.  The run user is
+        this process's own: the broker, the supervisor and the fixture share it.
         """
+        self.run_uid = _unprivileged_run_uid()
         run_cgroup = read_unified_cgroup("self", proc_root)
         if self.broker_identity is None:
             run_cgroup = None
@@ -1095,6 +1241,7 @@ class _Supervisor:
             run_cgroup=self.run_cgroup,
             run_roots=(() if self.broker_identity is None else (self.broker_identity,)),
             foreign_scopes=self.foreign_scopes,
+            run_uid=self.run_uid,
         )
 
     def emit_cleanup(self, result: CensusResult, *, swept: int) -> None:
