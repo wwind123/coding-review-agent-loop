@@ -275,10 +275,10 @@ def describe_environment_difference(
 def environment_difference_records(
     rows: Sequence[Any], partners: Mapping[int, int], *, safe_text: Callable[[str], str]
 ) -> tuple[tuple[str, str, str], ...]:
-    """``(receipt, earlier receipt, line)`` per row still labelled ``different``.
+    """``(receipt, earlier receipt, line)`` per row that differs from an earlier one.
 
-    ``partners`` maps a row index to the earlier row whose comparison set its
-    label, so the names always explain that label.
+    ``partners`` maps a row index to that earlier row.  The line does not depend
+    on the row's label (#2290); the caller leaves out what it does not report.
     """
     return tuple(
         (rows[index].receipt_id or "", rows[earlier].receipt_id or "", describe_environment_difference(
@@ -287,7 +287,6 @@ def environment_difference_records(
             rows[earlier].receipt_id, safe_text=safe_text,
         ))
         for index, earlier in sorted(partners.items())
-        if rows[index].environment_state == "different"
     )
 
 

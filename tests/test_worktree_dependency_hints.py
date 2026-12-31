@@ -430,7 +430,9 @@ def test_hint_variable_never_splits_broker_identity_or_supersession(tmp_path):
     assert stripped.environment_state == "equivalent"
     assert changed.environment_state == "equivalent"
     # The comparison is live: an ordinary variable still splits identity.
-    assert control.environment_state == "different"
+    [(receipt, earlier, line)] = evidence.environment_differences
+    assert (receipt, earlier) == (control.receipt_id, changed.receipt_id)
+    assert "variable name(s): TEST_INPUT;" in line
     assert failure.superseded_by == stripped.receipt_id
     assert evidence.authoritative_failures == ()
 

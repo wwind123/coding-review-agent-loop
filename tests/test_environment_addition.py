@@ -44,6 +44,7 @@ from coding_review_agent_loop.local_test_evidence import (
     REASON_FIXTURE_DIFFERS,
     REASON_SCOPE_DIFFERS,
     REASON_TREE_CHANGED,
+    RESTORED_CLEARANCE_REFUSED_CAVEAT,
     EnvironmentIdentity,
     EnvironmentIdentityRegistry,
     EvidenceScope,
@@ -398,23 +399,49 @@ def _matrix_and_claims(*names):
     ) for name in names))
 
 
-def test_clearing_pass_is_matrix_evidence_and_the_refused_pass_is_not():
-    evidence = _reconcile(*_refused_then_clearing())
-    rows = _by_receipt(evidence)
-    _assert_cleared(evidence, "f", "p")
-    assert rows["skip"].environment_state == "different" and ENVIRONMENT_DIFFERS_CAVEAT in rows["skip"].caveats
-    assert rows["p"].environment_state == "not-compared" and ENVIRONMENT_DIFFERS_CAVEAT not in rows["p"].caveats
-    assert _receipt_passes_core(rows["p"], claim="current-result")
-    assert not _receipt_passes_core(rows["skip"], claim="current-result")
-    matrix, claims = _matrix_and_claims("skip", "p")
+def _matrix_statuses(evidence, *names):
+    matrix, claims = _matrix_and_claims(*names)
     result = derive_risk_test_matrix_evidence(
         matrix=matrix, observations=evidence.observations, claims=claims,
         invocation_id="turn-2268", current_head=HEAD, current_tree_digest=TREE,
         authenticated_checkout_head=HEAD, authenticated_tree_clean=True,
         expected_identity=risk_test_matrix_identity(matrix),
     )
-    status = {row.row_id: row.status for row in result.evidence.rows}
-    assert status["p"] == "verified" and status["skip"] != "verified"
+    return {row.row_id: row.status for row in result.evidence.rows}
+
+
+def _assert_marks(row, *, refuses_restored):
+    assert row.environment_state == "not-compared" and ENVIRONMENT_DIFFERS_CAVEAT not in row.caveats
+    assert row.caveats.count(RESTORED_CLEARANCE_REFUSED_CAVEAT) == int(refuses_restored)
+
+
+def _assert_unlabelled(row, *, refuses_restored):
+    """An ordinary pass, with or without the #2290 caveat; admissible either way."""
+    _assert_marks(row, refuses_restored=refuses_restored)
+    assert _receipt_passes_core(row, claim="current-result")
+
+
+def _assert_labelled(row):
+    assert row.environment_state == "different"
+    assert row.caveats.count(ENVIRONMENT_DIFFERS_CAVEAT) == 1
+    assert RESTORED_CLEARANCE_REFUSED_CAVEAT not in row.caveats
+    assert not _receipt_passes_core(row, claim="current-result")
+
+
+def test_clearing_pass_is_matrix_evidence_and_the_refused_pass_only_once_the_failure_is_cleared():
+    failure, refused, passing = _refused_then_clearing()
+    evidence = _reconcile(failure, refused, passing)
+    rows = _by_receipt(evidence)
+    _assert_cleared(evidence, "f", "p")
+    _assert_unlabelled(rows["p"], refuses_restored=False)
+    # Issue #2290: no open failure refuses the skipping pass any more.
+    _assert_unlabelled(rows["skip"], refuses_restored=True)
+    assert _matrix_statuses(evidence, "skip", "p") == {"skip": "verified", "p": "verified"}
+    # While the failure is open, the pass it refused stays labelled.
+    still_open = _reconcile(failure, refused)
+    _assert_open(still_open, "f", REASON_FAILED_TESTS_NOT_PROVEN)
+    _assert_labelled(_by_receipt(still_open)["skip"])
+    assert _matrix_statuses(still_open, "skip")["skip"] != "verified"
 
 
 def _validate_turn(monkeypatch, tmp_path, rows, *names):
@@ -447,8 +474,8 @@ def test_validation_accepts_a_pass_that_cleared_an_earlier_turns_failure(monkeyp
     failure, refused, passing = _refused_then_clearing()
     failure = replace(failure, turn_id="turn-earlier")
     assert _validate_turn(monkeypatch, tmp_path, (failure, refused, passing), "p") == {"p": "verified"}
-    # Without the failure the pass cleared nothing, so its label still refuses it.
-    assert _validate_turn(monkeypatch, tmp_path, (refused, passing), "p")["p"] != "verified"
+    # Without the failure both are ordinary passes (#2290).
+    assert _validate_turn(monkeypatch, tmp_path, (refused, passing), "p") == {"p": "verified"}
 
 
 @pytest.mark.parametrize("first, clears_in_turn", [
@@ -473,13 +500,106 @@ def test_validation_never_selects_or_relabels_from_an_earlier_turn(monkeypatch, 
     assert status["old"] != "verified" and status["p"] == "verified"
 
 
-def test_a_divergent_pass_that_cleared_nothing_by_addition_keeps_its_label():
+def test_a_divergent_pass_that_cleared_nothing_by_addition_keeps_its_caveat():
     evidence = _reconcile(
         _row("f", "failed", 0, BASE), _row("p1", "passed", 1, BASE), _row("p2", "passed", 2, WITH_VAR),
     )
     rows = _by_receipt(evidence)
     assert rows["f"].superseded_by == "p1" and names_from_caveats(rows["f"].caveats) == ()
-    assert rows["p2"].environment_state == "different"
+    _assert_unlabelled(rows["p2"], refuses_restored=True)
+
+
+# --- A difference alone is no refusal (issue #2290) ------------------------------
+
+
+def test_a_second_pass_with_one_changed_variable_is_admissible(monkeypatch, tmp_path):
+    rows = (
+        _row("p1", "passed", 0, {**BASE, "VAR": "1"}), _row("p2", "passed", 1, {**BASE, "VAR": "2"}),
+    )
+    evidence = _reconcile(*rows)
+    _assert_unlabelled(_by_receipt(evidence)["p1"], refuses_restored=False)
+    _assert_unlabelled(_by_receipt(evidence)["p2"], refuses_restored=True)
+    assert _validate_turn(monkeypatch, tmp_path, rows, "p1", "p2") == {"p1": "verified", "p2": "verified"}
+    # Reconciling again neither repeats the caveat nor changes the state.
+    _assert_unlabelled(_by_receipt(_reconcile(*evidence.observations))["p2"], refuses_restored=True)
+
+
+@pytest.mark.parametrize("environment", [WITH_VAR, {"PATH": "/other"}], ids=["added", "changed"])
+def test_a_failure_on_an_older_tree_does_not_refuse_a_current_pass(monkeypatch, tmp_path, environment):
+    rows = (
+        _row("old", "failed", 0, BASE, attribution={"tracked_digest": "e" * 64, "head": "f" * 40}),
+        _row("p", "passed", 1, environment),
+    )
+    evidence = _reconcile(*rows)
+    assert evidence.authoritative_failures == ()
+    old = _by_receipt(evidence)["old"]
+    assert old.superseded_by == evidence_module.TREE_CHANGE_SUPERSESSION and old.outcome == "failed"
+    _assert_unlabelled(_by_receipt(evidence)["p"], refuses_restored=True)
+    assert _validate_turn(monkeypatch, tmp_path, rows, "p") == {"p": "verified"}
+
+
+def test_a_changed_variable_never_clears_or_hides_a_failure_open_on_the_same_tree(monkeypatch, tmp_path):
+    rows = (
+        _row("f", "failed", 0, {**BASE, "VAR": "1"}), _row("p", "passed", 1, {**BASE, "VAR": "2"}),
+    )
+    evidence = _reconcile(*rows)
+    _assert_open(evidence, "f", DIFFERENT)
+    _assert_labelled(_by_receipt(evidence)["p"])
+    assert _validate_turn(monkeypatch, tmp_path, rows, "p")["p"] != "verified"
+
+
+def test_validation_refuses_a_pass_only_an_earlier_turns_open_failure_labels(monkeypatch, tmp_path):
+    failure = _row("f", "failed", 0, {**BASE, "VAR": "1"}, turn_id="turn-earlier")
+    passes = (
+        _row("p1", "passed", 1, {**BASE, "VAR": "2"}), _row("p2", "passed", 2, {**BASE, "VAR": "3"}),
+    )
+    # The current turn alone sees two ordinary passes; the journal does not.
+    _assert_unlabelled(_by_receipt(_reconcile(*passes))["p2"], refuses_restored=True)
+    assert _validate_turn(monkeypatch, tmp_path, passes, "p2") == {"p2": "verified"}
+    assert _validate_turn(monkeypatch, tmp_path, (failure, *passes), "p2")["p2"] != "verified"
+
+
+def _restored_failure_and_differing_live_pass(caveats=("output stream was broker-forwarded",)):
+    """A restored failure, a pass of another raw command, then the matching pass."""
+    (failure,) = _restore(_reconcile(_row("f", "failed", 0, BASE)))
+    return (
+        failure,
+        # Same normalized command, but its digest keeps it from clearing ``f``.
+        _row("p1", "passed", 1, {**BASE, "VAR": "1"}, restart_command_digest="d" * 32),
+        _row("p2", "passed", 2, {**BASE, "VAR": "2"}, caveats=caveats),
+    )
+
+
+def test_a_restored_failure_still_refuses_a_live_pass_that_differs_from_an_earlier_run():
+    failure, other, passing = _restored_failure_and_differing_live_pass()
+    evidence = _reconcile(failure, other, passing)
+    _assert_open(evidence, "f", DIFFERENT)
+    _assert_unlabelled(_by_receipt(evidence)["p2"], refuses_restored=True)
+    # Without the differing run the same pass clears it, so the caveat decides.
+    assert _by_receipt(_reconcile(failure, passing))["f"].superseded_by == "p2"
+
+
+@pytest.mark.parametrize("with_other", [True, False])
+def test_the_refusal_for_a_restored_failure_survives_further_restarts(with_other):
+    # More generic caveats than the transport keeps per row.
+    evidence = _reconcile(*_restored_failure_and_differing_live_pass(
+        tuple(f"generic caveat {index}" for index in range(6))
+    ))
+    for _cycle in range(2):
+        restored = [row for row in _restore(evidence) if with_other or row.receipt_id != "p1"]
+        assert RESTORED_CLEARANCE_REFUSED_CAVEAT in _by_receipt(SimpleNamespace(observations=restored))["p2"].caveats
+        evidence = _reconcile(*restored, registry=EnvironmentIdentityRegistry())
+        assert evidence.authoritative_failures == ("f",)
+        assert _by_receipt(evidence)["f"].superseded_by is None
+
+
+def test_a_clearing_pass_loses_every_mark_and_clears_the_restored_failure():
+    evidence = _reconcile(*_refused_then_clearing())
+    _assert_cleared(evidence, "f", "p")
+    _assert_unlabelled(_by_receipt(evidence)["p"], refuses_restored=False)
+    restored = [row for row in _restore(evidence) if row.receipt_id != "skip"]
+    after = _reconcile(*restored, registry=EnvironmentIdentityRegistry())
+    assert _by_receipt(after)["f"].superseded_by == "p" and after.authoritative_failures == ()
 
 
 # --- Restarts ------------------------------------------------------------------
@@ -789,12 +909,13 @@ def test_difference_line_from_an_older_or_odd_broker_is_ignored():
     assert "\x1b" not in long and len(long.encode("utf-8")) <= MAX_DIFFERENCE_LINE_BYTES
 
 
-def test_reconcile_names_the_row_that_set_each_label_and_none_when_equivalent():
+def test_reconcile_names_the_differing_earlier_row_and_none_when_equivalent():
     rows = [_row("one", "passed", 0, {**BASE, "VAR": "1"}), _row("two", "passed", 1, {**BASE, "VAR": "2"}),
             _row("three", "passed", 2, {**BASE, "VAR": "2"})]
     evidence = _reconcile(*rows)
     assert [(later, earlier) for later, earlier, _line in evidence.environment_differences] == [("two", "one")]
-    assert [row.environment_state for row in evidence.observations] == ["not-compared", "different", "equivalent"]
+    assert [row.environment_state for row in evidence.observations] == ["not-compared", "not-compared", "equivalent"]
+    _assert_unlabelled(evidence.observations[1], refuses_restored=True)
 
 
 def test_reconcile_names_nothing_for_a_pass_whose_label_was_withdrawn():
@@ -837,7 +958,9 @@ def test_broker_result_names_one_changed_variable_and_no_value_leaves_the_proces
     assert first.environment_difference == ""
     line = second.environment_difference
     assert "variable name(s): DIFFERING_NAME;" in line and first.receipt_id in line
-    assert [row.environment_state for row in evidence.observations] == ["not-compared", "different"]
+    # A real run's suite-start probe may be unavailable, so only the marks are checked.
+    _assert_marks(evidence.observations[0], refuses_restored=False)
+    _assert_marks(evidence.observations[1], refuses_restored=True)
     captured = capfd.readouterr()
     outputs = {
         "evidence": json.dumps(evidence.to_dict()), "round": bounded_evidence_for_round(evidence),
@@ -902,7 +1025,7 @@ def test_broker_result_names_a_difference_against_an_earlier_coder_turn(tmp_path
     assert first.environment_difference == ""
     assert "variable name(s): DIFFERING_NAME;" in second.environment_difference
     assert first.receipt_id in second.environment_difference
-    # The earlier row only explains the label; it is never selectable here.
+    # The earlier row only explains the difference; it is never selectable here.
     assert len(catalog) == 1 and first.receipt_id not in json.dumps(catalog)
     assert [row.receipt_id for row in runner.current_test_turn_observations()] == [second.receipt_id]
     # The run log explains the same pair as the coder's result.
@@ -935,4 +1058,4 @@ def test_broker_run_is_unaffected_when_names_cannot_be_computed(tmp_path, monkey
     assert (second.outcome, second.returncode) == ("passed", 0), second.output_tail
     assert ("names are unavailable" in second.environment_difference) is (problem == "malformed")
     assert [row.receipt_id for row in evidence.observations] == [first.receipt_id, second.receipt_id]
-    assert evidence.observations[1].environment_state == "different"
+    _assert_marks(evidence.observations[1], refuses_restored=True)

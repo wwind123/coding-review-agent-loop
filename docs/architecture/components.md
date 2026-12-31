@@ -195,12 +195,20 @@ alongside their owning modules rather than in one central model package.
 ### Names of differing environment variables (#2280)
 
 `EnvironmentIdentity.compare` returns only a verdict and stores nothing.
-`reconcile_test_observations` remembers which earlier row caused each
-`different` label: the nearest earlier comparable row, otherwise the still-open
-failure that refused the pass. For rows still labelled `different` at the end it
-fills the live-only `LocalTestEvidence.environment_differences` with
-`(receipt, earlier receipt, line)`, so the reported names always explain the
-label. No branch reads that field to decide a verdict.
+`reconcile_test_observations` remembers which earlier row each row differs from:
+the nearest earlier comparable row, otherwise the still-open failure that
+refused the pass. It fills the live-only
+`LocalTestEvidence.environment_differences` with `(receipt, earlier receipt,
+line)` for those rows, labelled or not, and leaves out a pass that cleared a
+failure by adding variables and lost its marks. No branch reads that field to
+decide a verdict.
+
+A difference from the nearest earlier row sets no label, because that row may
+have passed or belong to an older tree (#2290). A passed row gets
+`RESTORED_CLEARANCE_REFUSED_CAVEAT` instead. Its text avoids every word that
+`_receipt_passes_core` refuses, so the pass stays matrix evidence, while
+`_can_supersede_across_restart` refuses it like the `different` label. It is a
+persisted caveat because the refusal must also hold after a second restart.
 
 `describe_environment_difference` in `environment_addition.py` is a pure
 formatter over the two canonical byte strings. It lists at most 16 names in at
@@ -299,16 +307,18 @@ digest in the pass's passed set and every name recordable; otherwise it returns
 a closed-vocabulary reason. The cleared failure carries a names-only caveat that
 each reconcile strips and derives again. `reconcile_test_observations` judges
 live failures first, then settles labels, then judges restored failures. The
-settle step withdraws `different` from a pass that cleared a failure this way,
-unless a still-open live failure refused it on environment or per-test grounds,
-because the cross-restart rule compares no environments and relies on that
-label. It then puts `different` on every live pass that a still-open
-parent-observed failure refused for an observed environment difference, even
-when the pass equals its nearest earlier row (#2269). An unknown comparison or a
-failure cleared in the same reconcile adds no label. Matrix validation in `response_validation.py` selects only from the
-current turn, but `apply_clearing_verdicts` takes a clearing pass's label from
-a reconcile that also includes the live rows of earlier turns. Those rows are
-never selectable and are frozen before a semantic correction. The [CLI guide](../local_agent_loop.md#failures-caused-by-a-missing-environment-variable)
+settle step withdraws the #2290 caveat and any `different` label from a pass that
+cleared a failure this way. If a still-open live failure refused it on
+environment or per-test grounds, the caveat becomes the label instead, because
+the cross-restart rule compares no environments and relies on these marks. It
+then puts `different` on every live pass that a still-open parent-observed
+failure refused for an observed environment difference, even when the pass
+equals its nearest earlier row (#2269). An unknown comparison or a failure
+cleared in the same reconcile adds no label. Matrix validation in
+`response_validation.py` selects only from the current turn, but `apply_clearing_verdicts` takes the label of a pass that the
+turn's own comparison marked from a reconcile that also includes the live rows
+of earlier turns, so an open failure of an earlier turn still refuses it. Those
+rows are never selectable and are frozen before a semantic correction. The [CLI guide](../local_agent_loop.md#failures-caused-by-a-missing-environment-variable)
 lists the limits.
 
 ## Unstable local test attribution (#1753)

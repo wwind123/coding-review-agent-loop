@@ -3103,11 +3103,12 @@ def test_sole_unverified_suite_start_selector_is_not_rejected_before_authenticat
 
 @pytest.mark.parametrize(
     "environment_change, expected_state",
-    [(None, "equivalent"), ("TEST_INPUT", "different"),
-     ("CODEX_TOOL_CALL_ID_SUFFIX", "different"), ("missing-identity", "unknown")],
+    [(None, "equivalent"), ("TEST_INPUT", "not-compared"),
+     ("CODEX_TOOL_CALL_ID_SUFFIX", "not-compared"), ("missing-identity", "unknown")],
 )
 def test_reconciled_codex_rerun_matrix_admission(environment_change, expected_state):
     from coding_review_agent_loop.local_test_evidence import (
+        RESTORED_CLEARANCE_REFUSED_CAVEAT,
         EnvironmentIdentityRegistry, LocalTestObservation, TreeAttribution,
         reconcile_test_observations,
     )
@@ -3133,6 +3134,7 @@ def test_reconciled_codex_rerun_matrix_admission(environment_change, expected_st
             outcome="passed", returncode=0, provenance="parent-observed",
             receipt_id=f"receipt-{index}", execution_ref=f"ref-{index}",
             turn_id="turn-current", timestamp=f"2026-09-10T10:0{index}:00+00:00",
+            environment_state="not-compared",  # as the broker records a live run
             attribution=TreeAttribution(
                 state="current-head", head="head-1", tracked_digest="tree-1", stable=True,
             ),
@@ -3150,7 +3152,7 @@ def test_reconciled_codex_rerun_matrix_admission(environment_change, expected_st
         "rows": [{
             "row_id": "codex-rerun", "label": "Codex rerun", "entry_path_or_mode": "reconciliation",
             "initial_state": "earlier receipt", "event": "passing rerun", "expected_outcome": "admitted",
-            "forbidden_side_effects": ["no real environment divergence admitted"],
+            "forbidden_side_effects": ["no uncompared environment admitted"],
             "proposed_test_level": "unit", "proposed_test_location": "tests/test_protocol.py",
             "applicability": "applicable", "related_scope_item_ids": ["scope-rerun"],
             "execution_owner": "one-shot",
@@ -3161,7 +3163,7 @@ def test_reconciled_codex_rerun_matrix_admission(environment_change, expected_st
         test_identifiers=("tests/test_protocol.py::test_reconciled_codex_rerun_matrix_admission",),
         test_locations=("tests/test_protocol.py",), workflow_path_claim="reconciliation",
         outcome_assertions=("passing rerun is admitted",),
-        forbidden_effect_assertions=("no real environment divergence admitted",), test_level="unit",
+        forbidden_effect_assertions=("no uncompared environment admitted",), test_level="unit",
     )
     derived = derive_risk_test_matrix_evidence(
         matrix=matrix, claims=SemanticRiskCoverageClaims((claim,)),
@@ -3171,12 +3173,15 @@ def test_reconciled_codex_rerun_matrix_admission(environment_change, expected_st
         expected_identity=risk_test_matrix_identity(matrix),
     )
     [row] = derived.evidence.rows
-    if expected_state == "equivalent":
+    if expected_state != "unknown":
+        # Issue #2290: a pass in another environment is admitted as well.
         assert row.status == "verified"
         [citation] = row.evidence_citations
         assert citation.receipt_id == "receipt-1"
         assert citation.claim == "current-result"
-        assert later.caveats == ()
+        assert later.caveats == (
+            () if expected_state == "equivalent" else (RESTORED_CLEARANCE_REFUSED_CAVEAT,)
+        )
         assert derived.diagnostics == ()
     else:
         assert row.status == "stale/unverified"

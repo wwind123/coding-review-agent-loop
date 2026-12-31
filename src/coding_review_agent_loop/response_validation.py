@@ -670,8 +670,8 @@ def _derive_authenticated_risk_evidence_for_coder(
     journal_observations = _admissible_evidence_observations(
         journal_observations, assigned_workdir=assigned_workdir, selectable=False
     )
-    # Issue #2268: rows of other turns only judge the divergence label of a
-    # clearing pass; they are never selectable and never enter the journal.
+    # Issues #2268, #2290: rows of other turns only judge the divergence label
+    # of a current pass; they are never selectable and never enter the journal.
     # Frozen before any correction, whose own runs must not add authority.
     earlier_observations = (
         tuple(_earlier_turn_observations)

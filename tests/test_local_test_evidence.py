@@ -7453,15 +7453,16 @@ def test_runner_logs_differing_names_once_and_a_restart_has_none_2280(tmp_path, 
     assert len(logged) == 1 and "run-1" in logged[0] and "run-0" in logged[0]
     assert "LOGGED_NAME" not in captured.out + "".join(rendered)
     assert "private-value" not in captured.out + captured.err + "".join(rendered)
-    assert ENVIRONMENT_DIFFERS_CAVEAT in rendered[0]
+    assert ENVIRONMENT_DIFFERS_CAVEAT not in rendered[0]
+    assert evidence_module.RESTORED_CLEARANCE_REFUSED_CAVEAT in rendered[0]
 
-    # A new process restores the label's caveat but neither identity nor names.
+    # A new process restores the caveat (#2290) but neither identity nor names.
     fresh = Runner()
     again = fresh.render_local_test_evidence(cwd=tmp_path, prior_local_test_evidence=rendered[0])
     evidence = fresh.last_reconciled_local_test_evidence
     assert evidence.environment_differences == ()
     assert [row.environment_state for row in evidence.observations] == ["identity-unknown"] * 2
-    assert ENVIRONMENT_DIFFERS_CAVEAT in again and "LOGGED_NAME" not in again
+    assert evidence_module.RESTORED_CLEARANCE_REFUSED_CAVEAT in again and "LOGGED_NAME" not in again
     assert "environment differs from earlier run" not in capsys.readouterr().err
 
 
