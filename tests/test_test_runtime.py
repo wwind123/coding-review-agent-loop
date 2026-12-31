@@ -8828,6 +8828,196 @@ def test_every_orchestrator_shell_fact_is_an_environment_identity_exclusion(tmp_
     assert runtime.CLAUDE_DISABLE_BACKGROUND_TASKS_ENV in ENVIRONMENT_EXCLUSIONS
 
 
+# --- #2291: a candidate that exits during the census --------------------------------
+
+_LEAK_2291 = {"start": 150, "ppid": 1, "comm": "postgres", "cgroup": "0::/system.slice/docker-x.scope"}
+
+
+def _replace_2291(proc: Path, pid: int, info: dict | None = None, *, cgroup: bool = True) -> None:
+    """Remove a fake process and optionally put another entry on its PID."""
+    import shutil
+
+    shutil.rmtree(proc / str(pid), ignore_errors=True)
+    if info is not None:
+        _fx_fake_proc(proc, {pid: info})
+        if not cgroup:
+            (proc / str(pid) / "cgroup").unlink()
+
+
+def _before_read_2291(monkeypatch, name, pid, *actions):
+    """Run ``actions[n]`` just before the n-th ``name`` read of ``pid`` (other PIDs are untouched)."""
+    original = getattr(fx_supervisor, name)
+    pending = list(actions)
+
+    def wrapped(target, proc_root=Path("/proc")):
+        if str(target) == str(pid) and pending:
+            action = pending.pop(0)
+            if action is not None:
+                action()
+        return original(target, proc_root)
+
+    monkeypatch.setattr(fx_supervisor, name, wrapped)
+    return pending
+
+
+def test_census_drops_candidate_that_exits_before_classification_read_2291(tmp_path, monkeypatch):
+    """Matrix row `exit-before-classification-read`."""
+    proc = _proc_1995(tmp_path / "proc", {200: _LEAK_2291})
+    assert [item["pid"] for item in _census_1995(proc).escaped] == [200]  # flagged while alive
+    pending = _before_read_2291(monkeypatch, "read_unified_cgroup", 200, lambda: _replace_2291(proc, 200))
+    result = _census_1995(proc)
+    assert pending == []
+    assert result.cleanup == "confirmed" and result.escaped == [] and result.foreign == []
+
+
+@pytest.mark.parametrize("run_cgroup", [_SCOPE_RUN, None])
+def test_census_drops_candidate_that_exits_before_diagnostic_read_2291(tmp_path, monkeypatch, run_cgroup):
+    """Matrix row `exit-before-diagnostic-read`, also without a known run cgroup."""
+    proc = _proc_1995(tmp_path / "proc", {})
+    for pid in (10, 20, 90):
+        _replace_2291(proc, pid)
+    _replace_2291(proc, 200, _LEAK_2291)
+    pending = _before_read_2291(monkeypatch, "_cgroup", 200, lambda: _replace_2291(proc, 200))
+    result = _census_1995(proc, run_cgroup=run_cgroup)
+    assert pending == []
+    assert result.cleanup == "confirmed" and result.escaped == [] and result.foreign == []
+
+
+@pytest.mark.parametrize(("fields", "dropped"), [
+    ({"state": "Z"}, True),
+    ({"state": "X"}, True),
+    ({"state": "Z", "threads": 3}, False),          # leader exited, other threads still run
+    ({"state": "Z", "status_state": "S"}, False),   # stat and status disagree
+    ({"state": "Z", "threads": None}, False),
+])
+def test_census_dead_entry_on_reread_follows_first_stage_rules_2291(tmp_path, monkeypatch, fields, dropped):
+    """Matrix row `dead-on-reread`."""
+    proc = _proc_1995(tmp_path / "proc", {200: _LEAK_2291})
+    pending = _before_read_2291(
+        monkeypatch, "read_unified_cgroup", 200,
+        lambda: _replace_2291(proc, 200, {**_LEAK_2291, **fields}, cgroup=False),
+    )
+    result = _census_1995(proc)
+    assert pending == []
+    assert result.cleanup == ("confirmed" if dropped else "escaped")
+    assert [(item["pid"], item["ownership"]) for item in result.escaped] == (
+        [] if dropped else [(200, "cgroup-unreadable")]
+    )
+
+
+@pytest.mark.parametrize("damage", [None, "stat-unreadable", "stat-unparsable", "status-unreadable"])
+def test_census_live_process_with_unreadable_cgroup_stays_escaped_2291(tmp_path, monkeypatch, damage):
+    """Matrix row `live-unreadable-cgroup`: an unreadable entry is no proof of an exit."""
+    proc = _proc_1995(tmp_path / "proc", {200: _LEAK_2291})
+    directory = proc / "200"
+
+    def lose_cgroup():
+        (directory / "cgroup").unlink()
+        if damage == "stat-unparsable":
+            (directory / "stat").write_text("garbage\n")
+        elif damage is not None:
+            target = directory / damage.split("-")[0]
+            target.unlink()
+            target.mkdir()
+
+    pending = _before_read_2291(monkeypatch, "read_unified_cgroup", 200, lose_cgroup)
+    result = _census_1995(proc)
+    assert pending == []
+    assert result.cleanup == "escaped"
+    [item] = result.escaped
+    assert (item["pid"], item["comm"], item["cgroup"]) == (200, "postgres", "")
+    assert item["attribution"] == "undetermined" and item["ownership"] == "cgroup-unreadable"
+
+
+def test_census_keeps_live_run_processes_beside_an_exiting_candidate_2291(tmp_path, monkeypatch):
+    """Matrix row `live-run-beside-exit`: ancestry through the exited parent still counts."""
+    proc = _proc_1995(tmp_path / "proc", {
+        300: {"start": 150, "ppid": 100, "cgroup": f"0::{_SCOPE_SIBLING}"},  # exits
+        301: {"start": 151, "ppid": 300, "cgroup": f"0::{_SCOPE_SIBLING}"},  # its live child, moved away
+        400: {"start": 152, "ppid": 1, "cgroup": f"0::{_SCOPE_RUN}/child"},  # live, in the run cgroup
+    })
+    # Let the parent exit before any candidate is classified, whatever the listing order.
+    original = fx_supervisor._classify_candidate
+
+    def classify(entry, **kwargs):
+        _replace_2291(proc, 300)
+        return original(entry, **kwargs)
+
+    monkeypatch.setattr(fx_supervisor, "_classify_candidate", classify)
+    result = _census_1995(proc)
+    assert result.cleanup == "escaped" and result.foreign == []
+    assert {(item["pid"], item["attribution"], item["ownership"]) for item in result.escaped} == {
+        (301, "run", "run"), (400, "run", "run"),
+    }
+
+
+@pytest.mark.parametrize("reused_at", ["_cgroup", "_read_census_entry"])
+@pytest.mark.parametrize(("fields", "expected"), [
+    ({"ppid": 1, "cgroup": f"0::{_SCOPE_RUN}"}, ("run", "run")),
+    ({"ppid": 100, "cgroup": f"0::{_SCOPE_SIBLING}"}, ("run", "run")),
+    ({"ppid": 20, "cgroup": "0::/user.slice/other.scope"}, ("undetermined", "external-unscoped")),
+    ({"ppid": 20, "cgroup": f"0::{_SCOPE_SIBLING}"}, "foreign"),
+    ({"ppid": 2, "cgroup": "0::/"}, "skipped"),
+])
+def test_census_classifies_the_new_process_on_a_reused_pid_2291(
+    tmp_path, monkeypatch, reused_at, fields, expected,
+):
+    """Matrix row `reused-pid`: only the old identity is dropped."""
+    proc = _proc_1995(tmp_path / "proc", {200: _LEAK_2291})
+    fresh = {"start": 400, "uid": 4321, "comm": "fresh", **fields}
+    gone = _before_read_2291(monkeypatch, "read_unified_cgroup", 200, lambda: _replace_2291(proc, 200))
+    reuse = lambda: _replace_2291(proc, 200, fresh)  # noqa: E731
+    # The first entry read of the PID is the first stage; the second is the re-read.
+    actions = (reuse,) if reused_at == "_cgroup" else (None, reuse)
+    reused = _before_read_2291(monkeypatch, reused_at, 200, *actions)
+    result = _census_1995(proc)
+    assert gone == [] and reused == []
+    if expected in ("foreign", "skipped"):
+        assert result.cleanup == "confirmed" and result.escaped == []
+        assert [(item["pid"], item["uid"], item["comm"]) for item in result.foreign] == (
+            [(200, 4321, "fresh")] if expected == "foreign" else []
+        )
+        return
+    assert result.cleanup == "escaped" and result.foreign == []
+    [item] = result.escaped
+    assert (item["pid"], item["uid"], item["comm"]) == (200, 4321, "fresh")
+    assert (item["attribution"], item["ownership"]) == expected
+
+
+def test_census_reused_pid_that_exits_too_is_dropped_2291(tmp_path, monkeypatch):
+    """Matrix row `reused-pid`: the new process gets the same single re-read as any candidate."""
+    proc = _proc_1995(tmp_path / "proc", {200: _LEAK_2291})
+    gone = lambda: _replace_2291(proc, 200)  # noqa: E731
+    exits = _before_read_2291(monkeypatch, "read_unified_cgroup", 200, gone, gone)
+    reused = _before_read_2291(
+        monkeypatch, "_cgroup", 200, lambda: _replace_2291(proc, 200, {**_LEAK_2291, "start": 400}),
+    )
+    result = _census_1995(proc)
+    assert exits == [] and reused == []
+    assert result.cleanup == "confirmed" and result.escaped == []
+
+
+@pytest.mark.parametrize("outcome", ["gone", "live", "reused"])
+def test_census_deadline_during_reread_is_unconfirmed_2291(tmp_path, monkeypatch, outcome):
+    """Matrix row `deadline-during-reread`."""
+    proc = _proc_1995(tmp_path / "proc", {200: _LEAK_2291, **_SIBLING_TREE_1995})
+    clock = {"now": 0.0}
+
+    def lose_cgroup():
+        info = {"gone": None, "live": _LEAK_2291, "reused": {**_LEAK_2291, "start": 400}}[outcome]
+        _replace_2291(proc, 200, info, cgroup=False)
+
+    lost = _before_read_2291(monkeypatch, "read_unified_cgroup", 200, lose_cgroup)
+    reread = _before_read_2291(
+        monkeypatch, "_read_census_entry", 200, None, lambda: clock.update(now=10.0),
+    )
+    monkeypatch.setattr(fx_supervisor.time, "monotonic", lambda: clock["now"])
+    result = _census_1995(proc, deadline=5.0)
+    assert lost == [] and reread == []
+    assert result.cleanup == "unconfirmed" and result.reason == "census exceeded its bound"
+    assert result.escaped == [] and result.foreign == []
+
+
 # --- #2229: census-only escapes ----------------------------------------------------
 
 from coding_review_agent_loop import fixture_census as fx_census  # noqa: E402
