@@ -50,6 +50,8 @@ MAX_DIFFERENCE_NAMES = 16
 MAX_DIFFERENCE_LINE_BYTES = 1024
 # Optional field of the broker's result frame that carries the line.
 BROKER_ENVIRONMENT_DIFFERENCE_FIELD = "environment_difference"
+# Issue #2292: the same kind of line about variables a ``--rerun`` ignored.
+BROKER_RERUN_IGNORED_FIELD = "rerun_ignored_variables"
 
 MISSING_VARIABLE_RULE = (
     "An exact rerun replays the recorded environment, so it cannot clear a failure caused by a "
@@ -233,35 +235,22 @@ def parse_canonical_environment(raw: bytes) -> dict[str, bytes]:
     return result
 
 
-def describe_environment_difference(
-    current: bytes, earlier: bytes, earlier_receipt: str | None, *, safe_text: Callable[[str], str]
+def names_only_line(
+    names: Sequence[str], *, head: str, tail: str, safe_text: Callable[[str], str]
 ) -> str:
-    """One bounded, names-only line for two differing environments (issue #2280).
+    """One bounded line listing variable names (issues #2280 and #2292).
 
-    A diagnostic for local stderr only; never input to a verdict, never raises
-    on malformed bytes, and never carries a value.  A name that is not a plain
-    identifier, or that would not survive ``safe_text``, is only counted.
+    A name that is not a plain identifier, or that would not survive
+    ``safe_text``, is only counted.
     """
-    head = (
-        f"environment differs from earlier run {safe_text(earlier_receipt or 'without a receipt')} "
-        "of the same command; "
-    )
-    tail = "; values are never shown"
-    try:
-        before, after = parse_canonical_environment(earlier), parse_canonical_environment(current)
-    except (ValueError, struct.error):
-        return f"{head}the variable names are unavailable"
-    differing = [
-        name for name in sorted(before.keys() | after.keys()) if before.get(name) != after.get(name)
-    ]
 
-    def render(names: list[str]) -> str:
-        hidden = len(differing) - len(names)
-        listed = ", ".join(names) or "none can be shown"
-        return f"{head}variable name(s): {listed}{f' (+{hidden} more not shown)' if hidden else ''}{tail}"
+    def render(shown: list[str]) -> str:
+        hidden = len(names) - len(shown)
+        listed = ", ".join(shown) or "none can be shown"
+        return f"{head}{listed}{f' (+{hidden} more not shown)' if hidden else ''}{tail}"
 
     shown: list[str] = []
-    for name in differing:
+    for name in names:
         if len(shown) == MAX_DIFFERENCE_NAMES:
             break
         if (
@@ -270,6 +259,30 @@ def describe_environment_difference(
         ):
             shown.append(name)
     return render(shown)
+
+
+def describe_environment_difference(
+    current: bytes, earlier: bytes, earlier_receipt: str | None, *, safe_text: Callable[[str], str]
+) -> str:
+    """One bounded, names-only line for two differing environments (issue #2280).
+
+    A diagnostic for local stderr only; never input to a verdict, never raises
+    on malformed bytes, and never carries a value.
+    """
+    head = (
+        f"environment differs from earlier run {safe_text(earlier_receipt or 'without a receipt')} "
+        "of the same command; "
+    )
+    try:
+        before, after = parse_canonical_environment(earlier), parse_canonical_environment(current)
+    except (ValueError, struct.error):
+        return f"{head}the variable names are unavailable"
+    differing = [
+        name for name in sorted(before.keys() | after.keys()) if before.get(name) != after.get(name)
+    ]
+    return names_only_line(
+        differing, head=f"{head}variable name(s): ", tail="; values are never shown", safe_text=safe_text,
+    )
 
 
 def environment_difference_records(
@@ -291,10 +304,11 @@ def environment_difference_records(
 
 
 def decode_environment_difference(
-    response: Mapping[str, object], *, safe_text: Callable[[str, int], str]
+    response: Mapping[str, object], *, safe_text: Callable[[str, int], str],
+    field_name: str = BROKER_ENVIRONMENT_DIFFERENCE_FIELD,
 ) -> str:
-    """The client's view of the broker's optional line; empty from an older broker."""
-    value = response.get(BROKER_ENVIRONMENT_DIFFERENCE_FIELD)
+    """The client's view of one optional names-only line; empty from an older broker."""
+    value = response.get(field_name)
     return safe_text(value, MAX_DIFFERENCE_LINE_BYTES) if isinstance(value, str) else ""
 
 

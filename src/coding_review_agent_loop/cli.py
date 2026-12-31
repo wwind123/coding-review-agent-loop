@@ -708,7 +708,8 @@ def build_parser() -> argparse.ArgumentParser:
             help=(
                 "Repeatable. Declare a cgroup-v2 scope (fnmatch over the full unified path) whose "
                 "processes the run-tests --fixture census may report as foreign diagnostics instead "
-                "of escaped leaks. Declaring a scope asserts that nothing the run asks for executes "
+                "of escaped leaks. Copy the cgroup that run-tests prints for the process, or read "
+                "/proc/PID/cgroup. Declaring a scope asserts that nothing the run asks for executes "
                 "in it; a scope covering the run's own cgroup subtree is discarded."
             ),
         )
@@ -2421,6 +2422,37 @@ RERUN_RESULT_UNKNOWN_MESSAGE = (
 )
 
 
+def _announce_fixture_result(result) -> None:
+    """Print a fixture run's lifecycle and process-check lines (#1995, #2292).
+
+    Shared by ``--fixture`` and ``--rerun``.  Diagnostic only: it changes no
+    exit code, outcome or receipt.
+    """
+    from .fixture_census import (
+        CENSUS_LIMITED_RECEIPT_TEXT,
+        ESCAPED_LINE_PREFIX,
+        observation_is_census_limited,
+    )
+
+    record = dict(result.fixture or {})
+    lines = [
+        "setup={setup} teardown={teardown} cleanup={cleanup}".format(
+            setup=record.get("setup_status", "not-run"),
+            teardown=record.get("teardown_status", "not-run"),
+            cleanup=record.get("cleanup", "unconfirmed"),
+        )
+    ]
+    diagnostics = [str(line) for line in getattr(result, "fixture_diagnostics", ()) or ()]
+    if not any(line.startswith(ESCAPED_LINE_PREFIX) for line in diagnostics):
+        # An older broker: only the record's short strings name the processes.
+        lines.extend(f"escaped process {item}" for item in record.get("escaped_processes") or ())
+    lines.extend(diagnostics)
+    if observation_is_census_limited(result):
+        lines.append(CENSUS_LIMITED_RECEIPT_TEXT)
+    for line in lines:
+        print(f"agent-loop fixture: {line}", file=sys.stderr, flush=True)
+
+
 def _run_rerun_tests(args: argparse.Namespace, broker, *, rerun_of: str, chosen, policy: int, worker_budget) -> int:
     """``run-tests --rerun`` (issue #1999): broker only, never a local fallback.
 
@@ -2461,25 +2493,24 @@ def _run_rerun_tests(args: argparse.Namespace, broker, *, rerun_of: str, chosen,
         print(f"agent-loop test observation receipt: {result.receipt_id}", file=sys.stderr, flush=True)
     _announce_environment_difference(result)
     _announce_no_test_reason(result)
+    ignored = str(getattr(result, "rerun_ignored_variables", "") or "")
+    if ignored:
+        print(f"agent-loop: {ignored}", file=sys.stderr, flush=True)
     if result.rerun_of:
+        from .fixture_census import observation_is_census_limited
+
+        # A census-limited receipt cannot be cited; the fixture lines say so (#2292).
+        citation = "" if observation_is_census_limited(result) else (
+            f"; cite this receipt with the command `agent-loop run-tests --rerun {result.rerun_of}`"
+        )
         print(
             f"agent-loop rerun: replayed failure receipt {result.rerun_of} as "
-            f"`{result.rerun_command or 'command not recorded'}`; cite this receipt with the "
-            f"command `agent-loop run-tests --rerun {result.rerun_of}`",
+            f"`{result.rerun_command or 'command not recorded'}`{citation}",
             file=sys.stderr,
             flush=True,
         )
-    record = dict(result.fixture or {})
     if result.fixture is not None:
-        print(
-            "agent-loop fixture: setup={setup} teardown={teardown} cleanup={cleanup}".format(
-                setup=record.get("setup_status", "not-run"),
-                teardown=record.get("teardown_status", "not-run"),
-                cleanup=record.get("cleanup", "unconfirmed"),
-            ),
-            file=sys.stderr,
-            flush=True,
-        )
+        _announce_fixture_result(result)
     if result.outcome == "timed_out":
         print(timeout_advisory(chosen, policy), file=sys.stderr, flush=True)
     if _broker_frame_is_pre_collection(result):
@@ -2558,20 +2589,7 @@ def _run_fixture_tests(
     _announce_uncitable_receipt(result, raw_inner)
     _announce_worktree_dependency_hint(result)
     record = dict(result.fixture or {})
-    print(
-        "agent-loop fixture: setup={setup} teardown={teardown} cleanup={cleanup}".format(
-            setup=record.get("setup_status", "not-run"),
-            teardown=record.get("teardown_status", "not-run"),
-            cleanup=record.get("cleanup", "unconfirmed"),
-        ),
-        file=sys.stderr,
-        flush=True,
-    )
-    for item in record.get("escaped_processes") or ():
-        print(f"agent-loop fixture: escaped process {item}", file=sys.stderr, flush=True)
-    # Issue #1995: census diagnostics (scope warnings, foreign processes).
-    for line in getattr(result, "fixture_diagnostics", ()) or ():
-        print(f"agent-loop fixture: {line}", file=sys.stderr, flush=True)
+    _announce_fixture_result(result)
     if result.outcome == "timed_out":
         print(timeout_advisory(chosen, policy), file=sys.stderr, flush=True)
     # Timing and launcher health describe only the inner command; a fixture

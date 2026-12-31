@@ -1167,3 +1167,166 @@ def test_prompt_and_stop_message_explain_the_missing_variable_route(tmp_path):
         assert TEMP_VALUE not in text and TEMP_NAME not in text
     assert "replays the recorded environment" in MISSING_VARIABLE_RULE
     assert "`NAME=... agent-loop run-tests -- <same command>`" in MISSING_VARIABLE_RULE
+
+
+# --- #2292: what a rerun prints ------------------------------------------------
+
+import census_2229_helpers as c2229  # noqa: E402
+import fixture_2292_helpers as f2292  # noqa: E402
+from coding_review_agent_loop.environment_addition import ENVIRONMENT_EXCLUSIONS  # noqa: E402
+from coding_review_agent_loop.fixture_census import CENSUS_LIMITED_RECEIPT_TEXT  # noqa: E402
+from coding_review_agent_loop.local_test_rerun import (  # noqa: E402
+    ignored_rerun_variables,
+    resolve_rerun_request,
+)
+
+IGNORED_2292 = "variable(s) ignored by --rerun, which replays the recorded environment: "
+PLAIN_ARGV_2292 = (sys.executable, "-m", "pytest", "-q", "tests/test_x.py")
+
+
+@pytest.mark.parametrize("census_limited", [False, True])
+def test_cli_rerun_prints_the_same_process_lines_as_an_ordinary_run_2292(
+    tmp_path, monkeypatch, capsys, census_limited,
+):
+    root = _git_repo(tmp_path / "repo")
+    f2292.add_fixture(root)
+    cgroup = f"{c2229.SCOPE_APP}/{'n' * 100}/tmux-spawn-6c3e.scope"
+    pattern = f"{c2229.SCOPE_APP}/{'n' * 100}/tmux-spawn-*.scope"
+    f2292.install_supervisor(
+        monkeypatch, c2229.cleanup_event(c2229.escape_item(cgroup=cgroup, suggested=pattern)),
+    )
+    second = "passed" if census_limited else "failed"
+    _calls, server = _injected_server(root, catalog=RerunCatalog(), outcomes=["failed", second])
+    try:
+        env = _client_env(server)
+        first_code = f2292.run_cli(
+            monkeypatch, root, env, "--fixture", f2292.FIXTURE, "--", *PLAIN_ARGV_2292,
+        )
+        first_err = capsys.readouterr().err
+        code = f2292.run_cli(monkeypatch, root, env, "--rerun", server.journal[0].receipt_id)
+        err = capsys.readouterr().err
+        rows = list(server.journal)
+    finally:
+        server.stop()
+
+    def process_lines(text):
+        return [line for line in text.splitlines() if " pid" in line and line.startswith("agent-loop fixture: ")]
+
+    assert process_lines(err) == process_lines(first_err)
+    line, suggestion = process_lines(err)
+    assert "reason=external-unscoped (" in line and line.endswith(f" cgroup={cgroup}")
+    assert f"--fixture-foreign-scope '{pattern}'" in suggestion
+    # An inner pass with a flagged process still exits nonzero, and is never cited.
+    assert first_code == 1 and code != 0
+    assert (CENSUS_LIMITED_RECEIPT_TEXT in err) is census_limited
+    assert ("cite this receipt" in err) is not census_limited
+    assert CENSUS_LIMITED_RECEIPT_TEXT not in first_err
+    assert rows[1].outcome == second and rows[1].rerun_of == rows[0].receipt_id
+    assert not rows[1].fixture.clean
+
+
+@pytest.mark.parametrize("recorded", [{}, {TEMP_NAME: "recorded-value"}])
+def test_cli_rerun_names_an_ignored_variable_without_its_value_2292(tmp_path, monkeypatch, capfd, recorded):
+    root = _git_repo(tmp_path / "repo")
+    calls, server = _injected_server(root, catalog=RerunCatalog(), outcomes=["failed", "failed"])
+    try:
+        first = BrokerClient(_client_env(server, **recorded)).run(
+            list(PLAIN_ARGV_2292), timeout_seconds=5, cwd=root,
+        )
+        env = _client_env(server, **{TEMP_NAME: TEMP_VALUE})
+        code = f2292.run_cli(monkeypatch, root, env, "--rerun", first.receipt_id)
+        rows = list(server.journal)
+    finally:
+        server.stop()
+    out, err = capfd.readouterr()
+    (line,) = [item for item in err.splitlines() if IGNORED_2292 in item]
+    assert line == (
+        f"agent-loop: {IGNORED_2292}{TEMP_NAME}; values are never shown; to use them, run "
+        "NAME=... agent-loop run-tests -- <same command>"
+    )
+    assert TEMP_VALUE not in out + err and "recorded-value" not in out + err
+    # The replay is unchanged: recorded value or none, same exit code, one more failure row.
+    assert calls[1][2].get(TEMP_NAME) == recorded.get(TEMP_NAME)
+    assert code == 1 and [row.outcome for row in rows] == ["failed", "failed"]
+
+
+def _ignored_2292(tmp_path, recorded, current):
+    catalog = RerunCatalog()
+    _record(catalog, "receipt-2292", tmp_path, env=recorded)
+    validated = {
+        "turn_id": "t", "nonce": "n", "timeout_seconds": 40, "rerun_of": "receipt-2292",
+        "cwd": tmp_path, "environment": current,
+    }
+    rebuilt, refusal = resolve_rerun_request(validated, catalog=catalog, root=tmp_path)
+    assert refusal is None
+    before = json.dumps(rebuilt, sort_keys=True, default=str)
+    line = ignored_rerun_variables(validated, rebuilt)
+    assert json.dumps(rebuilt, sort_keys=True, default=str) == before
+    return line
+
+
+_CODEX_2292 = "/home/u/.codex/tmp/arg0/codex-arg0"
+_NOTES_2292 = "CLAUDE_CODE_CHILD_NOTES_DIR"
+
+
+@pytest.mark.parametrize(
+    ("recorded", "current"),
+    [
+        pytest.param(
+            {name: "old" for name in ENVIRONMENT_EXCLUSIONS},
+            {**{name: "new" for name in ENVIRONMENT_EXCLUSIONS}, "AGENT_LOOP_BROKER_CLIENT_ACKS": "1"},
+            id="refreshed-names",
+        ),
+        pytest.param(
+            {"PATH": f"{_CODEX_2292}AAA:/usr/bin:/bin"}, {"PATH": f"{_CODEX_2292}BBB:/usr/bin:/bin"},
+            id="codex-path-changed",
+        ),
+        pytest.param({"PATH": f"{_CODEX_2292}AAA:/usr/bin:/bin"}, {}, id="codex-path-gone"),
+        pytest.param(
+            {_NOTES_2292: "/tmp/claude-1/slug/session-a/started"},
+            {_NOTES_2292: "/tmp/claude-1/slug/session-b/started"},
+            id="claude-notes-changed",
+        ),
+        pytest.param({}, {_NOTES_2292: "/tmp/claude-1/slug/session-b/started"}, id="claude-notes-new"),
+        pytest.param({"GONE_NOW": "1"}, {}, id="recorded-now-unset"),
+    ],
+)
+def test_rerun_with_only_per_turn_differences_prints_no_line_2292(tmp_path, recorded, current):
+    recorded = {"PATH": "/usr/bin:/bin", **recorded}
+    current = {"PATH": "/usr/bin:/bin", **current}
+    assert _ignored_2292(tmp_path, recorded, current) == ""
+    # A variable the coder set is still named, and only that one.
+    named = _ignored_2292(tmp_path, recorded, {**current, TEMP_NAME: TEMP_VALUE})
+    assert f"{IGNORED_2292}{TEMP_NAME}; values" in named and TEMP_VALUE not in named
+    # So is any other PATH change.
+    changed = _ignored_2292(tmp_path, recorded, {**current, "PATH": f"/opt/private:{current['PATH']}"})
+    assert f"{IGNORED_2292}PATH; values" in changed and "/opt/private" not in changed
+
+
+def test_display_only_omissions_stay_in_the_environment_identity_2292():
+    assert not {"PATH", _NOTES_2292} & ENVIRONMENT_EXCLUSIONS
+
+
+def test_ignored_variable_line_is_bounded_and_counts_unprintable_names_2292(tmp_path):
+    current = {**{f"NEW_{index:02d}": "secret-value" for index in range(20)}, "BAD\x1b[31mNAME": "secret-value"}
+    line = _ignored_2292(tmp_path, {}, current)
+    assert "NEW_15 (+5 more not shown); values" in line and "NEW_16" not in line
+    assert "\x1b" not in line and "BAD" not in line and "secret-value" not in line
+    assert len(line.encode()) <= 1024
+    # Any error yields no line instead of failing the rerun.
+    assert ignored_rerun_variables({"environment": 3}, {}) == ""
+
+
+def test_refused_rerun_prints_no_ignored_variable_line_2292(tmp_path, monkeypatch, capfd):
+    root = _git_repo(tmp_path / "repo")
+    calls, server = _injected_server(root, catalog=RerunCatalog())
+    try:
+        env = _client_env(server, **{TEMP_NAME: TEMP_VALUE})
+        code = f2292.run_cli(monkeypatch, root, env, "--rerun", "unknown-receipt")
+        journal = server.journal
+    finally:
+        server.stop()
+    out, err = capfd.readouterr()
+    assert code == 2 and "rerun-receipt-unknown" in err and "nothing was run (not evidence)" in err
+    assert "ignored by --rerun" not in err and TEMP_NAME not in err and TEMP_VALUE not in out + err
+    assert calls == [] and journal == ()

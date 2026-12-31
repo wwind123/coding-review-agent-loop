@@ -40,6 +40,7 @@ from .environment_addition import (
     MISSING_VARIABLE_RULE,
     TestOutcomes,
     BROKER_ENVIRONMENT_DIFFERENCE_FIELD,
+    BROKER_RERUN_IGNORED_FIELD,
     decode_environment_difference,
     environment_difference_records,
     judge_different_environment,
@@ -4213,6 +4214,8 @@ class BrokerRunResult:
     error_code: str | None = None
     # Issue #2280: names-only line for the coder's stderr; never evidence.
     environment_difference: str = field(default="", repr=False)
+    # Issue #2292: names-only line about variables a ``--rerun`` ignored.
+    rerun_ignored_variables: str = field(default="", repr=False)
 
 
 def _bounded_argv(values: Sequence[object]) -> list[str]:
@@ -4288,6 +4291,11 @@ class _FixtureRun:
             return tuple(self.supervisor.diagnostics())
         except Exception:  # noqa: BLE001 - diagnostics never fail a request
             return ()
+
+    def diagnostics_field(self) -> dict[str, object]:
+        """The optional response field; diagnostics only, never part of the record."""
+        lines = self.diagnostics()
+        return {BROKER_FIXTURE_DIAGNOSTICS_FIELD: list(lines)} if lines else {}
 
     def fold(
         self, outcome: str, *, inner_exec: str, shutdown: bool, diagnostic: str, inner_rc: object = None,
@@ -4585,6 +4593,7 @@ class TestBrokerServer:
 
     def _handle(self, connection: socket.socket) -> None:
         validated: Mapping[str, object] | None = None
+        ignored_variables = ""
         sender = _ConnectionSender(connection, self._stop_event)
         terminal = BROKER_TERMINAL_SEND_GRACE_SECONDS
         try:
@@ -4613,7 +4622,9 @@ class TestBrokerServer:
                     if BROKER_RERUN_FIELD in validated:
                         # Issue #1999: resolved before any reservation, so a
                         # refusal runs nothing and records nothing.
-                        from .local_test_rerun import _rerun_refusal_frame, resolve_rerun_request
+                        from .local_test_rerun import (
+                            _rerun_refusal_frame, ignored_rerun_variables, resolve_rerun_request,
+                        )
 
                         rebuilt, refusal = resolve_rerun_request(
                             validated, catalog=self._rerun_catalog, root=self.root
@@ -4624,6 +4635,7 @@ class TestBrokerServer:
                             )
                             _drain_acks(connection, BROKER_SEND_CANCEL_POLL_SECONDS)
                             return
+                        ignored_variables = ignored_rerun_variables(validated, rebuilt)
                         validated = rebuilt
                     # Issue #2036: a replaced worktree link is refused before
                     # anything is reserved or launched; nothing is poisoned.
@@ -4685,6 +4697,8 @@ class TestBrokerServer:
                     monitor.start()
                     try:
                         response = self._execute_request(validated, connection, sender, state)
+                        if ignored_variables and response.get("type") == "result":
+                            response = {**response, BROKER_RERUN_IGNORED_FIELD: ignored_variables}
                     except (BrokerProtocolError, AgentLoopError, OSError, ValueError) as exc:
                         if isinstance(exc, AgentLoopError):
                             self._record_capture_failure(validated, exc)
@@ -5549,6 +5563,7 @@ class TestBrokerServer:
                     else "fixture run interrupted (the broker is stopping)"
                 ),
                 BROKER_FIXTURE_FIELD: fixture_record.to_dict(),
+                **(fixture_run.diagnostics_field() if fixture_run is not None else {}),
             }
         response: dict[str, object] = {
             "type": "result",
@@ -5580,10 +5595,7 @@ class TestBrokerServer:
             response["suite_start_reason"] = suite_start_reason
         if fixture_record is not None:
             response[BROKER_FIXTURE_FIELD] = fixture_record.to_dict()
-            # Issue #1995: diagnostics only, never part of the record.
-            diagnostics = fixture_run.diagnostics() if fixture_run is not None else ()
-            if diagnostics:
-                response[BROKER_FIXTURE_DIAGNOSTICS_FIELD] = list(diagnostics)
+            response.update(fixture_run.diagnostics_field() if fixture_run is not None else {})
         if self.dependency_remedy and (result_outcome == "launch-failed" or inner_exec == "failed"):
             response[BROKER_ADVISORY_FIELD] = _safe_text(self.dependency_remedy, 1024)
         if rerun_of is not None:
@@ -5801,6 +5813,9 @@ class TestBrokerClient:
                         if response.get("error_code") in RERUN_REFUSAL_CODES else None
                     ),
                     environment_difference=decode_environment_difference(response, safe_text=_safe_text),
+                    rerun_ignored_variables=decode_environment_difference(
+                        response, safe_text=_safe_text, field_name=BROKER_RERUN_IGNORED_FIELD
+                    ),
                 )
 
 

@@ -264,6 +264,15 @@ risk-matrix matcher, comment rendering and receipt-progress checks accept such
 a citation only for the current-acquisition row whose `rerun_of` names the
 same failure.
 
+Before the broker replaces the request it calls
+`local_test_rerun.ignored_rerun_variables`, which compares the current request
+environment with the rebuilt one and returns a names-only line (#2292). The line
+travels in the optional response field `rerun_ignored_variables`, never in the
+rebuilt request, whose digest identifies the replay. It leaves out Codex's
+per-process `PATH` directory and Claude Code's per-session
+`CLAUDE_CODE_CHILD_NOTES_DIR` for this message only; the environment identity
+still compares both in full.
+
 Every supersession rejection branch returns a closed-vocabulary reason.
 `LocalTestEvidence` carries two `repr=False` fields that never appear in
 `to_dict` or projections. The live-only `supersession_rejections` map holds,
@@ -284,6 +293,19 @@ reproduces the same rows, references and authoritative failures; otherwise
 the diagnostics-free encoding is published. Supersession authority is
 unchanged: `_can_supersede` never reads `rerun_of`, and superset supersession
 is rejected because no parent-observed collected-node-id set is recorded.
+
+## Fixture process-check output (#2292)
+
+The supervisor's cleanup event carries live-only facts for each reported
+process: up to 4096 characters of cgroup text with a cut flag, the ownership,
+the proof failure and the suggested scope. It also lists the effective declared
+scopes that matched no flagged or foreign process. `fixture_census.py` renders
+them, `FixtureSupervisor.diagnostics()` orders them under the 24-line and
+480-byte limits, and the `fixture_diagnostics` response field carries them
+beside the record. `cli.py` prints them through one helper for `--fixture` and
+`--rerun`, and falls back to the record's short strings for an older broker. The
+persisted fixture record, the `census` fact, outcomes, exit codes and
+admissibility do not depend on any of these lines.
 
 ## Clearance by added environment variables (#2268)
 

@@ -8122,7 +8122,8 @@ def test_census_foreign_session_in_declared_scope_is_confirmed_1995(tmp_path, mo
     assert result.escaped == []
     assert sorted(item["pid"] for item in result.foreign) == [300, 301, 302]
     for item in result.foreign:
-        assert set(item) == {"pid", "uid", "comm", "cgroup"}
+        # The last two are live-only diagnostics (#2292); a foreign item has no attribution.
+        assert set(item) == {"pid", "uid", "comm", "cgroup", "cgroup_text", "cgroup_cut"}
         assert item["uid"] == 1000 and _SCOPE_SIBLING in item["cgroup"]
     assert sorted(item["comm"] for item in result.foreign) == ["bash", "bash", "sleep"]
     assert signals == []
@@ -9315,3 +9316,280 @@ def test_malformed_fixture_wrapper_stays_a_configuration_error_2236(options):
         runtime.parse_managed_test_command(
             argv, allow_command_name_launcher=True, allow_fixture_option=True,
         )
+
+
+# --- #2292: what the fixture process check prints ----------------------------------
+
+import io  # noqa: E402
+from types import SimpleNamespace  # noqa: E402
+
+import census_2229_helpers as c2229  # noqa: E402
+import fixture_2292_helpers as f2292  # noqa: E402
+from coding_review_agent_loop.fixture_census import (  # noqa: E402
+    CENSUS_LIMITED_RECEIPT_TEXT,
+    OWNERSHIPS,
+    PROOF_FAILURES,
+    REASON_TEXT,
+    census_fact_from_event,
+    observation_is_census_limited,
+)
+
+_LONG_APP_2292 = f"{c2229.SCOPE_APP}/{'n' * 100}"
+_LONG_CGROUP_2292 = f"{_LONG_APP_2292}/tmux-spawn-6c3e.scope"
+_LONG_GLOB_2292 = f"{_LONG_APP_2292}/tmux-spawn-*.scope"
+
+
+def _cli_2292(tmp_path, monkeypatch, capsys, event, *, outcome="passed"):
+    """One ordinary ``--fixture`` run through the real broker and CLI."""
+    root, _markers = _fx_repo(tmp_path)
+    f2292.add_fixture(root)
+    f2292.install_supervisor(monkeypatch, event)
+
+    def execute(argv, cwd, timeout, environment, stream):
+        return SimpleNamespace(
+            outcome=outcome, returncode=0 if outcome == "passed" else 1, elapsed_seconds=0.01,
+            output_tail="", suite_start="verified", wrapper_bootstrap="verified", inner_exec="started",
+        )
+
+    if not sys.platform.startswith("linux"):
+        pytest.skip("a real test broker requires Linux")
+    server = fx_evidence.TestBrokerServer(root=root, turn_id="turn-2292", execute=execute).start()
+    try:
+        code = f2292.run_cli(
+            monkeypatch, root, _fx_env(server), "--memory-dir", str(tmp_path / "memory"),
+            "--fixture", f2292.FIXTURE, "--", *_FX_PYTEST,
+        )
+        row = _fx_row(server)
+    finally:
+        server.stop()
+    return code, row, capsys.readouterr().err
+
+
+def test_ordinary_run_prints_full_cgroup_reason_and_pattern_once_2292(tmp_path, monkeypatch, capsys):
+    event = c2229.cleanup_event(c2229.escape_item(cgroup=_LONG_CGROUP_2292, suggested=_LONG_GLOB_2292))
+    _code, row, err = _cli_2292(tmp_path, monkeypatch, capsys, event, outcome="failed")
+    (line,) = [item for item in err.splitlines() if "escaped process pid=4242 " in item]
+    assert line == (
+        "agent-loop fixture: escaped process pid=4242 uid=1001 comm=sleep attribution=undetermined "
+        f"reason=external-unscoped (no declared foreign scope covers it) cgroup={_LONG_CGROUP_2292}"
+    )
+    assert err.count(f"--fixture-foreign-scope '{_LONG_GLOB_2292}'") == 1
+    # The persisted record keeps its short strings and its exact fields.
+    (stored,) = row.fixture.escaped_processes
+    assert len(stored.encode()) <= 160 and stored.startswith("pid=4242 uid=1001 comm=sleep ")
+    assert "reason=" not in stored and _LONG_CGROUP_2292 not in stored
+    assert set(row.fixture.to_dict()) == fx_evidence.FIXTURE_RECORD_FIELDS | {"census"}
+
+
+@pytest.mark.parametrize("case", ["limited", "failed", "clean"])
+def test_census_limited_receipt_is_described_and_changes_nothing_2292(tmp_path, monkeypatch, capsys, case):
+    event = c2229.cleanup_event()
+    if case == "clean":
+        event = {**event, "cleanup": "confirmed", "escaped": [], "escaped_count": 0}
+    code, row, err = _cli_2292(
+        tmp_path, monkeypatch, capsys, event, outcome="failed" if case == "failed" else "passed",
+    )
+    assert err.count(CENSUS_LIMITED_RECEIPT_TEXT) == (1 if case == "limited" else 0)
+    assert "census-limited" in CENSUS_LIMITED_RECEIPT_TEXT and "cannot be cited" in CENSUS_LIMITED_RECEIPT_TEXT
+    assert row.outcome == ("failed" if case == "failed" else "passed")
+    assert (code == 0) is (case == "clean")
+    assert observation_is_census_limited(row) is (case == "limited")
+    assert _authoritative_receipt_passes(row, claim="current-result") is (case == "clean")
+
+
+def test_every_reason_is_rendered_and_a_pattern_only_when_valid_2292(tmp_path):
+    assert set(REASON_TEXT) == OWNERSHIPS | PROOF_FAILURES
+    for ownership in sorted(OWNERSHIPS):
+        item = c2229.escape_item(
+            ownership=ownership, clearable=False, failure=ownership, suggested=None,
+            attribution="run" if ownership == "run" else "undetermined",
+        )
+        line = f2292.rendered(c2229.cleanup_event(item), tmp_path)[0]
+        assert f" reason={ownership} ({REASON_TEXT[ownership]}) cgroup=" in line
+    for failure in sorted(PROOF_FAILURES):
+        # A pattern beside a failed proof is never offered.
+        item = c2229.escape_item(clearable=False, failure=failure)
+        lines = f2292.rendered(c2229.cleanup_event(item, declared=True), tmp_path)
+        assert len(lines) == 1 and f" reason={failure} ({REASON_TEXT[failure]}) cgroup=" in lines[0]
+    clearable = f2292.rendered(c2229.cleanup_event(declared=True), tmp_path)
+    assert " reason=external-unscoped (" in clearable[0] and clearable[0].endswith(f" cgroup={c2229.TMUX_CGROUP}")
+    assert clearable[1:] == (
+        f"suggested scope for pid 4242: --fixture-foreign-scope '{c2229.TMUX_GLOB}' "
+        "(operator option on the orchestrator command)",
+    )
+    for bad in ("relative/*.scope", "/a/../b", None):
+        assert len(f2292.rendered(
+            c2229.cleanup_event(c2229.escape_item(suggested=bad), declared=True), tmp_path)) == 1
+    unknown = c2229.escape_item(clearable=False, failure="made-up", suggested=None)
+    assert " reason=unknown cgroup=" in f2292.rendered(c2229.cleanup_event(unknown), tmp_path)[0]
+    # Without a unified path: the raw text's 0:: path, its joined lines, or "unreadable".
+    for text, expected in (
+        ("0::/user.slice/a.scope", "/user.slice/a.scope"),
+        ("2:cpu:/a\n1:memory:/b", "2:cpu:/a; 1:memory:/b"),
+        ("", "unreadable"),
+    ):
+        item = {
+            **c2229.escape_item(ownership="cgroup-unreadable", clearable=False,
+                                failure="cgroup-unreadable", suggested=None),
+            "unified_cgroup": None, "cgroup_text": text, "cgroup_cut": False,
+        }
+        line = f2292.rendered(c2229.cleanup_event(item, run_cgroup_known=False), tmp_path)[0]
+        assert line.endswith(f" cgroup={expected}")
+
+
+def test_output_limits_state_every_cut_and_sanitise_2292(tmp_path):
+    long_scope = "/" + "s" * 470
+    items = [
+        c2229.escape_item(pid=100, comm="evil\x1b[31m\nname", cgroup="/a\x07b\n.scope", suggested=None),
+        c2229.escape_item(pid=101, cgroup="/" + "c" * 600, suggested=long_scope),
+        *(c2229.escape_item(pid=102 + index) for index in range(14)),
+    ]
+    event = {
+        **c2229.cleanup_event(*items, declared=True, escaped_count=20),
+        "scope_warnings": ["w" * 480, *(f"warning {index}" for index in range(15))],
+        "foreign": [{"pid": 900 + index, "uid": 1, "comm": "f", "cgroup_text": f"0::{c2229.TMUX_CGROUP}"}
+                    for index in range(16)],
+        "foreign_count": 30, "unmatched_scopes": ["/none/*", long_scope], "unmatched_scopes_count": 2,
+    }
+    lines = f2292.rendered(event, tmp_path)
+    assert len(lines) == fx_runtime.MAX_DIAGNOSTIC_LINES
+    assert all(len(line.encode()) <= fx_runtime.MAX_DIAGNOSTIC_BYTES for line in lines)
+    assert not any(char in line for line in lines for char in "\x1b\x07\n")
+    # Every listed process comes before anything else, and the rest is counted.
+    assert sum(line.startswith("escaped process pid=") for line in lines) == 8
+    assert "12 more escaped process(es) not listed" in lines[:17]
+    assert lines[0].endswith(" [cgroup cut short; read /proc/100/cgroup]") and "comm=evilname " in lines[0]
+    assert "reason=external-unscoped (" in lines[1]
+    assert lines[1].endswith("ccc [cgroup cut short; read /proc/101/cgroup]")
+    assert lines[2] == "a suggested scope for pid 101 exists but cannot be shown in full"
+    assert not any("sss" in line for line in lines)
+    (unmatched,) = [line for line in lines if line.startswith("for information: ")]
+    assert unmatched.endswith("in this run: '/none/*' (+1 more not shown)")
+    assert any(line.startswith("warning: www") and line.endswith(" [cut short]") for line in lines)
+    assert lines[-1].endswith(" more diagnostic line(s) not shown")
+    # 8 processes, 7 patterns or notices, 1 count, 1 unmatched, 16 warnings, 16 foreign, 1 count.
+    total = 8 + sum("scope for pid" in line for line in lines) + 1 + 1 + 16 + 16 + 1
+    assert lines[-1] == f"{total - 23} more diagnostic line(s) not shown"
+
+
+def test_supervisor_marks_cut_and_omitted_scope_warnings_2292(tmp_path):
+    (tmp_path / "self").mkdir()
+    (tmp_path / "self" / "cgroup").write_text(f"0::{_SCOPE_RUN}\n")
+    supervisor = fx_supervisor._Supervisor(_supervisor_args_1995([f"relative-{i}-{'x' * 500}" for i in range(20)]))
+    supervisor.broker_identity = _BROKER_1995
+    supervisor.resolve_run_scope(proc_root=tmp_path)
+    warnings = supervisor.scope_warnings
+    assert len(warnings) == fx_supervisor.MAX_ESCAPED_REPORTED
+    assert all(len(item) == 400 and item.endswith(" [cut short]") for item in warnings[:-1])
+    assert warnings[-1] == "5 more scope warning(s) not shown"
+
+
+def _emitted_2292(result, *, run_cgroup, scopes=()):
+    supervisor = fx_supervisor._Supervisor(_supervisor_args_1995(scopes))
+    supervisor.run_cgroup = run_cgroup
+    supervisor.foreign_scopes = tuple(scopes)
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        supervisor.emit_cleanup(result, swept=0)
+    return json.loads(out.getvalue().strip().splitlines()[-1])
+
+
+def test_host_wide_long_cgroup_is_printed_in_full_or_marked_cut_2292(tmp_path, monkeypatch):
+    paths = {200: "/" + "a" * 290, 201: "/" + "b" * 600, 202: "/" + "c" * 5000, 203: "/" + "d" * 4092}
+    proc = _proc_1995(tmp_path / "proc", {
+        pid: {"start": 150, "ppid": 1, "comm": "leak", "cgroup": f"0::{path}"} for pid, path in paths.items()
+    })
+    reads: list[int] = []
+    original = fx_supervisor._cgroup
+    monkeypatch.setattr(
+        fx_supervisor, "_cgroup", lambda pid, proc_root: (reads.append(pid), original(pid, proc_root))[1],
+    )
+    result = _census_1995(proc, run_cgroup=None, scopes=(_SCOPE_TMUX_GLOB,))
+    assert sorted(reads) == sorted(paths)
+    assert {item["attribution"] for item in result.escaped} == {"undetermined"}
+    assert {item["ownership"] for item in result.escaped} == {"cgroup-unreadable"}
+    # Exactly 4096 characters plus the trailing newline is complete.
+    assert {item["pid"]: item["cgroup_cut"] for item in result.escaped} == {
+        200: False, 201: False, 202: True, 203: False,
+    }
+    event = _emitted_2292(result, run_cgroup=None)
+    handle = f2292.handle_for(event, tmp_path)
+    lines = {int(line.split("pid=")[1].split()[0]): line for line in f2292.rendered(event, tmp_path)
+             if line.startswith("escaped process ")}
+    assert lines[200].endswith(f" cgroup={paths[200]}")
+    for pid in (201, 202, 203):
+        assert lines[pid].endswith(f" [cgroup cut short; read /proc/{pid}/cgroup]")
+    # The record strings are what the old 256-character text gave.
+    record, _excerpts = handle.record()
+    for item in event["escaped"]:
+        assert item["cgroup"] == f"0::{paths[item['pid']]}"[:256]
+        expected = f"pid={item['pid']} uid=1000 comm=leak attribution=undetermined cgroup={item['cgroup']}"
+        assert fx_evidence._safe_text(expected, 160) in record.escaped_processes
+    assert record.census is None and census_fact_from_event(event) is None
+
+
+def test_response_without_process_lines_falls_back_to_the_record_2292(capsys):
+    import coding_review_agent_loop.cli as cli_module
+
+    record = c2229.fixture_record().to_dict()
+    result = SimpleNamespace(fixture=record, outcome="failed", fixture_diagnostics=("warning: old broker",))
+    cli_module._announce_fixture_result(result)
+    assert capsys.readouterr().err.splitlines() == [
+        "agent-loop fixture: setup=0 teardown=0 cleanup=escaped",
+        f"agent-loop fixture: escaped process {record['escaped_processes'][0]}",
+        "agent-loop fixture: warning: old broker",
+    ]
+
+
+_LONE_2292 = {400: {"start": 160, "ppid": 1, "comm": "other", "cgroup": "0::/system.slice/other.service"}}
+
+
+def test_unmatched_scope_is_named_as_information_2292(tmp_path):
+    scopes = (_SCOPE_TMUX_GLOB, "/nowhere/*.scope")
+    proc = _proc_1995(tmp_path / "proc", {**_SIBLING_TREE_1995, **_LONE_2292})
+    result = _census_1995(proc, scopes=scopes)
+    # Classification is the same as without the unmatched pattern.
+    plain = _census_1995(proc, scopes=(_SCOPE_TMUX_GLOB,))
+    assert (result.escaped, result.foreign, result.cleanup) == (plain.escaped, plain.foreign, plain.cleanup)
+    assert [item["pid"] for item in result.escaped] == [400] and len(result.foreign) == 3
+    lines = f2292.rendered(_emitted_2292(result, run_cgroup=_SCOPE_RUN, scopes=scopes), tmp_path)
+    (line,) = [item for item in lines if "matched no flagged" in item]
+    assert line == (
+        "for information: declared foreign scope(s) that matched no flagged or foreign process "
+        "in this run: '/nowhere/*.scope'"
+    )
+
+
+@pytest.mark.parametrize("case", ["confirmed", "run-only", "failed-proof", "beyond-reported"])
+def test_unmatched_scope_line_is_silent_when_it_does_not_apply_2292(tmp_path, case):
+    pattern = "/system.slice/*.service"
+    leak = {500: {"start": 160, "ppid": 100, "comm": "leak", "cgroup": f"0::{_SCOPE_RUN}"}}
+    many = {
+        600 + index: {"start": 160, "ppid": 1, "comm": "x", "cgroup": f"0::/other/{index}"}
+        for index in range(fx_supervisor.MAX_ESCAPED_REPORTED)
+    }
+    extra = {
+        "confirmed": {}, "run-only": leak, "failed-proof": _LONE_2292, "beyond-reported": {**many, **_LONE_2292},
+    }[case]
+    result = _census_1995(_proc_1995(tmp_path / "proc", dict(extra)), scopes=(pattern,))
+    assert result.cleanup == ("confirmed" if case == "confirmed" else "escaped")
+    if case == "beyond-reported":
+        # Whatever the directory order, put the matching process last.
+        result.escaped.sort(key=lambda item: item["pid"] == 400)
+    event = _emitted_2292(result, run_cgroup=_SCOPE_RUN, scopes=(pattern,))
+    assert result.unmatched_scopes == () and event["unmatched_scopes"] == []
+    lines = f2292.rendered(event, tmp_path)
+    assert not any(pattern in line or "for information" in line for line in lines)
+    if case == "confirmed":
+        assert lines == ()
+
+
+def test_interrupted_fixture_frame_carries_the_diagnostics_2292(tmp_path):
+    handle = f2292.handle_for(c2229.cleanup_event(), tmp_path)
+    run = fx_evidence._FixtureRun(provenance=handle.provenance, mount_id="1", timeout_seconds=60)
+    try:
+        assert run.diagnostics_field() == {}
+        run.supervisor = handle
+        assert run.diagnostics_field() == {"fixture_diagnostics": list(handle.diagnostics())}
+    finally:
+        run.close()

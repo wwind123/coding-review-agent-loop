@@ -273,6 +273,9 @@ class CensusResult:
     reason: str = ""
     # Issue #1995: provably foreign processes (diagnostic only).
     foreign: list[dict[str, object]] = field(default_factory=list)
+    # Issue #2292: effective declared scopes that matched no flagged or foreign
+    # process; empty unless an undetermined process remains (diagnostic only).
+    unmatched_scopes: tuple[str, ...] = ()
 
 
 def _uid_from_status(text: str) -> int | None:
@@ -318,17 +321,24 @@ def _is_reapable_dead(entry: ProcEntry, status_text: str) -> bool:
     return threads is not None and threads.isdigit() and int(threads) == 1
 
 
-def _cgroup(pid: int, proc_root: Path) -> str:
+# The raw cgroup text kept in the bounded, persisted fields.
+MAX_RECORD_CGROUP_CHARS = 256
+
+
+def _cgroup(pid: int, proc_root: Path) -> tuple[str, bool]:
+    """The raw cgroup text, bounded for diagnostics, and whether it was cut (#2292)."""
     try:
-        return (proc_root / str(pid) / "cgroup").read_text(encoding="utf-8", errors="replace").strip()[:256]
+        text = (proc_root / str(pid) / "cgroup").read_text(encoding="utf-8", errors="replace").strip()
     except OSError:
-        return ""
+        return "", False
+    return text[:MAX_UNIFIED_CGROUP_CHARS], len(text) > MAX_UNIFIED_CGROUP_CHARS
 
 
 # Run-scoped attribution (issue #1995) ----------------------------------------
 
 MAX_ANCESTRY_DEPTH = 4096
 MAX_DIAGNOSTIC_CHARS = 400
+CUT_NOTICE = " [cut short]"
 MAX_FOREIGN_REPORTED = MAX_ESCAPED_REPORTED
 ATTRIBUTION_RUN = "run"
 ATTRIBUTION_UNDETERMINED = "undetermined"
@@ -419,6 +429,17 @@ def effective_foreign_scopes(
     return tuple(dict.fromkeys(kept)), tuple(warnings)
 
 
+def _unmatched_scopes(patterns: Sequence[str], cgroups: Iterable[str]) -> tuple[str, ...]:
+    """The patterns that match none of the cgroups (issue #2292)."""
+    import fnmatch
+
+    paths = tuple(cgroups)
+    return tuple(
+        pattern for pattern in patterns
+        if not any(fnmatch.fnmatchcase(path, pattern) for path in paths)
+    )
+
+
 class _CensusExpired(Exception):
     pass
 
@@ -497,6 +518,13 @@ def _ancestry_ownership(
         seen.add(parent.pid)
         current = parent
     return OWNERSHIP_ANCESTRY_INCOMPLETE
+
+
+def cut_diagnostic(text: str) -> str:
+    """Bound one diagnostic text and say so when it is cut short (issue #2292)."""
+    if len(text) <= MAX_DIAGNOSTIC_CHARS:
+        return text
+    return text[: MAX_DIAGNOSTIC_CHARS - len(CUT_NOTICE)] + CUT_NOTICE
 
 
 def fnmatch_escape(text: str) -> str:
@@ -752,6 +780,7 @@ def census(
 
     escaped: list[dict[str, object]] = []
     foreign: list[dict[str, object]] = []
+    reported_cgroups: set[str] = set()
     try:
         # A process that reused an exited candidate's PID is appended below and
         # classified by this same loop.
@@ -761,11 +790,15 @@ def census(
                 run_cgroup=run_cgroup, foreign_scopes=scopes, proc_root=proc_root, check=check,
             )
             check()
+            cgroup_text, cgroup_cut = _cgroup(entry.pid, proc_root)
             item: dict[str, object] = {
                 "pid": entry.pid,
                 "uid": uid,
                 "comm": entry.comm,
-                "cgroup": _cgroup(entry.pid, proc_root),
+                "cgroup": cgroup_text[:MAX_RECORD_CGROUP_CHARS],
+                # Issue #2292: live diagnostics only, never classified or persisted.
+                "cgroup_text": cgroup_text,
+                "cgroup_cut": cgroup_cut or (_path is not None and len(_path) > MAX_UNIFIED_CGROUP_CHARS),
             }
             # The diagnostic cgroup read is a /proc read too: never let it
             # cross the deadline unnoticed, including for the last candidate.
@@ -790,6 +823,8 @@ def census(
                     continue
                 if _is_reapable_dead(again, status_text):
                     continue
+            if _path is not None:
+                reported_cgroups.add(_path)
             if attribution == "foreign":
                 foreign.append(item)
             else:
@@ -803,7 +838,11 @@ def census(
         # Never a partial classification.
         return CensusResult("unconfirmed", reason=bound_reason)
     if escaped:
-        return CensusResult("escaped", escaped=escaped, foreign=foreign)
+        undetermined = any(item["attribution"] == ATTRIBUTION_UNDETERMINED for item in escaped)
+        return CensusResult(
+            "escaped", escaped=escaped, foreign=foreign,
+            unmatched_scopes=_unmatched_scopes(scopes, reported_cgroups) if undetermined else (),
+        )
     return CensusResult("confirmed", foreign=foreign)
 
 
@@ -1034,7 +1073,11 @@ class _Supervisor:
         self.foreign_scopes = kept
         # Issue #1995: also carried in the cleanup event, because the broker
         # discards this process's stderr.
-        self.scope_warnings = tuple(str(item)[:MAX_DIAGNOSTIC_CHARS] for item in warnings[:MAX_ESCAPED_REPORTED])
+        shown = [cut_diagnostic(str(item)) for item in warnings]
+        if len(shown) > MAX_ESCAPED_REPORTED:
+            omitted = len(shown) - (MAX_ESCAPED_REPORTED - 1)
+            shown[MAX_ESCAPED_REPORTED - 1:] = [f"{omitted} more scope warning(s) not shown"]
+        self.scope_warnings = tuple(shown)
         try:
             for warning in warnings:
                 sys.stderr.write(f"agent-loop fixture: warning: {warning}\n")
@@ -1089,6 +1132,10 @@ class _Supervisor:
                 "foreign_count": len(result.foreign),
                 "scope_warnings": list(self.scope_warnings),
                 "foreign_scopes_declared": bool(self.foreign_scopes),
+                "unmatched_scopes": [
+                    item for item in result.unmatched_scopes if len(item) <= MAX_UNIFIED_CGROUP_CHARS
+                ][:MAX_ESCAPED_REPORTED],
+                "unmatched_scopes_count": len(result.unmatched_scopes),
                 # Issue #2229: census-only escapes need a known run cgroup.
                 "run_cgroup_known": self.run_cgroup is not None,
             }

@@ -2353,7 +2353,8 @@ def validate_fixture_foreign_scopes(values: object) -> tuple[str, ...]:
         ):
             raise AgentLoopError(
                 "--fixture-foreign-scope must be an absolute cgroup-v2 path pattern, "
-                "for example /user.slice/user-1000.slice/user@1000.service/app.slice/tmux-spawn-*.scope."
+                "for example /user.slice/user-1000.slice/user@1000.service/app.slice/tmux-spawn-*.scope; "
+                "copy the cgroup that run-tests prints for the process, or read /proc/PID/cgroup."
             )
         if ".." in value.split("/"):
             raise AgentLoopError("--fixture-foreign-scope may not contain a '..' component.")
