@@ -708,9 +708,11 @@ def build_parser() -> argparse.ArgumentParser:
             help=(
                 "Repeatable. Declare a cgroup-v2 scope (fnmatch over the full unified path) whose "
                 "processes the run-tests --fixture census may report as foreign diagnostics instead "
-                "of escaped leaks. Copy the cgroup that run-tests prints for the process, or read "
-                "/proc/PID/cgroup. Declaring a scope asserts that nothing the run asks for executes "
-                "in it; a scope covering the run's own cgroup subtree is discarded."
+                "of escaped leaks: another session, a system service or another user's containers. "
+                "Copy the cgroup that run-tests prints for the process, or read /proc/PID/cgroup. "
+                "Declaring a scope asserts that nothing the run asks for executes in it: a leak left "
+                "in a declared service or container scope is not reported, so never declare one the "
+                "fixture uses. A scope covering the run's own cgroup subtree is discarded."
             ),
         )
         pre_review_tests_group = subparser.add_mutually_exclusive_group()

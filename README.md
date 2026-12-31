@@ -1995,9 +1995,11 @@ and `<script> teardown` in one supervised scope with a shared
 `AGENT_LOOP_FIXTURE_STATE_DIR`. Only a run whose setup and teardown exit 0 and
 whose cleanup is confirmed (Linux, initial PID namespace, no hidepid) is
 citable. Cleanup flags any in-window process the run could own; on a shared
-host, an operator can declare other sessions' cgroup scopes with the
-orchestrator's repeatable `--fixture-foreign-scope GLOB` so their processes are
-reported as foreign diagnostics instead. `--fixture` needs at least 30 seconds
+host, an operator can declare the cgroup scopes of other sessions, system
+services or other users' containers with the orchestrator's repeatable
+`--fixture-foreign-scope GLOB` so their processes are reported as foreign
+diagnostics instead. Never declare a scope the fixture itself uses, because a
+leak there may go unreported. `--fixture` needs at least 30 seconds
 and the broker; it never runs locally. See
 [Multi-process fixtures](docs/local_agent_loop.md#multi-process-fixtures-run-tests---fixture).
 

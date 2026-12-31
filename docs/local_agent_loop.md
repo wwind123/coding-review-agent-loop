@@ -3042,8 +3042,8 @@ is then classified:
   supervisor, the broker or an owned `(pid, start time)` identity (including a
   child that moved to another cgroup). Identities are always compared with
   the start time, so a recycled PID never counts.
-- `undetermined`: anything else, unless the proof below succeeds. This
-  includes work delegated to `systemd-run --user`, a session manager, cron, a
+- `undetermined`: anything else, unless a declared scope clears it as
+  described under `foreign`. Without a matching declaration this includes work delegated to `systemd-run --user`, a session manager, cron, a
   container shim or any process reparented to PID 1, a process whose nearest
   pre-window ancestor sits in a different cgroup, a local daemon's worker in
   its own cgroup, and any process whose cgroup or ancestry cannot be read
@@ -3052,10 +3052,28 @@ is then classified:
   4096 steps, a parent that started after its child, or an identity that
   changes while it is read).
 - `foreign`: nothing outside the run is foreign by structure alone. A process
-  is foreign only when its cgroup matches an operator-declared foreign scope,
-  every in-window ancestor shares that cgroup, the nearest pre-window ancestor
-  is not PID 1 and shares it too, and every identity of that chain is re-read
-  unchanged after its cgroup was read.
+  is foreign only when its cgroup matches an operator-declared foreign scope
+  and one of two rules clears it. Which rule applies depends on where the
+  process sits relative to the run user's own part of the cgroup tree,
+  `/user.slice/user-UID.slice`, where UID is the user the run executes as:
+  - *Outside that part* (issue #2293), for example a system service or another
+    user's container: the declaration is enough when the parent chain is
+    complete up to init and never touches the run, and a second read finds the
+    same cgroup, start time and parent. The parent may be PID 1 or a container
+    shim. An unprivileged run cannot move a process out of its own part by
+    itself.
+  - *Inside that part*, for example a tmux scope or a user service: every
+    in-window ancestor must share the cgroup, the nearest pre-window ancestor
+    must not be PID 1 and must share it too, and every identity of that chain
+    must be re-read unchanged after its cgroup was read. A process reparented
+    to PID 1 there stays `undetermined` even when a pattern matches it.
+
+  The second rule also decides everywhere when the first one cannot be used:
+  the run executes as root or its user IDs differ, the run's own cgroup is
+  outside `/user.slice/user-UID.slice` (for example when agent-loop runs from a
+  system service), or the parent chain is incomplete. A process that changes
+  between the two reads of the first rule is cleared by neither rule: it is
+  `run` if it is now in the run cgroup, and `undetermined` otherwise.
 
 `run` and `undetermined` processes yield `cleanup=escaped`; they are printed
 to stderr with their PIDs, uids, command names, cgroups and attribution, and
@@ -3124,6 +3142,30 @@ still `escaped` as `run`. Declaring a scope asserts that nothing the run asks
 for executes in it: do not declare a tmux scope when the fixture itself uses
 tmux, or a service scope the fixture delegates to.
 
+A system service or another user's containers can be declared the same way:
+
+```bash
+# One system service:
+agent-loop pr 123 --fixture-foreign-scope '/system.slice/packagekit.service'
+# Everything that belongs to user 1001:
+agent-loop pr 123 --fixture-foreign-scope '/user.slice/user-1001.slice/*'
+```
+
+For these scopes the declaration replaces the ancestor proof, so the check
+gives something up: if the fixture asks a declared service to start something
+and leaves it running, the leak is **not reported**. Do not declare a service or
+container scope that the fixture itself uses. That includes indirect use, such
+as containers started through a system-wide container daemon, cron jobs, or
+commands run through `sudo` as another user. A process that descends from the
+run is still `run`, whatever is declared.
+
+A system container usually has a cgroup of its own, such as
+`/system.slice/docker-ID.scope`, so its exact path does not match the next
+container. Write a wider pattern such as `/system.slice/docker-*.scope` only
+when the fixture does not use that container daemon. Avoid `/system.slice/*`,
+which covers every system service. There is no default list of unrelated
+services or users.
+
 **Census-limited passes.** When the only problem with a fixture run is
 escaped processes the census cannot attribute, and each sits in a cgroup
 outside the run with no structural tie to it (`external-unscoped`), the
@@ -3137,9 +3179,15 @@ omits its citation advice. Its risk-matrix row is reported as
 human decision at the first review where such rows are the only remaining
 blockers, instead of waiting for `--no-progress-rounds`. The stop names each
 escaped process (`comm`, `pid`, `ppid`, cgroup) and a suggested
-`--fixture-foreign-scope`. When a generalized `<prefix>-*.scope` pattern would
-survive the start-up scope checks it is suggested; otherwise the exact cgroup
-is. Either way it is checked by dry run against the escape's own cgroup.
+`--fixture-foreign-scope`. Inside the run user's own part of the cgroup tree, a
+generalized `<prefix>-*.scope` pattern is suggested when it would survive the
+start-up scope checks, and otherwise the exact cgroup. Outside it, the
+suggestion is `/user.slice/user-N.slice/*` for another user's process and the
+exact cgroup for anything else; a scope name such as `docker-ID.scope` is never
+generalized there. Every suggestion is checked by dry run against the escape's
+own cgroup with the same rules as a declared scope, and a process that changes
+during that check gets none. Before declaring a suggested service or container
+scope, make sure that the fixture does not use it.
 Declare the scope, waive the rows, or stop the other processes, then rerun the
 same command. A process whose ownership cannot be proved structurally (an
 unreadable cgroup, an incomplete ancestry, or a tie to the run) stays a plain
