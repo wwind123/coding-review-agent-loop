@@ -229,10 +229,6 @@ def resolve_rerun_request(
     return rebuilt, None
 
 
-# Per-session names that a coder never sets, left out of the ignored-variable
-# line only.  They stay in the environment identity: excluding them there would
-# change admissibility.  Claude Code puts its session id in this path.
-_UNREPORTED_IGNORED_NAMES = frozenset({"CLAUDE_CODE_CHILD_NOTES_DIR"})
 # Codex prepends a directory of this shape to PATH for every process it starts.
 _CODEX_PATH_ENTRY_RE = re.compile(r"(?:.*/)?tmp/arg0/codex-arg0[^/]*/?")
 
@@ -258,8 +254,7 @@ def ignored_rerun_variables(validated: Mapping[str, object], rebuilt: Mapping[st
         replayed = dict(rebuilt.get("environment") or {})  # type: ignore[call-overload]
         names = [
             name for name in sorted(current)
-            if name not in _UNREPORTED_IGNORED_NAMES
-            and _comparable_value(name, current[name]) != _comparable_value(name, replayed.get(name))
+            if _comparable_value(name, current[name]) != _comparable_value(name, replayed.get(name))
         ]
         if not names:
             return ""

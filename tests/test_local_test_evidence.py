@@ -244,6 +244,7 @@ def test_environment_identity_uses_exact_exclusions_and_keeps_other_variables():
 
 
 PER_TURN_SESSION_VARIABLES = (
+    "CLAUDE_CODE_CHILD_NOTES_DIR",
     "CLAUDE_PID",
     "CLAUDE_CODE_MESSAGING_SOCKET",
     "CLAUDE_CODE_MESSAGING_TOKEN",
@@ -295,7 +296,8 @@ def test_lookalike_run_label_added_later_is_a_different_environment():
 
 @pytest.mark.parametrize(
     "lookalike", ["CLAUDE_CODE_MESSAGING_OTHER", "CLAUDE_PID_SUFFIX", "INVOCATION_ID_X",
-                  "CODEX_TOOL_CALL_ID_SUFFIX", "AGENT_LOOP_RUN_PR_SUFFIX"]
+                  "CODEX_TOOL_CALL_ID_SUFFIX", "AGENT_LOOP_RUN_PR_SUFFIX",
+                  "CLAUDE_CODE_CHILD_NOTES_DIR_SUFFIX"]
 )
 def test_lookalike_session_variable_names_remain_in_environment_identity(lookalike):
     assert lookalike not in ENVIRONMENT_EXCLUSIONS
@@ -308,15 +310,19 @@ def test_lookalike_session_variable_names_remain_in_environment_identity(lookali
 
 @pytest.mark.parametrize("first_outcome", ["passed", "failed"])
 @pytest.mark.parametrize(
-    "first_metadata, second_metadata",
-    [({"CODEX_TOOL_CALL_ID": "call-one"}, {"CODEX_TOOL_CALL_ID": "call-two"}),
-     ({}, {"CODEX_TOOL_CALL_ID": "call-two"}),
-     ({"CODEX_TOOL_CALL_ID": "call-one"}, {})],
-    ids=["changed", "added", "removed"],
+    "name, first_value, second_value",
+    [("CODEX_TOOL_CALL_ID", "call-one", "call-two"),
+     # Issue #2297: a new Claude session gets a new notes path.
+     ("CLAUDE_CODE_CHILD_NOTES_DIR", "/tmp/claude-1/slug/session-a/started",
+      "/tmp/claude-1/slug/session-b/started")],
+    ids=["codex-tool-call", "claude-notes-dir"],
 )
-def test_codex_tool_call_metadata_keeps_reruns_equivalent(
-    first_outcome, first_metadata, second_metadata
+@pytest.mark.parametrize("change", ["changed", "added", "removed"])
+def test_agent_session_metadata_keeps_reruns_equivalent(
+    first_outcome, name, first_value, second_value, change
 ):
+    first_metadata = {} if change == "added" else {name: first_value}
+    second_metadata = {} if change == "removed" else {name: second_value}
     registry = EnvironmentIdentityRegistry()
     first = _observation(
         outcome=first_outcome, timestamp="2026-09-10T10:00:00+00:00",
@@ -339,9 +345,9 @@ def test_codex_tool_call_metadata_keeps_reruns_equivalent(
     assert evidence.authoritative_failures == ()
     # Environment identity stays live-only, including after this exclusion.
     encoded = json.dumps(evidence.to_dict())
-    assert "CODEX_TOOL_CALL_ID" not in encoded
+    assert name not in encoded
     assert "environment_identity" not in encoded
-    assert "call-one" not in encoded and "call-two" not in encoded
+    assert first_value not in encoded and second_value not in encoded
 
 
 def test_restart_evidence_without_a_command_digest_is_identity_unknown_and_never_supersedes():

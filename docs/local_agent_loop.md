@@ -2489,10 +2489,9 @@ ignored, and the wrapper says so with names only (issue #2292):
 agent-loop: variable(s) ignored by --rerun, which replays the recorded environment: NAME; values are never shown; to use them, run NAME=... agent-loop run-tests -- <same command>
 ```
 
-Names refreshed from the current request, the per-process directory that Codex
-puts on `PATH` and Claude Code's per-session `CLAUDE_CODE_CHILD_NOTES_DIR` are
-left out, and a recorded variable that is now unset is not mentioned. At most 16
-names are listed; the rest are counted.
+Names refreshed from the current request and the per-process directory that Codex
+puts on `PATH` are left out, and a recorded variable that is now unset is not
+mentioned. At most 16 names are listed; the rest are counted.
 
 These requests are refused before anything runs, with a not-evidence message,
 and record nothing:
@@ -11361,8 +11360,9 @@ consistently.
 
 Per-process, per-session and per-tool-call agent and systemd variables
 (`CLAUDE_PID`, `CLAUDE_CODE_MESSAGING_SOCKET`, `CLAUDE_CODE_MESSAGING_TOKEN`,
-`CLAUDE_CODE_BRIDGE_SESSION_ID`, `CODEX_SESSION_ID`, `CODEX_THREAD_ID`,
-`CODEX_TOOL_CALL_ID`, `INVOCATION_ID`, `JOURNAL_STREAM` and `SYSTEMD_EXEC_PID`)
+`CLAUDE_CODE_BRIDGE_SESSION_ID`, `CLAUDE_CODE_CHILD_NOTES_DIR`,
+`CODEX_SESSION_ID`, `CODEX_THREAD_ID`, `CODEX_TOOL_CALL_ID`, `INVOCATION_ID`,
+`JOURNAL_STREAM` and `SYSTEMD_EXEC_PID`)
 are also exact-name exclusions, so a fresh coder process, session, tool call or
 systemd invocation running the same command keeps the same identity and a later
 same-command pass can supersede an earlier failure. No prefix matching is used:

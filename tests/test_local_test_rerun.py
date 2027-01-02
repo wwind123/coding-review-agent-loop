@@ -1303,8 +1303,23 @@ def test_rerun_with_only_per_turn_differences_prints_no_line_2292(tmp_path, reco
     assert f"{IGNORED_2292}PATH; values" in changed and "/opt/private" not in changed
 
 
-def test_display_only_omissions_stay_in_the_environment_identity_2292():
-    assert not {"PATH", _NOTES_2292} & ENVIRONMENT_EXCLUSIONS
+def test_only_the_codex_path_omission_stays_in_the_environment_identity_2297():
+    assert "PATH" not in ENVIRONMENT_EXCLUSIONS
+    assert _NOTES_2292 in ENVIRONMENT_EXCLUSIONS
+
+
+@pytest.mark.parametrize("recorded", [{}, {_NOTES_2292: "/tmp/claude-1/slug/session-a/started"}])
+@pytest.mark.parametrize("current", [{}, {_NOTES_2292: "/tmp/claude-1/slug/session-b/started"}])
+def test_rerun_takes_the_notes_path_of_the_current_session_2297(tmp_path, recorded, current):
+    catalog = RerunCatalog()
+    _record(catalog, "receipt-2297", tmp_path, env={"PATH": "/usr/bin", "KEPT": "recorded", **recorded})
+    validated = {
+        "turn_id": "t", "nonce": "n", "timeout_seconds": 40, "rerun_of": "receipt-2297",
+        "cwd": tmp_path, "environment": {"PATH": "/usr/bin", "KEPT": "current", **current},
+    }
+    rebuilt, refusal = resolve_rerun_request(validated, catalog=catalog, root=tmp_path)
+    assert refusal is None
+    assert rebuilt["environment"] == {"PATH": "/usr/bin", "KEPT": "recorded", **current}
 
 
 def test_ignored_variable_line_is_bounded_and_counts_unprintable_names_2292(tmp_path):
