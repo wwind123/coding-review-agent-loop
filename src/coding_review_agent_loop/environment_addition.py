@@ -106,6 +106,8 @@ ENVIRONMENT_EXCLUSIONS = frozenset(
         "SHLVL",
         "_",
         "CLAUDE_CODE_SESSION_ID",
+        # Claude Code puts its session id in this path (#2297).
+        "CLAUDE_CODE_CHILD_NOTES_DIR",
         "CLAUDE_CODE_CHILD_SESSION",
         "CODEX_SESSION_ID",
         "CODEX_THREAD_ID",
